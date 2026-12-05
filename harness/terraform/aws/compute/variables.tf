@@ -10,16 +10,19 @@ variable "image" {
   type = string
 }
 
-variable "ecr_registry" {
-  type = string
+variable "ecr" {
+  type = object({
+    registry = string
+    region   = string
+  })
 }
 
 variable "create_repository" {
   type = bool
 }
 
-variable "launch_type" {
-  type = string
+variable "fargate" {
+  type = bool
 }
 
 variable "cpu_architecture" {
@@ -45,7 +48,7 @@ variable "force_destroy" {
 variable "nodes" {
   type = map(object({
     id              = number
-    host            = string
+    endpoint        = string
     kafka_advertise = string
     subnet_id       = string
     zone            = string
@@ -54,10 +57,6 @@ variable "nodes" {
 
 variable "ports" {
   type = map(number)
-}
-
-variable "routing" {
-  type = string
 }
 
 variable "node_security_group" {

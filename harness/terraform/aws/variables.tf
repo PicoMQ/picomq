@@ -68,7 +68,7 @@ variable "zone_count" {
   validation {
     condition = var.zone_count == null || (
       var.zone_count >= 1 &&
-      var.zone_count <= (var.vpc_id == null ? 2 : length(var.private_subnet_ids))
+      var.zone_count <= local.subnet_count
     )
     error_message = "zone_count must be at least 1 and at most the number of private subnets. A created network has two."
   }
@@ -121,11 +121,6 @@ variable "wal" {
   validation {
     condition     = var.wal == "object" || var.launch_type == "EC2"
     error_message = "A block WAL needs launch_type EC2. Fargate tasks cannot attach a shared volume as a device."
-  }
-
-  validation {
-    condition     = var.wal == "object" || var.node_count <= 16 * coalesce(var.zone_count, 2)
-    error_message = "A block WAL shares each volume with every node of its zone, and a volume attaches to at most 16 instances."
   }
 }
 

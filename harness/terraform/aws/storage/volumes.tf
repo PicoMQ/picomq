@@ -1,5 +1,5 @@
 resource "aws_ebs_volume" "wal" {
-  for_each = var.wal == "block" ? var.nodes : {}
+  for_each = var.create_wal_volumes ? var.nodes : {}
 
   availability_zone    = each.value.zone
   type                 = "io2"

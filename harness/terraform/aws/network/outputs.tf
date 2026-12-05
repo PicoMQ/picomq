@@ -4,18 +4,18 @@ output "vpc_id" {
 
 output "private_subnet_ids" {
   value = local.private_subnet_ids
+
+  depends_on = [aws_route.private_nat, aws_route_table_association.private, aws_vpc_endpoint.s3]
 }
 
 output "nodes" {
   value = local.nodes
+
+  depends_on = [aws_route.private_nat, aws_route_table_association.private, aws_vpc_endpoint.s3]
 }
 
 output "ports" {
   value = local.ports
-}
-
-output "routing" {
-  value = local.routing
 }
 
 output "node_security_group" {

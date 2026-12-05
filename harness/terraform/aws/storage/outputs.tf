@@ -41,8 +41,8 @@ output "policies" {
     secrets = {
       secrets = data.aws_iam_policy_document.secrets.json
     }
-    token = {
-      token = data.aws_iam_policy_document.bootstrap.json
+    bootstrap = {
+      bootstrap = data.aws_iam_policy_document.bootstrap.json
     }
   }
 }

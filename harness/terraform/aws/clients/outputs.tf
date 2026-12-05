@@ -1,3 +1,3 @@
 output "client_instance_id" {
-  value = one(aws_instance.client[*].id)
+  value = one(values(module.instances.ids))
 }

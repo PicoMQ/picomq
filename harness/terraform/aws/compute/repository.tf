@@ -1,4 +1,4 @@
-resource "aws_ecr_repository" "pico" {
+resource "aws_ecr_repository" "this" {
   count = var.create_repository ? 1 : 0
 
   name                 = var.project

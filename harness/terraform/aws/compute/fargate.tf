@@ -16,7 +16,7 @@ resource "aws_ecs_task_definition" "node" {
 
   container_definitions = jsonencode([
     {
-      name      = "pico"
+      name      = local.container
       image     = var.image
       essential = true
       portMappings = [
@@ -27,9 +27,9 @@ resource "aws_ecs_task_definition" "node" {
       logConfiguration = {
         logDriver = "awslogs"
         options = {
-          "awslogs-group"         = aws_cloudwatch_log_group.pico.name
+          "awslogs-group"         = aws_cloudwatch_log_group.nodes.name
           "awslogs-region"        = var.region
-          "awslogs-stream-prefix" = each.key
+          "awslogs-stream-prefix" = "node-${each.key}"
         }
       }
     }
@@ -69,13 +69,13 @@ resource "aws_ecs_service" "node" {
 
   load_balancer {
     target_group_arn = var.node_target_group_arns[each.key]
-    container_name   = "pico"
+    container_name   = local.container
     container_port   = var.ports.http
   }
 
   load_balancer {
     target_group_arn = var.kafka_target_group_arns[each.key]
-    container_name   = "pico"
+    container_name   = local.container
     container_port   = var.ports.kafka
   }
 

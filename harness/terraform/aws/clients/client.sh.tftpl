@@ -1,22 +1,18 @@
-#!/bin/bash
-set -euo pipefail
-
-dnf install -y docker
-systemctl enable --now docker
-
 cat > /usr/local/bin/pico <<'PICO'
 #!/bin/bash
 set -euo pipefail
 
+if [ "$(id -u)" != 0 ]; then
+  exec sudo --preserve-env=PICO_ENDPOINT,PICO_TOKEN "$0" "$@"
+fi
+
+if [ -z "$${PICO_TOKEN:-}" ]; then
+  PICO_TOKEN=$(/usr/local/bin/picomq-secret ${bootstrap_secret})
+fi
 : "$${PICO_ENDPOINT:=${endpoint}}"
-: "$${PICO_TOKEN:=$(aws secretsmanager get-secret-value --region ${region} --secret-id ${bootstrap_secret} --query SecretString --output text)}"
 export PICO_ENDPOINT PICO_TOKEN
 
+/usr/local/bin/picomq-pull >/dev/null
 exec docker run --rm --interactive --network host --env PICO_ENDPOINT --env PICO_TOKEN ${image} "$@"
 PICO
 chmod +x /usr/local/bin/pico
-
-%{ if ecr_registry != null ~}
-aws ecr get-login-password --region ${region} | docker login --username AWS --password-stdin ${ecr_registry}
-%{ endif ~}
-docker pull ${image}

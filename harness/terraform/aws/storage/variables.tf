@@ -32,8 +32,8 @@ variable "bootstrap_token" {
   sensitive = true
 }
 
-variable "wal" {
-  type = string
+variable "create_wal_volumes" {
+  type = bool
 }
 
 variable "wal_volume_size" {

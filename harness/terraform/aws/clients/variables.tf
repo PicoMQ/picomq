@@ -18,8 +18,11 @@ variable "image" {
   type = string
 }
 
-variable "ecr_registry" {
-  type = string
+variable "ecr" {
+  type = object({
+    registry = string
+    region   = string
+  })
 }
 
 variable "endpoint" {
