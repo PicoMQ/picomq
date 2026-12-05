@@ -24,7 +24,7 @@ use tokio::time::Instant;
 
 use crate::auth::TokenService;
 use crate::error::ServiceError;
-use crate::failover::{Factory, Failover};
+use crate::failover::Failover;
 use crate::group::GroupCoordinator;
 use crate::log::Log;
 use crate::overview::Overview;
@@ -32,6 +32,7 @@ use crate::ownership::MetadataOwnershipService;
 use crate::page::Page;
 use crate::service::S3StreamService;
 use crate::streams::Streams;
+use crate::takeover::{Factory, Takeover};
 use crate::topics::Topics;
 use crate::transfer::TransferWatcher;
 use crate::waiter::StreamWaiterRegistry;
@@ -54,12 +55,24 @@ pub struct NodeConfig {
     /// name (e.g. `"kafka"`).
     pub protocol_addresses: std::collections::BTreeMap<String, String>,
     pub cluster_id: String,
+    pub zone: String,
     pub heartbeat_interval: Duration,
     /// How long a node may go without a heartbeat before the cluster fences
     /// it.
     pub node_timeout: Duration,
     pub max_groups: usize,
     pub engine: Config,
+}
+
+impl NodeConfig {
+    pub fn timeout_beats(&self) -> u64 {
+        let beats = self
+            .node_timeout
+            .as_millis()
+            .div_ceil(self.heartbeat_interval.as_millis().max(1));
+
+        u64::try_from(beats).unwrap_or(u64::MAX).max(1)
+    }
 }
 
 impl Default for NodeConfig {
@@ -71,6 +84,7 @@ impl Default for NodeConfig {
             slots: 1,
             protocol_addresses: Default::default(),
             cluster_id: "picomq".to_owned(),
+            zone: String::new(),
             heartbeat_interval: Duration::from_secs(5),
             node_timeout: Duration::from_secs(30),
             max_groups: crate::group::DEFAULT_MAX_GROUPS,
@@ -117,6 +131,7 @@ impl PicoNode {
                 slots: config.slots,
                 protocol_addresses: config.protocol_addresses.clone(),
                 wal: wal.location(),
+                zone: config.zone.clone(),
             },
         )
         .await?;
@@ -195,6 +210,10 @@ impl PicoNode {
         wal: Arc<dyn Wal>,
         fenced: &watch::Sender<bool>,
     ) -> Result<S3StreamEngine, ServiceError> {
+        let recovered = handle.views().load().state.opening_count(handle.node_id()) == 0;
+        if recovered {
+            wal.format(handle.node_id(), handle.node_epoch()).await?;
+        }
         let own = wal.open(handle.node_id(), handle.node_epoch()).await?;
         let engine = Config {
             node_id: config.node_id as u32,
@@ -208,7 +227,11 @@ impl PicoNode {
             .write_ahead_log(own)
             .stream_manager(Arc::new(handle.stream_manager()))
             .object_manager(Arc::new(handle.object_manager()))
-            .failover_factory(Arc::new(Factory::new(handle.clone(), wal)))
+            .failover_factory(Arc::new(Factory::new(
+                handle.clone(),
+                wal,
+                &config.cluster_id,
+            )))
             .storage_failure_handler(Arc::new(FenceHandler(fenced.clone())))
             .build()
             .await?)
@@ -382,13 +405,26 @@ impl PicoNode {
         let failover = Failover {
             handle: self.handle.clone(),
             views: self.views.clone(),
-            engine: self.engine.clone(),
             streams: self.service.streams().clone(),
-            heartbeat_interval: self.config.heartbeat_interval,
-            node_timeout: self.config.node_timeout,
+            timeout_beats: self.config.timeout_beats(),
         };
 
         tokio::spawn(failover.run(leadership, tick))
+    }
+
+    pub fn spawn_takeover(
+        &self,
+        leadership: watch::Receiver<bool>,
+        tick: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let takeover = Takeover {
+            handle: self.handle.clone(),
+            views: self.views.clone(),
+            engine: self.engine.clone(),
+            timeout_beats: self.config.timeout_beats(),
+        };
+
+        tokio::spawn(takeover.run(leadership, tick))
     }
 
     pub fn fenced(&self) -> watch::Receiver<bool> {
@@ -479,14 +515,15 @@ fn spawn_liveness(
     })
 }
 
-/// Stops the node once its WAL is fenced: another node took it over.
+/// Stops the node once its WAL is fenced: another node took it over, or a
+/// block WAL failed a write.
 struct FenceHandler(watch::Sender<bool>);
 
 #[async_trait]
 impl StorageFailureHandler for FenceHandler {
     async fn handle(&self, error: &StreamError) {
         if let StreamError::Wal(WalError::Fenced { .. }) = error {
-            tracing::error!(%error, "this node's WAL was taken over, stopping");
+            tracing::error!(%error, "this node's WAL is fenced, stopping");
             self.0.send_replace(true);
         }
     }

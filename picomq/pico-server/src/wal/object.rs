@@ -1,7 +1,3 @@
-//! A node's write-ahead log: its own, opened at its registered epoch and
-//! fenced against takeovers, and a fenced node's, opened by the leader to
-//! recover it.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -11,25 +7,7 @@ use s3stream::{
     WriteAheadLogTrait,
 };
 
-#[async_trait]
-pub trait Wal: Send + Sync {
-    /// Where the WAL lives, recorded on the node's registration so another
-    /// node can take it over.
-    fn location(&self) -> String;
-
-    /// Opens this node's WAL. Writes fail once another node takes it over.
-    async fn open(
-        &self,
-        node_id: i32,
-        epoch: i64,
-    ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError>;
-
-    /// Opens a fenced node's WAL to recover it, fencing its writer.
-    async fn take_over(
-        &self,
-        request: &FailoverRequest,
-    ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError>;
-}
+use super::Wal;
 
 /// A WAL in object storage, fenced by a reservation object. A node writes
 /// only while the reservation still names its epoch, and a takeover rewrites
@@ -47,6 +25,12 @@ impl ObjectWal {
             location: location.to_owned(),
             storage,
         }
+    }
+
+    pub fn at(cluster_id: &str, location: &str) -> Result<Self, StreamError> {
+        let storage = Arc::new(ObjectStoreAdapter::from_bucket_uri(location)?);
+
+        Ok(Self::new(cluster_id, location, storage))
     }
 
     fn storage_for(&self, location: &str) -> Result<Arc<dyn ObjectStorageTrait>, StreamError> {
@@ -85,6 +69,10 @@ impl ObjectWal {
 impl Wal for ObjectWal {
     fn location(&self) -> String {
         self.location.clone()
+    }
+
+    async fn format(&self, _: i32, _: i64) -> Result<(), StreamError> {
+        Ok(())
     }
 
     async fn open(

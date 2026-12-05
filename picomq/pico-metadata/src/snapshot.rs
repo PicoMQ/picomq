@@ -49,6 +49,7 @@ pub fn encode(state: &MetadataState) -> Bytes {
         buf.put_u32_le(node.slots);
         put_str_map(&mut buf, &node.protocol_addresses);
         put_str(&mut buf, &node.wal);
+        put_str(&mut buf, &node.zone);
         buf.put_u64_le(node.heartbeats);
         buf.put_u8(u8::from(node.fenced));
     }
@@ -151,6 +152,7 @@ pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
         let slots = get_u32(&mut buf)?;
         let protocol_addresses = get_str_map(&mut buf)?;
         let wal = get_str(&mut buf)?;
+        let zone = get_str(&mut buf)?;
         let heartbeats = get_u64(&mut buf)?;
         let fenced = match get_u8(&mut buf)? {
             0 => false,
@@ -166,6 +168,7 @@ pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
                 slots,
                 protocol_addresses,
                 wal,
+                zone,
                 heartbeats,
                 fenced,
             },
@@ -370,7 +373,7 @@ checked_get!(get_i64, i64, get_i64_le, 8);
 mod tests {
     use super::*;
     use crate::apply::apply;
-    use crate::command::{MetadataCommand, Proposer};
+    use crate::command::{MetadataCommand, Proposer, Registration};
     use s3stream::{CommitStreamSetObjectRequest, CompactStreamObjectRequest, ObjectStreamRange};
 
     /// A state exercising every section: streams (opened + closed), nodes with
@@ -385,8 +388,9 @@ mod tests {
         ] {
             apply(
                 &mut state,
-                &MetadataCommand::RegisterNode {
+                &MetadataCommand::RegisterNode(Registration {
                     wal: format!("2@s3://wal/node-{node_id}"),
+                    zone: format!("zone-{}", node_id % 2),
                     node_id,
                     node_epoch,
                     http_address: addr.into(),
@@ -399,7 +403,7 @@ mod tests {
                             )])
                         })
                         .unwrap_or_default(),
-                },
+                }),
             )
             .unwrap();
         }

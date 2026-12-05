@@ -8,6 +8,7 @@ mod config;
 mod io;
 mod serve;
 mod stream;
+mod wal;
 
 use clap::{Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
@@ -18,6 +19,7 @@ use crate::bench::BenchArgs;
 use crate::config::ConfigCommand;
 use crate::serve::ServeArgs;
 use crate::stream::{Endpoint, StreamCommand};
+use crate::wal::WalCommand;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -57,6 +59,10 @@ enum Command {
     /// Manage stored credentials.
     #[command(subcommand)]
     Auth(AuthCommand),
+
+    /// Operate on a node's write-ahead log while the node is stopped.
+    #[command(subcommand)]
+    Wal(WalCommand),
 }
 
 #[tokio::main]
@@ -102,9 +108,14 @@ async fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
     if let Command::Auth(command) = command {
         return Ok(auth::run(command, &endpoint).await?);
     }
+    if let Command::Wal(command) = command {
+        return Ok(wal::run(command).await?);
+    }
     let target = endpoint.resolve()?;
     match command {
-        Command::Config(_) | Command::Admin(_) | Command::Auth(_) => unreachable!("handled above"),
+        Command::Config(_) | Command::Admin(_) | Command::Auth(_) | Command::Wal(_) => {
+            unreachable!("handled above")
+        }
         Command::Stream(command) => Ok(stream::run(&target, command).await?),
         Command::Bench(args) => Ok(bench::run(&target, args).await?),
         Command::Serve(args) => {

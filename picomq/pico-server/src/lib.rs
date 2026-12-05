@@ -17,6 +17,7 @@ pub mod record;
 pub mod retention;
 pub mod service;
 pub mod streams;
+mod takeover;
 mod timestamps;
 pub mod topic;
 pub mod topics;

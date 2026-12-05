@@ -64,13 +64,18 @@ pub struct ServeArgs {
     )]
     storage: String,
 
-    /// WAL location: a bucket URI, or a postgres:// URL to keep the WAL in
-    /// Postgres. Defaults to the data bucket with its own bucket id
+    /// WAL location: a bucket URI. Defaults to the data bucket with its own
+    /// bucket id
     #[arg(long, env = "PICO_WAL", allow_hyphen_values = true)]
     wal: Option<String>,
 
     #[arg(long, env = "PICO_CLUSTER_ID", default_value = "picomq")]
     cluster_id: String,
+
+    /// Zone this node runs in. Nodes of one zone take over each other's
+    /// block WAL
+    #[arg(long, env = "PICO_ZONE", default_value = "")]
+    zone: String,
 
     /// `--routing`).
     #[arg(long, value_enum, env = "PICO_ROUTING", default_value_t = RoutingArg::Redirect)]
@@ -252,6 +257,7 @@ impl ServeArgs {
             storage_uri: self.storage,
             wal_uri: self.wal,
             cluster_id: self.cluster_id,
+            zone: self.zone,
             routing_mode: match self.routing {
                 RoutingArg::Redirect => RoutingMode::Redirect,
                 RoutingArg::Local => RoutingMode::LocalAlways,

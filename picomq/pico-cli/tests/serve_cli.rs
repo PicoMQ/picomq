@@ -247,6 +247,30 @@ async fn sigterm_hands_the_node_off_and_exits_cleanly() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_killed_node_with_a_block_wal_fails_over_to_its_zone_peer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    for node_id in [1, 2] {
+        std::fs::File::create(path.join(format!("wal-{node_id}")))
+            .unwrap()
+            .set_len(256 << 20)
+            .unwrap();
+    }
+
+    kill_and_fail_over(
+        dir.path(),
+        |node_id| {
+            let device = path.join(format!("wal-{node_id}"));
+
+            format!("0@block://{}?reservation=none", device.display())
+        },
+        &["--zone", "a"],
+    )
+    .await;
+}
+
 #[tokio::test]
 async fn a_killed_node_fails_over_to_the_survivor() {
     let dir = tempfile::tempdir().unwrap();
@@ -258,17 +282,4 @@ async fn a_killed_node_fails_over_to_the_survivor() {
         &[],
     )
     .await;
-}
-
-#[tokio::test]
-#[ignore = "run explicitly: PICO_TEST_PG_URL=postgres://... cargo test -p picomq-cli --test serve_cli -- --ignored"]
-async fn a_killed_node_fails_over_from_a_postgres_wal() {
-    let url = std::env::var("PICO_TEST_PG_URL").expect("PICO_TEST_PG_URL is not set");
-    let dir = tempfile::tempdir().unwrap();
-    let cluster = format!(
-        "failover-{}",
-        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
-    );
-
-    kill_and_fail_over(dir.path(), |_| url.clone(), &["--cluster-id", &cluster]).await;
 }

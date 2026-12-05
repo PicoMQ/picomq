@@ -111,6 +111,7 @@ pub struct ServerConfig {
     /// when unset.
     pub wal_uri: Option<String>,
     pub cluster_id: String,
+    pub zone: String,
     pub routing_mode: RoutingMode,
     pub slots: u32,
     pub heartbeat_interval: Duration,
@@ -155,6 +156,7 @@ impl Default for ServerConfig {
             storage_uri: "-2@file://./objects".to_owned(),
             wal_uri: None,
             cluster_id: "picomq".to_owned(),
+            zone: String::new(),
             routing_mode: RoutingMode::Redirect,
             slots: 1,
             heartbeat_interval: Duration::from_secs(5),

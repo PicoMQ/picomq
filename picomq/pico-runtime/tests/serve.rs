@@ -199,6 +199,19 @@ async fn liveness_settings_are_validated() {
 }
 
 #[tokio::test]
+async fn a_block_wal_needs_a_zone() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = ServerConfig {
+        wal_uri: Some("0@block:///dev/disk/by-id/wal".into()),
+        ..config(dir.path(), HttpProtocol::Pico, 1)
+    };
+
+    let refused = picomq_runtime::start(config).await.err().unwrap();
+
+    assert!(matches!(refused, RuntimeError::Zone), "{refused}");
+}
+
+#[tokio::test]
 async fn auth_off_refuses_non_loopback_binds() {
     let dir = tempfile::tempdir().unwrap();
     let mut refused = config(dir.path(), HttpProtocol::Pico, 1);

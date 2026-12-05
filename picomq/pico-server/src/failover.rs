@@ -1,67 +1,30 @@
 //! Node failover, run by the lease holder: fence nodes that stopped
-//! heartbeating, then recover their WALs and move their streams to live
-//! nodes.
+//! heartbeating, then move their streams to live nodes once a WAL takeover
+//! has closed them.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use picomq_metadata::{MetadataNodeHandle, MetadataState, NodeRow, Proposer, ViewPublisher};
-use s3stream::{
-    Client as _, Error as StreamError, FailoverFactory, FailoverRequest, ObjectManagerTrait,
-    S3StreamEngine, StreamManagerTrait, WriteAheadLogTrait,
-};
 use tokio::sync::watch;
 
 use crate::error::ServiceError;
 use crate::leadership;
 use crate::log::stream_id_key;
 use crate::streams::Streams;
-use crate::wal::Wal;
-
-pub(crate) struct Factory {
-    handle: MetadataNodeHandle,
-    wal: Arc<dyn Wal>,
-}
-
-impl Factory {
-    pub(crate) fn new(handle: MetadataNodeHandle, wal: Arc<dyn Wal>) -> Self {
-        Self { handle, wal }
-    }
-}
-
-#[async_trait]
-impl FailoverFactory for Factory {
-    fn get_stream_manager(&self, node_id: u32, _epoch: u64) -> Arc<dyn StreamManagerTrait> {
-        Arc::new(self.handle.stream_manager_of(node_id as i32))
-    }
-
-    fn get_object_manager(&self, _node_id: u32, _epoch: u64) -> Arc<dyn ObjectManagerTrait> {
-        Arc::new(self.handle.object_manager())
-    }
-
-    async fn get_wal(
-        &self,
-        request: &FailoverRequest,
-    ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
-        self.wal.take_over(request).await
-    }
-}
 
 pub(crate) struct Failover {
     pub(crate) handle: MetadataNodeHandle,
     pub(crate) views: Arc<ViewPublisher>,
-    pub(crate) engine: Arc<S3StreamEngine>,
     pub(crate) streams: Arc<Streams>,
-    pub(crate) heartbeat_interval: Duration,
-    pub(crate) node_timeout: Duration,
+    pub(crate) timeout_beats: u64,
 }
 
 impl Failover {
     pub(crate) async fn run(self, mut leadership: watch::Receiver<bool>, tick: Duration) {
         let local = self.handle.proposer();
-        let mut liveness = Liveness::new(self.heartbeat_interval, self.node_timeout);
+        let mut liveness = Liveness::new(self.timeout_beats);
 
         while let Some(leading) = leadership::tick(&mut leadership, tick).await {
             let view = self.views.load();
@@ -94,12 +57,12 @@ impl Failover {
                 if !*leadership.borrow() {
                     break;
                 }
-                self.take_over(&view.state, row).await;
+                self.move_streams(&view.state, row).await;
             }
         }
     }
 
-    async fn take_over(&self, state: &MetadataState, row: &NodeRow) {
+    async fn move_streams(&self, state: &MetadataState, row: &NodeRow) {
         for stream_id in state.placed_on(row.node_id) {
             let moved = if state.get_kv(&stream_id_key(stream_id)).is_none() {
                 self.streams.destroy(stream_id).await
@@ -121,23 +84,6 @@ impl Failover {
                 tracing::warn!(%error, stream_id, "stream of a fenced node not moved");
             }
         }
-
-        let opened = state
-            .opening_by_node()
-            .range((row.node_id, 0)..=(row.node_id, u64::MAX))
-            .next()
-            .is_some();
-        if opened {
-            let request = FailoverRequest {
-                node_id: row.node_id as u32,
-                node_epoch: row.epoch as u64,
-                wal_config: row.wal.clone(),
-            };
-
-            if let Err(error) = self.engine.failover(request).await {
-                tracing::warn!(%error, node_id = row.node_id, "wal takeover failed");
-            }
-        }
     }
 }
 
@@ -152,12 +98,9 @@ struct Liveness {
 }
 
 impl Liveness {
-    fn new(heartbeat_interval: Duration, node_timeout: Duration) -> Self {
-        let beats = node_timeout
-            .as_millis()
-            .div_ceil(heartbeat_interval.as_millis().max(1));
+    fn new(beats: u64) -> Self {
         Self {
-            beats: u64::try_from(beats).unwrap_or(u64::MAX).max(1),
+            beats,
             since: HashMap::new(),
         }
     }
@@ -197,26 +140,26 @@ impl Liveness {
 
 #[cfg(test)]
 mod tests {
-    use picomq_metadata::{MetadataCommand, apply};
+    use picomq_metadata::{MetadataCommand, Registration, apply};
 
     use super::*;
 
-    const INTERVAL: Duration = Duration::from_secs(5);
-    const TIMEOUT: Duration = Duration::from_secs(30);
+    const BEATS: u64 = 6;
     const LEADER: Proposer = Proposer {
         node_id: 1,
         node_epoch: 10,
     };
 
     fn register(state: &mut MetadataState, node_id: i32, node_epoch: i64) {
-        let command = MetadataCommand::RegisterNode {
+        let command = MetadataCommand::RegisterNode(Registration {
             node_id,
             node_epoch,
             http_address: String::new(),
             slots: 1,
             protocol_addresses: Default::default(),
             wal: String::new(),
-        };
+            zone: String::new(),
+        });
         apply(state, &command).unwrap();
     }
 
@@ -242,19 +185,9 @@ mod tests {
     }
 
     #[test]
-    fn the_timeout_is_counted_in_heartbeats() {
-        assert_eq!(Liveness::new(INTERVAL, TIMEOUT).beats, 6);
-        assert_eq!(
-            Liveness::new(Duration::from_secs(4), TIMEOUT).beats,
-            8,
-            "a partial interval rounds up"
-        );
-    }
-
-    #[test]
     fn silent_nodes_are_reported_after_the_leader_heartbeats_through_the_timeout() {
         let mut state = cluster();
-        let mut liveness = Liveness::new(INTERVAL, TIMEOUT);
+        let mut liveness = Liveness::new(BEATS);
         assert!(liveness.dead(&state, LEADER).is_empty());
 
         leader_heartbeats(&mut state, 5);
@@ -268,7 +201,7 @@ mod tests {
     #[test]
     fn a_leader_whose_heartbeats_stop_reports_nobody() {
         let state = cluster();
-        let mut liveness = Liveness::new(INTERVAL, TIMEOUT);
+        let mut liveness = Liveness::new(BEATS);
         liveness.dead(&state, LEADER);
 
         for _ in 0..100 {
@@ -290,7 +223,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut liveness = Liveness::new(INTERVAL, TIMEOUT);
+        let mut liveness = Liveness::new(BEATS);
         liveness.dead(&state, LEADER);
 
         leader_heartbeats(&mut state, 6);
@@ -306,7 +239,7 @@ mod tests {
     #[test]
     fn a_new_epoch_restarts_the_clock() {
         let mut state = cluster();
-        let mut liveness = Liveness::new(INTERVAL, TIMEOUT);
+        let mut liveness = Liveness::new(BEATS);
         liveness.dead(&state, LEADER);
 
         leader_heartbeats(&mut state, 3);

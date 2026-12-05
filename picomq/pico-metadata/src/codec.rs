@@ -8,7 +8,7 @@ use s3stream::{
     StreamMetadata, StreamObject, StreamState,
 };
 
-use crate::command::{MetadataCommand, MetadataResult, Proposer};
+use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 
 /// Current command/result wire version. Bumped on any layout change. Decoders
 /// Pre-release: no compatibility shims for older layouts. Bump only once
@@ -166,20 +166,22 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
     }
 
     match command {
-        MetadataCommand::RegisterNode {
+        MetadataCommand::RegisterNode(Registration {
             node_id,
             node_epoch,
             http_address,
             slots,
             protocol_addresses,
             wal,
-        } => {
+            zone,
+        }) => {
             buf.put_i32_le(*node_id);
             buf.put_i64_le(*node_epoch);
             put_str(buf, http_address);
             buf.put_u32_le(*slots);
             put_str_map(buf, protocol_addresses);
             put_str(buf, wal);
+            put_str(buf, zone);
         }
         MetadataCommand::SetNodeSlots { node_id, slots, .. } => {
             buf.put_i32_le(*node_id);
@@ -306,14 +308,15 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
 fn get_command_body(buf: &mut &[u8]) -> Result<MetadataCommand, CodecError> {
     let type_code = get_u8(buf)?;
     if type_code == 10 {
-        return Ok(MetadataCommand::RegisterNode {
+        return Ok(MetadataCommand::RegisterNode(Registration {
             node_id: get_i32(buf)?,
             node_epoch: get_i64(buf)?,
             http_address: get_str(buf)?,
             slots: get_u32(buf)?,
             protocol_addresses: get_str_map(buf)?,
             wal: get_str(buf)?,
-        });
+            zone: get_str(buf)?,
+        }));
     }
 
     Ok(match type_code {
@@ -763,8 +766,9 @@ mod tests {
                 proposer: Proposer::new(1, 10),
                 now_ms: 99,
             },
-            MetadataCommand::RegisterNode {
+            MetadataCommand::RegisterNode(Registration {
                 wal: "2@s3://wal/node-7".into(),
+                zone: "us-east-1a".into(),
                 node_id: 7,
                 node_epoch: 100,
                 http_address: "http://127.0.0.1:8080".into(),
@@ -773,15 +777,16 @@ mod tests {
                     "kafka".to_owned(),
                     "127.0.0.1:9092".to_owned(),
                 )]),
-            },
-            MetadataCommand::RegisterNode {
+            }),
+            MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
+                zone: String::new(),
                 node_id: 7,
                 node_epoch: 100,
                 http_address: "".into(),
                 slots: 1,
                 protocol_addresses: Default::default(),
-            },
+            }),
             MetadataCommand::PlaceStream {
                 proposer: Proposer::new(1, 10),
                 stream_id: 42,
@@ -993,18 +998,20 @@ mod tests {
                 "[a-z/]{0,32}",
                 1u32..8,
                 proptest::collection::btree_map("[a-z]{1,8}", "[a-z:]{0,16}", 0..3),
-                "[a-z0-9@:/]{0,24}"
+                "[a-z0-9@:/]{0,24}",
+                "[a-z0-9-]{0,12}"
             )
                 .prop_map(
-                    |(node_id, node_epoch, http_address, slots, protocol_addresses, wal)| {
-                        MetadataCommand::RegisterNode {
+                    |(node_id, node_epoch, http_address, slots, protocol_addresses, wal, zone)| {
+                        MetadataCommand::RegisterNode(Registration {
                             wal,
+                            zone,
                             node_id,
                             node_epoch,
                             http_address,
                             slots,
                             protocol_addresses,
-                        }
+                        })
                     }
                 ),
             (any::<u64>(), any::<Option<i32>>()).prop_map(|(stream_id, node_id)| {

@@ -277,7 +277,7 @@ mod tests {
     };
 
     use crate::apply::apply;
-    use crate::command::{MetadataCommand, MetadataResult, Proposer};
+    use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
     use crate::state::MetadataState;
 
     const NODE_1: i32 = 1;
@@ -304,8 +304,9 @@ mod tests {
         ] {
             apply(
                 &mut state,
-                &MetadataCommand::RegisterNode {
+                &MetadataCommand::RegisterNode(Registration {
                     wal: String::new(),
+                    zone: String::new(),
                     node_id,
                     node_epoch,
                     http_address: addr.into(),
@@ -315,7 +316,7 @@ mod tests {
                             std::collections::BTreeMap::from([("kafka".to_owned(), address)])
                         })
                         .unwrap_or_default(),
-                },
+                }),
             )
             .unwrap();
         }
