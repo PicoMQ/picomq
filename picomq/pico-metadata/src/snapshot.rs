@@ -8,9 +8,14 @@ use crate::state::{
     MetadataState, NodeRow, PendingTransfer, StreamObjectRow, StreamRow, StreamSetObjectRow,
 };
 
-/// Current snapshot format version. Pre-release: no compatibility shims for
-/// older layouts. Bump only once real deployments have snapshots to migrate.
-pub const SNAPSHOT_VERSION: u8 = 0;
+/// Current snapshot format version, bumped on any layout change. Every
+/// earlier version is still read, because a node starts from the snapshot
+/// the release before it wrote.
+pub const SNAPSHOT_VERSION: u8 = 1;
+
+/// The first version whose nodes carry a zone. Version 0 is the layout of
+/// the 0.1 releases.
+const ZONE_VERSION: u8 = 1;
 
 /// Snapshot decode failures (corrupt archive, unknown version).
 #[derive(Debug, thiserror::Error)]
@@ -116,7 +121,7 @@ pub fn encode(state: &MetadataState) -> Bytes {
 pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
     let mut buf = bytes;
     let version = get_u8(&mut buf)?;
-    if version != SNAPSHOT_VERSION {
+    if version > SNAPSHOT_VERSION {
         return Err(SnapshotError::UnsupportedVersion(version));
     }
 
@@ -152,7 +157,11 @@ pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
         let slots = get_u32(&mut buf)?;
         let protocol_addresses = get_str_map(&mut buf)?;
         let wal = get_str(&mut buf)?;
-        let zone = get_str(&mut buf)?;
+        let zone = if version >= ZONE_VERSION {
+            get_str(&mut buf)?
+        } else {
+            String::new()
+        };
         let heartbeats = get_u64(&mut buf)?;
         let fenced = match get_u8(&mut buf)? {
             0 => false,
@@ -556,6 +565,59 @@ mod tests {
     #[test]
     fn encoding_is_deterministic() {
         assert_eq!(encode(&rich_state()), encode(&rich_state()));
+    }
+
+    #[test]
+    fn a_snapshot_written_by_0_1_3_decodes_with_no_zone() {
+        let written = hex::decode("0001000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000001010000000200000000000000010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c000000000000000000020000001400000000000000000000000100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000").unwrap();
+
+        let state = decode(&written).unwrap();
+
+        let nodes: Vec<NodeRow> = state.nodes().values().cloned().collect();
+        assert_eq!(
+            nodes,
+            [
+                NodeRow {
+                    node_id: 1,
+                    epoch: 10,
+                    http_address: "http://pico-1.picomq.internal".into(),
+                    slots: 2,
+                    protocol_addresses: std::collections::BTreeMap::from([(
+                        "kafka".to_owned(),
+                        "kafka.picomq.internal:9092".to_owned(),
+                    )]),
+                    wal: "-1@s3://bucket/wal".into(),
+                    zone: String::new(),
+                    heartbeats: 0,
+                    fenced: false,
+                },
+                NodeRow {
+                    node_id: 2,
+                    epoch: 20,
+                    http_address: String::new(),
+                    slots: 1,
+                    protocol_addresses: Default::default(),
+                    wal: String::new(),
+                    zone: String::new(),
+                    heartbeats: 0,
+                    fenced: true,
+                },
+            ]
+        );
+        let stream = &state.streams()[&0];
+        assert_eq!((stream.node_id, stream.state), (1, StreamState::Opened));
+        assert!(state.holds_open_streams(1));
+    }
+
+    #[test]
+    fn a_snapshot_read_from_0_1_3_is_written_at_the_current_version() {
+        let written = hex::decode("0001000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000001010000000200000000000000010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c000000000000000000020000001400000000000000000000000100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000").unwrap();
+        let state = decode(&written).unwrap();
+
+        let rewritten = encode(&state);
+
+        assert_eq!(rewritten[0], SNAPSHOT_VERSION);
+        assert_eq!(encode(&decode(&rewritten).unwrap()), rewritten);
     }
 
     #[test]

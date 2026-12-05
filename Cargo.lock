@@ -2389,6 +2389,7 @@ dependencies = [
  "arc-swap",
  "async-trait",
  "bytes",
+ "hex",
  "imbl",
  "picomq-common",
  "proptest",
