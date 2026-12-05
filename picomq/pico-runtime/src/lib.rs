@@ -334,7 +334,7 @@ pub async fn format_wal(
             location: location.to_owned(),
         });
     }
-    let host = s3stream::block::host::current().map_err(RuntimeError::BlockWal)?;
+    let host = s3stream::block::current_host().map_err(RuntimeError::BlockWal)?;
 
     BlockWal::format_at(host.as_ref(), cluster_id, location, node_id, 0)
         .await
@@ -359,7 +359,7 @@ fn open_wal(
     if config.zone.is_empty() {
         return Err(RuntimeError::Zone);
     }
-    let host = s3stream::block::host::current().map_err(RuntimeError::BlockWal)?;
+    let host = s3stream::block::current_host().map_err(RuntimeError::BlockWal)?;
 
     Ok(Arc::new(BlockWal::new(
         &config.cluster_id,

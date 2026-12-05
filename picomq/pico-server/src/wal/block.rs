@@ -2,7 +2,7 @@ use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use picomq_metadata::ViewPublisher;
-use s3stream::block::{BlockWalConfig, BlockWalService, Host, Reservation};
+use s3stream::block::{BlockWalConfig, BlockWalService, Host, ReservationMode};
 use s3stream::{
     Error as StreamError, FailoverRequest, NoopReservationService, ReservationService, WalError,
     WriteAheadLogTrait,
@@ -46,7 +46,7 @@ impl BlockWal {
         epoch: i64,
     ) -> Result<(), StreamError> {
         let config = config(cluster_id, location, node_id as u32, epoch as u64)?;
-        let own = BlockWalService::owner(host, config).map_err(WalError::from)?;
+        let own = BlockWalService::open_owner(host, config).map_err(WalError::from)?;
 
         Ok(own.format().await?)
     }
@@ -55,7 +55,7 @@ impl BlockWal {
         &self,
         config: &BlockWalConfig,
     ) -> Result<Arc<dyn ReservationService>, WalError> {
-        if config.reservation == Reservation::None {
+        if config.reservation_mode == ReservationMode::None {
             return Ok(Arc::new(NoopReservationService));
         }
 
@@ -101,8 +101,8 @@ impl Wal for BlockWal {
             node_id as u32,
             epoch as u64,
         )?;
-        let own =
-            BlockWalService::owner(self.host.as_ref(), config.clone()).map_err(WalError::from)?;
+        let own = BlockWalService::open_owner(self.host.as_ref(), config.clone())
+            .map_err(WalError::from)?;
 
         let peers = Peers::spawn(
             self.host.clone(),
@@ -131,7 +131,7 @@ impl Wal for BlockWal {
         } = request;
         let config = config(&self.cluster_id, wal_config, *node_id, *node_epoch)?;
         let reservation = self.peer_reservation(&config).await?;
-        let taken = BlockWalService::takeover(self.host.as_ref(), config, reservation)
+        let taken = BlockWalService::open_takeover(self.host.as_ref(), config, reservation)
             .map_err(WalError::from)?;
 
         Ok(Arc::new(taken))

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use picomq_metadata::{
     MetadataCommand, MetadataState, MetadataView, Registration, ViewPublisher, apply,
 };
-use s3stream::block::{BLOCK, MemoryDevice, MemoryHost, RING_START};
+use s3stream::block::{BLOCK_SIZE, MemoryDevice, MemoryHost, RING_START};
 
 pub(super) const CLUSTER: &str = "picomq";
 pub(super) const ZONE: &str = "a";
@@ -21,7 +21,7 @@ pub(super) fn devices(node_ids: &[i32]) -> Vec<(i32, Arc<MemoryDevice>)> {
     node_ids
         .iter()
         .map(|node_id| {
-            let device = MemoryDevice::new(RING_START + 64 * BLOCK);
+            let device = MemoryDevice::new(RING_START + 64 * BLOCK_SIZE);
 
             (*node_id, Arc::new(device))
         })

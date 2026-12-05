@@ -14,7 +14,7 @@ use picomq_server::{
     AppendBatchResult, AppendCommand, CreateCommand, ErrorKind, Log, LogRecord, MAX_NEW_PARTITIONS,
     NodeConfig, OffsetToken, PicoNode, Retention, ServiceError, Topic, Topics, partition_log,
 };
-use s3stream::block::{BLOCK, MemoryDevice, MemoryHost, RING_START};
+use s3stream::block::{BLOCK_SIZE, MemoryDevice, MemoryHost, RING_START};
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait, StreamState};
 
 async fn start_node(
@@ -3115,7 +3115,7 @@ impl Zone {
     }
 
     fn attach_new_device(&self, node_id: i32) {
-        let device = Arc::new(MemoryDevice::new(RING_START + 256 * BLOCK));
+        let device = Arc::new(MemoryDevice::new(RING_START + 256 * BLOCK_SIZE));
         for (_, host) in &self.hosts {
             host.attach(format!("/dev/wal-{node_id}"), device.clone());
         }
@@ -3137,7 +3137,7 @@ impl Zone {
     }
 
     fn crash(&self, node_id: i32) {
-        self.host(node_id).exit();
+        self.host(node_id).exit_process();
     }
 
     async fn start(&self, node_id: i32) -> Result<PicoNode, ServiceError> {

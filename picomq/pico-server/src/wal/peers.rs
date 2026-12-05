@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use picomq_metadata::{MetadataState, ViewPublisher};
-use s3stream::block::{BlockReservationService, BlockWalConfig, Host, Reservation};
+use s3stream::block::{BlockReservationService, BlockWalConfig, Host, ReservationMode};
 
 pub(super) struct Peers {
     registrations: Arc<Registrations>,
@@ -76,7 +76,7 @@ impl Registrations {
             .values()
             .filter(|row| row.node_id as u32 != self.own.node_id && row.zone == self.zone)
             .filter_map(|row| BlockWalConfig::from_uri(&row.wal).ok())
-            .filter(|device| device.reservation == Reservation::Device)
+            .filter(|device| device.reservation_mode == ReservationMode::Device)
             .collect()
     }
 
@@ -97,7 +97,7 @@ impl Registrations {
             Some(reservation) => reservation,
             None => self.open(device)?,
         };
-        if !reservation.registered()? {
+        if !reservation.verify_registration()? {
             reservation.join()?;
         }
 
@@ -127,7 +127,7 @@ mod tests {
     use std::time::Duration;
 
     use s3stream::block::MemoryHost;
-    use s3stream::block::reservation::key;
+    use s3stream::block::reservation_key;
 
     use super::super::testing::{CLUSTER, ZONE, devices, host, location, path, state, views};
     use super::*;
@@ -174,9 +174,12 @@ mod tests {
 
         let paths: Vec<&str> = peers.iter().map(|device| device.path.as_str()).collect();
         assert_eq!(paths, ["/dev/wal-2"]);
-        assert_eq!(host.registered(&path(2)).unwrap(), Some(key(CLUSTER, 1, 1)));
+        assert_eq!(
+            host.registration(&path(2)).unwrap(),
+            Some(reservation_key(CLUSTER, 1, 1))
+        );
         for other in [1, 3, 5] {
-            assert_eq!(host.registered(&path(other)).unwrap(), None);
+            assert_eq!(host.registration(&path(other)).unwrap(), None);
         }
     }
 
@@ -188,11 +191,14 @@ mod tests {
         registrations.keep(&[device(2)]);
 
         host.controller_reset(&path(2)).unwrap();
-        let lost = host.registered(&path(2)).unwrap();
+        let lost = host.registration(&path(2)).unwrap();
         registrations.keep(&[device(2)]);
 
         assert_eq!(lost, None);
-        assert_eq!(host.registered(&path(2)).unwrap(), Some(key(CLUSTER, 1, 1)));
+        assert_eq!(
+            host.registration(&path(2)).unwrap(),
+            Some(reservation_key(CLUSTER, 1, 1))
+        );
     }
 
     #[test]
@@ -227,7 +233,7 @@ mod tests {
 
         registrations.keep(&[device(2), device(3)]);
 
-        assert!(host.registered(&path(3)).unwrap().is_some());
+        assert!(host.registration(&path(3)).unwrap().is_some());
     }
 
     #[tokio::test]
@@ -238,12 +244,12 @@ mod tests {
         let peers = Peers::spawn(host.clone(), views, own(1), ZONE.into());
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while host.registered(&path(2)).unwrap().is_none() {
+        while host.registration(&path(2)).unwrap().is_none() {
             assert!(tokio::time::Instant::now() < deadline, "never registered");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         host.controller_reset(&path(2)).unwrap();
-        while host.registered(&path(2)).unwrap().is_none() {
+        while host.registration(&path(2)).unwrap().is_none() {
             assert!(
                 tokio::time::Instant::now() < deadline,
                 "never registered again"
