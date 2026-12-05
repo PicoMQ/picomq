@@ -14,9 +14,9 @@
 #             ownership redirects, groups across nodes, Rust, TypeScript and Go cluster suites
 #             console e2e with sign in and partition moves
 #             Kafka partitions across nodes, admin APIs, failover of a killed node
-#   chaos     two nodes under faults: paused nodes, a paused leader, a paused
-#             Postgres and a clean stop lose no acknowledged write and fence
-#             no healthy node
+#   chaos     two nodes under faults: paused and killed nodes, a paused leader,
+#             a paused Postgres, a whole cluster killed and a clean stop lose
+#             no acknowledged write and fence no healthy node
 #   ds        two nodes, Durable Streams HTTP + Kafka, auth off
 #             Go Durable Streams live and cluster suites
 #   tls       two nodes, Pico HTTPS + Kafka SASL_SSL, auth required
@@ -136,8 +136,8 @@ run_cluster() {
 
 run_chaos() {
   export PICO_PROTOCOL=pico PICO_AUTH=required
-  export PICO_ENDPOINT="$NODE1" PICO_KAFKA="$KAFKA" PICO_KAFKA_2="$KAFKA2" PICO_ADMIN_2="$ADMIN2"
-  export PICO_COMPOSE="docker compose $(compose_files chaos)"
+  export PICO_ENDPOINT="$NODE1" PICO_KAFKA="$KAFKA,$KAFKA2" PICO_ADMINS="$ADMIN1,$ADMIN2"
+  export PICO_FAULTS="$ROOT/harness/aio/faults.sh"
 
   wait_ready "$ADMIN1" &&
     wait_ready "$ADMIN2" &&
