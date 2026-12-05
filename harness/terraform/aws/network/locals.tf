@@ -1,7 +1,17 @@
 locals {
-  create_network = var.vpc_id == null
-
+  create_network     = var.vpc_id == null
   create_s3_endpoint = local.create_network || var.create_s3_endpoint
+
+  vpc_id             = local.create_network ? aws_vpc.this[0].id : var.vpc_id
+  private_subnet_ids = local.create_network ? aws_subnet.private[*].id : var.private_subnet_ids
+  allowed_cidrs      = length(var.allowed_cidrs) > 0 ? var.allowed_cidrs : [data.aws_vpc.selected.cidr_block]
+
+  subnet_zones = local.create_network ? (
+    slice(data.aws_availability_zones.available[0].names, 0, 2)
+    ) : (
+    data.aws_subnet.existing_private[*].availability_zone
+  )
+  zone_count = coalesce(var.zone_count, length(local.subnet_zones))
 
   kafka_host = "kafka.${var.domain}"
 
@@ -9,18 +19,18 @@ locals {
     for i in range(1, var.node_count + 1) : tostring(i) => {
       id              = i
       host            = var.node_count == 1 ? var.domain : "pico-${i}.${var.domain}"
-      kafka_port      = 9092 + i - 1
-      kafka_advertise = "kafka.${var.domain}:${9092 + i - 1}"
+      kafka_port      = local.ports.kafka + i - 1
+      kafka_advertise = "${local.kafka_host}:${local.ports.kafka + i - 1}"
+      subnet_id       = local.private_subnet_ids[(i - 1) % local.zone_count]
+      zone            = local.subnet_zones[(i - 1) % local.zone_count]
     }
   }
 
   routing = var.node_count == 1 ? "local" : "redirect"
 
-  vpc_id = local.create_network ? aws_vpc.this[0].id : var.vpc_id
-
-  private_subnet_ids = local.create_network ? aws_subnet.private[*].id : var.private_subnet_ids
-
-  meta_url = "postgres://picomq:${var.db_password}@${aws_db_instance.meta.address}:5432/picomq"
-
-  storage = "-2@s3://${aws_s3_bucket.data.bucket}?region=${var.region}"
+  ports = {
+    http  = 4437
+    admin = 9090
+    kafka = 9092
+  }
 }

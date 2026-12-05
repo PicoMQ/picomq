@@ -4,6 +4,12 @@ data "aws_availability_zones" "available" {
   state = "available"
 }
 
+data "aws_subnet" "existing_private" {
+  count = local.create_network ? 0 : length(var.private_subnet_ids)
+
+  id = var.private_subnet_ids[count.index]
+}
+
 data "aws_route_table" "existing_private" {
   for_each = local.create_network || !var.create_s3_endpoint ? toset([]) : toset(var.private_subnet_ids)
 

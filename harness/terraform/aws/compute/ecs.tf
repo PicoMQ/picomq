@@ -1,5 +1,5 @@
 resource "aws_cloudwatch_log_group" "pico" {
-  name              = "/ecs/${var.project}"
+  name              = "/${var.project}/nodes"
   retention_in_days = 30
 
   tags = {
@@ -8,6 +8,8 @@ resource "aws_cloudwatch_log_group" "pico" {
 }
 
 resource "aws_ecs_cluster" "this" {
+  count = local.fargate ? 1 : 0
+
   name = var.project
 
   setting {

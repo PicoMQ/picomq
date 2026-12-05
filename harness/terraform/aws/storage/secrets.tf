@@ -13,7 +13,7 @@ locals {
     : null
   )
 
-  bootstrap_token_value = (
+  bootstrap_token = (
     var.bootstrap_token != null
     ? var.bootstrap_token
     : "${local.bootstrap_id_b64}.${local.bootstrap_secret_b64}"
@@ -31,5 +31,36 @@ resource "aws_secretsmanager_secret" "bootstrap" {
 
 resource "aws_secretsmanager_secret_version" "bootstrap" {
   secret_id     = aws_secretsmanager_secret.bootstrap.id
-  secret_string = local.bootstrap_token_value
+  secret_string = local.bootstrap_token
+}
+
+resource "aws_secretsmanager_secret" "postgres" {
+  name_prefix             = "${var.project}-postgres-"
+  recovery_window_in_days = var.force_destroy ? 0 : 7
+
+  tags = {
+    Name = "${var.project}-postgres"
+  }
+}
+
+resource "aws_secretsmanager_secret_version" "postgres" {
+  secret_id     = aws_secretsmanager_secret.postgres.id
+  secret_string = local.postgres_url
+}
+
+data "aws_iam_policy_document" "secrets" {
+  statement {
+    actions = ["secretsmanager:GetSecretValue"]
+    resources = [
+      aws_secretsmanager_secret_version.bootstrap.secret_arn,
+      aws_secretsmanager_secret_version.postgres.secret_arn,
+    ]
+  }
+}
+
+data "aws_iam_policy_document" "bootstrap" {
+  statement {
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret_version.bootstrap.secret_arn]
+  }
 }

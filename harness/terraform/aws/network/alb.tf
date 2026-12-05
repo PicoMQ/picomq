@@ -27,3 +27,49 @@ resource "aws_lb_listener" "http" {
     }
   }
 }
+
+resource "aws_lb_target_group" "node" {
+  for_each = local.nodes
+
+  name        = "${var.project}-${each.key}"
+  port        = local.ports.http
+  protocol    = "HTTP"
+  vpc_id      = local.vpc_id
+  target_type = "ip"
+
+  health_check {
+    enabled             = true
+    path                = "/ready"
+    port                = tostring(local.ports.admin)
+    protocol            = "HTTP"
+    matcher             = "200"
+    interval            = 10
+    timeout             = 5
+    healthy_threshold   = 2
+    unhealthy_threshold = 3
+  }
+
+  deregistration_delay = 30
+
+  tags = {
+    Name = "${var.project}-${each.key}"
+  }
+}
+
+resource "aws_lb_listener_rule" "node" {
+  for_each = local.nodes
+
+  listener_arn = aws_lb_listener.http.arn
+  priority     = each.value.id
+
+  action {
+    type             = "forward"
+    target_group_arn = aws_lb_target_group.node[each.key].arn
+  }
+
+  condition {
+    host_header {
+      values = [each.value.host]
+    }
+  }
+}

@@ -8,11 +8,11 @@ resource "aws_security_group" "alb" {
   vpc_id      = local.vpc_id
 
   ingress {
-    description = "HTTP from VPC"
+    description = "HTTP from allowed networks"
     from_port   = 80
     to_port     = 80
     protocol    = "tcp"
-    cidr_blocks = [data.aws_vpc.selected.cidr_block]
+    cidr_blocks = local.allowed_cidrs
   }
 
   egress {
@@ -31,41 +31,41 @@ resource "aws_security_group" "alb" {
   }
 }
 
-resource "aws_security_group" "task" {
-  name_prefix = "${var.project}-task-"
-  description = "PicoMQ Fargate tasks"
+resource "aws_security_group" "node" {
+  name_prefix = "${var.project}-node-"
+  description = "PicoMQ nodes"
   vpc_id      = local.vpc_id
 
   ingress {
-    description     = "Protocol from ALB"
-    from_port       = 4437
-    to_port         = 4437
+    description     = "Protocol from the ALB"
+    from_port       = local.ports.http
+    to_port         = local.ports.http
     protocol        = "tcp"
     security_groups = [aws_security_group.alb.id]
   }
 
   ingress {
-    description     = "Admin health from ALB"
-    from_port       = 9090
-    to_port         = 9090
+    description     = "Admin health from the ALB"
+    from_port       = local.ports.admin
+    to_port         = local.ports.admin
     protocol        = "tcp"
     security_groups = [aws_security_group.alb.id]
   }
 
   ingress {
-    description = "Admin from VPC"
-    from_port   = 9090
-    to_port     = 9090
+    description = "Admin from allowed networks"
+    from_port   = local.ports.admin
+    to_port     = local.ports.admin
     protocol    = "tcp"
-    cidr_blocks = [data.aws_vpc.selected.cidr_block]
+    cidr_blocks = local.allowed_cidrs
   }
 
   ingress {
-    description = "Kafka from VPC"
-    from_port   = 9092
-    to_port     = 9092
+    description = "Kafka from allowed networks"
+    from_port   = local.ports.kafka
+    to_port     = local.ports.kafka
     protocol    = "tcp"
-    cidr_blocks = [data.aws_vpc.selected.cidr_block]
+    cidr_blocks = local.allowed_cidrs
   }
 
   egress {
@@ -76,7 +76,7 @@ resource "aws_security_group" "task" {
   }
 
   tags = {
-    Name = "${var.project}-task"
+    Name = "${var.project}-node"
   }
 
   lifecycle {
@@ -84,17 +84,19 @@ resource "aws_security_group" "task" {
   }
 }
 
-resource "aws_security_group" "rds" {
-  name_prefix = "${var.project}-rds-"
+resource "aws_security_group" "postgres" {
+  count = var.create_postgres ? 1 : 0
+
+  name_prefix = "${var.project}-postgres-"
   description = "PicoMQ metadata Postgres"
   vpc_id      = local.vpc_id
 
   ingress {
-    description     = "Postgres from tasks"
+    description     = "Postgres from nodes"
     from_port       = 5432
     to_port         = 5432
     protocol        = "tcp"
-    security_groups = [aws_security_group.task.id]
+    security_groups = [aws_security_group.node.id]
   }
 
   egress {
@@ -105,7 +107,30 @@ resource "aws_security_group" "rds" {
   }
 
   tags = {
-    Name = "${var.project}-rds"
+    Name = "${var.project}-postgres"
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
+resource "aws_security_group" "client" {
+  count = var.create_client ? 1 : 0
+
+  name_prefix = "${var.project}-client-"
+  description = "PicoMQ client instance"
+  vpc_id      = local.vpc_id
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${var.project}-client"
   }
 
   lifecycle {

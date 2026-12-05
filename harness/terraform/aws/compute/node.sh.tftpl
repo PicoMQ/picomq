@@ -1,0 +1,63 @@
+#!/bin/bash
+set -euo pipefail
+
+dnf install -y docker
+systemctl enable --now docker
+
+cat > /etc/picomq.env <<'ENVIRONMENT'
+%{ for name, value in environment ~}
+${name}=${value}
+%{ endfor ~}
+ENVIRONMENT
+
+cat > /usr/local/bin/picomq-start <<'START'
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+cp /etc/picomq.env /run/picomq.env
+%{ for name, secret in secrets ~}
+echo "${name}=$(aws secretsmanager get-secret-value --region ${region} --secret-id ${secret} --query SecretString --output text)" >> /run/picomq.env
+%{ endfor ~}
+
+devices=()
+%{ for path, volume in devices ~}
+until [ -b /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${volume} ]; do sleep 1; done
+devices+=(--device "$(readlink -f /dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${volume}):${path}")
+%{ endfor ~}
+
+%{ if ecr_registry != null ~}
+aws ecr get-login-password --region ${region} | docker login --username AWS --password-stdin ${ecr_registry}
+%{ endif ~}
+docker pull ${image}
+docker rm --force picomq 2>/dev/null || true
+
+exec docker run --name picomq --rm --network host \
+  --env-file /run/picomq.env \
+  --log-driver awslogs \
+  --log-opt awslogs-region=${region} \
+  --log-opt awslogs-group=${log_group} \
+  --log-opt awslogs-stream=${log_stream} \
+  "$${devices[@]}" \
+  ${image}
+START
+chmod +x /usr/local/bin/picomq-start
+
+cat > /etc/systemd/system/picomq.service <<'UNIT'
+[Unit]
+Description=PicoMQ node
+After=docker.service network-online.target
+Requires=docker.service
+
+[Service]
+ExecStart=/usr/local/bin/picomq-start
+ExecStop=/usr/bin/docker stop --time 30 picomq
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now picomq

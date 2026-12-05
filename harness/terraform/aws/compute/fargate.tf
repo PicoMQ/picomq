@@ -1,63 +1,17 @@
-resource "aws_lb_target_group" "node" {
-  for_each = local.nodes
-
-  name        = "${var.project}-${each.key}"
-  port        = 4437
-  protocol    = "HTTP"
-  vpc_id      = local.vpc_id
-  target_type = "ip"
-
-  health_check {
-    enabled             = true
-    path                = "/ready"
-    port                = "9090"
-    protocol            = "HTTP"
-    matcher             = "200"
-    interval            = 10
-    timeout             = 5
-    healthy_threshold   = 2
-    unhealthy_threshold = 3
-  }
-
-  deregistration_delay = 30
-
-  tags = {
-    Name = "${var.project}-${each.key}"
-  }
-}
-
-resource "aws_lb_listener_rule" "node" {
-  for_each = local.nodes
-
-  listener_arn = aws_lb_listener.http.arn
-  priority     = each.value.id
-
-  action {
-    type             = "forward"
-    target_group_arn = aws_lb_target_group.node[each.key].arn
-  }
-
-  condition {
-    host_header {
-      values = [each.value.host]
-    }
-  }
-}
-
 resource "aws_ecs_task_definition" "node" {
-  for_each = local.nodes
+  for_each = local.fargate_nodes
 
   family                   = "${var.project}-${each.key}"
   requires_compatibilities = ["FARGATE"]
   network_mode             = "awsvpc"
   cpu                      = tostring(var.task_cpu)
   memory                   = tostring(var.task_memory)
-  execution_role_arn       = aws_iam_role.execution.arn
-  task_role_arn            = aws_iam_role.task.arn
+  execution_role_arn       = aws_iam_role.execution[0].arn
+  task_role_arn            = aws_iam_role.task[0].arn
 
   runtime_platform {
     operating_system_family = "LINUX"
-    cpu_architecture        = "X86_64"
+    cpu_architecture        = var.cpu_architecture
   }
 
   container_definitions = jsonencode([
@@ -65,46 +19,11 @@ resource "aws_ecs_task_definition" "node" {
       name      = "pico"
       image     = var.image
       essential = true
-      command = [
-        "serve",
-        "--routing", local.routing,
-        "--shutdown-drain-sec", "5",
-      ]
       portMappings = [
-        {
-          containerPort = 4437
-          hostPort      = 4437
-          protocol      = "tcp"
-        },
-        {
-          containerPort = 9090
-          hostPort      = 9090
-          protocol      = "tcp"
-        },
-        {
-          containerPort = 9092
-          hostPort      = 9092
-          protocol      = "tcp"
-        },
+        for port in values(var.ports) : { containerPort = port, hostPort = port, protocol = "tcp" }
       ]
-      environment = [
-        { name = "PICO_NODE_ID", value = tostring(each.value.id) },
-        { name = "PICO_LISTEN", value = "0.0.0.0:4437" },
-        { name = "PICO_ADMIN_LISTEN", value = "0.0.0.0:9090" },
-        { name = "PICO_HTTP_ADDRESS", value = "http://${each.value.host}" },
-        { name = "PICO_KAFKA_LISTEN", value = "0.0.0.0:9092" },
-        { name = "PICO_KAFKA_ADVERTISE", value = each.value.kafka_advertise },
-        { name = "PICO_META_URL", value = local.meta_url },
-        { name = "PICO_STORAGE", value = local.storage },
-        { name = "PICO_AUTH", value = "required" },
-        { name = "AWS_REGION", value = var.region },
-      ]
-      secrets = [
-        {
-          name      = "PICO_AUTH_BOOTSTRAP_TOKEN"
-          valueFrom = aws_secretsmanager_secret.bootstrap.arn
-        },
-      ]
+      environment = [for name, value in local.environment[each.key] : { name = name, value = value }]
+      secrets     = [for name, secret in var.secrets : { name = name, valueFrom = secret }]
       logConfiguration = {
         logDriver = "awslogs"
         options = {
@@ -122,10 +41,10 @@ resource "aws_ecs_task_definition" "node" {
 }
 
 resource "aws_ecs_service" "node" {
-  for_each = local.nodes
+  for_each = local.fargate_nodes
 
   name            = "${var.project}-${each.key}"
-  cluster         = aws_ecs_cluster.this.id
+  cluster         = aws_ecs_cluster.this[0].id
   task_definition = aws_ecs_task_definition.node[each.key].arn
   desired_count   = 1
   launch_type     = "FARGATE"
@@ -143,29 +62,24 @@ resource "aws_ecs_service" "node" {
   }
 
   network_configuration {
-    subnets          = local.private_subnet_ids
-    security_groups  = [aws_security_group.task.id]
+    subnets          = [each.value.subnet_id]
+    security_groups  = [var.node_security_group]
     assign_public_ip = false
   }
 
   load_balancer {
-    target_group_arn = aws_lb_target_group.node[each.key].arn
+    target_group_arn = var.node_target_group_arns[each.key]
     container_name   = "pico"
-    container_port   = 4437
+    container_port   = var.ports.http
   }
 
   load_balancer {
-    target_group_arn = aws_lb_target_group.kafka[each.key].arn
+    target_group_arn = var.kafka_target_group_arns[each.key]
     container_name   = "pico"
-    container_port   = 9092
+    container_port   = var.ports.kafka
   }
 
-  depends_on = [
-    aws_lb_listener_rule.node,
-    aws_lb_listener.kafka,
-    aws_db_instance.meta,
-    aws_secretsmanager_secret_version.bootstrap,
-  ]
+  depends_on = [aws_iam_role_policy.execution, aws_iam_role_policy.task]
 
   tags = {
     Name = "${var.project}-${each.key}"

@@ -4,21 +4,53 @@ node_count = 2
 domain     = "picomq.internal"
 image      = "ghcr.io/picomq/picomq:latest"
 
-db_password = "change-me"
-
 # Existing VPC. Omit vpc_id and private_subnet_ids to create a network instead.
-vpc_id = "vpc-xxxxxxxx"
-private_subnet_ids = [
-  "subnet-aaaaaaaa",
-  "subnet-bbbbbbbb",
-]
+# vpc_id = "vpc-xxxxxxxx"
+# private_subnet_ids = [
+#   "subnet-aaaaaaaa",
+#   "subnet-bbbbbbbb",
+# ]
+# create_s3_endpoint = true
 
-# Optional. Omit to generate and store a bootstrap token in Secrets Manager.
+# Networks allowed to reach the protocol, admin and Kafka ports. Defaults to the VPC.
+# allowed_cidrs = ["10.42.0.0/16"]
+
+# Existing Postgres. Omit to create an RDS instance.
+# postgres_url      = "postgres://picomq:secret@db.example.com:5432/picomq"
+# db_multi_az       = true
+# db_instance_class = "db.t4g.micro"
+
+# Existing bucket. Omit to create one.
+# bucket = "my-picomq-data"
+
+# Bootstrap token. Omit to generate one and store it in Secrets Manager.
 # bootstrap_token = "BASE64URL(id).BASE64URL(32bytes)"
 
-# create_s3_endpoint = true
-# force_destroy      = false
-# db_multi_az        = true
-# db_instance_class  = "db.t4g.micro"
-# task_cpu           = 512
-# task_memory        = 1024
+# Where nodes run. FARGATE runs each node as an ECS task. EC2 runs the same image on an instance.
+# launch_type      = "EC2"
+# instance_type    = "m7i.large"
+# cpu_architecture = "X86_64"
+# task_cpu         = 512
+# task_memory      = 1024
+
+# Availability zones the nodes spread over, one after the other. Defaults to every private subnet.
+# zone_count = 1
+
+# Block WAL. Each node gets an io2 Multi-Attach volume that every node of its zone attaches,
+# so they can take over each other's WAL. Needs launch_type EC2. Use three nodes per zone.
+# wal             = "block"
+# wal_volume_size = 20
+# wal_volume_iops = 1000
+
+# Extra PICO_ settings for every node.
+# settings = {
+#   PICO_WAL_UPLOAD_INTERVAL_MS = "1000"
+#   PICO_NODE_TIMEOUT_SEC       = "10"
+# }
+
+# An instance inside the VPC with the pico CLI, reached through Session Manager.
+# create_client        = true
+# client_instance_type = "t3.small"
+
+# create_repository = true
+# force_destroy     = false
