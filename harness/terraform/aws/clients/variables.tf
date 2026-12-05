@@ -29,6 +29,10 @@ variable "endpoint" {
   type = string
 }
 
+variable "admin_endpoint" {
+  type = string
+}
+
 variable "bootstrap_secret_arn" {
   type = string
 }

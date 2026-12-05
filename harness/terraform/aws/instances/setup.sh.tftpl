@@ -16,9 +16,12 @@ cat > /usr/local/bin/picomq-pull <<'PULL'
 set -euo pipefail
 
 %{ if ecr != null ~}
-aws ecr get-login-password --region ${ecr.region} | docker login --username AWS --password-stdin ${ecr.registry}
+if ! login=$(aws ecr get-login-password --region ${ecr.region} | docker login --username AWS --password-stdin ${ecr.registry} 2>&1); then
+  echo "$login" >&2
+  exit 1
+fi
 %{ endif ~}
-docker pull ${image}
+docker pull --quiet ${image} >/dev/null
 PULL
 
 chmod +x /usr/local/bin/picomq-secret /usr/local/bin/picomq-pull

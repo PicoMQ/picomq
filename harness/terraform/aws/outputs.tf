@@ -58,6 +58,10 @@ output "repository_url" {
   value = module.compute.repository_url
 }
 
+output "admin_endpoints" {
+  value = module.compute.admin_endpoints
+}
+
 output "node_instance_ids" {
   value = module.compute.instance_ids
 }

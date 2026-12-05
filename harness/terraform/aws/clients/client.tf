@@ -16,6 +16,7 @@ module "instances" {
       user_data = templatefile("${path.module}/client.sh.tftpl", {
         image            = var.image
         endpoint         = var.endpoint
+        admin_endpoint   = var.admin_endpoint
         bootstrap_secret = var.bootstrap_secret_arn
       })
     }
