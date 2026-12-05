@@ -30,6 +30,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+picomq-server = { workspace = true, features = ["testing"] }
 flate2 = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
 kafka-protocol = { workspace = true }

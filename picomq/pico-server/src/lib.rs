@@ -18,12 +18,15 @@ pub mod retention;
 pub mod service;
 pub mod streams;
 mod takeover;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 mod timestamps;
 pub mod topic;
 pub mod topics;
 pub mod transfer;
 pub mod types;
 pub mod waiter;
+mod waits;
 pub mod wal;
 
 pub use auth::{KvTokenStore, TOKEN_KEY_PREFIX, TokenService};

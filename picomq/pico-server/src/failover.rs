@@ -2,7 +2,6 @@
 //! heartbeating, then move their streams to live nodes once a WAL takeover
 //! has closed them.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,6 +12,7 @@ use crate::error::ServiceError;
 use crate::leadership;
 use crate::log::stream_id_key;
 use crate::streams::Streams;
+use crate::waits::Waits;
 
 pub(crate) struct Failover {
     pub(crate) handle: MetadataNodeHandle,
@@ -88,25 +88,25 @@ impl Failover {
 }
 
 /// Silence measured in the leader's own heartbeats as they land in the
-/// metadata log: a node is dead once the leader heartbeated `beats` times
-/// while the node did not heartbeat at all. A leader that is paused, cut off
-/// from the log, or fenced stops this clock with its own heartbeats, so time
-/// it did not observe never counts against anyone.
+/// metadata log: a node is dead once the leader heartbeated `timeout_beats`
+/// times while the node did not heartbeat at all. A leader that is paused,
+/// cut off from the log, or fenced stops this clock with its own heartbeats,
+/// so time it did not observe never counts against anyone.
 struct Liveness {
-    beats: u64,
-    since: HashMap<(i32, i64, u64), u64>,
+    timeout_beats: u64,
+    waits: Waits<(i32, i64, u64)>,
 }
 
 impl Liveness {
-    fn new(beats: u64) -> Self {
+    fn new(timeout_beats: u64) -> Self {
         Self {
-            beats,
-            since: HashMap::new(),
+            timeout_beats,
+            waits: Waits::new(),
         }
     }
 
     fn forget(&mut self) {
-        self.since.clear();
+        self.waits.forget();
     }
 
     /// Nodes that stayed silent for the timeout, as last seen: a fence must
@@ -116,7 +116,7 @@ impl Liveness {
             return Vec::new();
         };
 
-        self.since.retain(|(node_id, epoch, heartbeats), _| {
+        self.waits.retain(|(node_id, epoch, heartbeats)| {
             state
                 .nodes()
                 .get(node_id)
@@ -128,11 +128,11 @@ impl Liveness {
             .values()
             .filter(|row| row.node_id != local.node_id && !row.fenced)
             .filter(|row| {
-                let since = self
-                    .since
-                    .entry((row.node_id, row.epoch, row.heartbeats))
-                    .or_insert(clock);
-                clock.saturating_sub(*since) >= self.beats
+                let silent = self
+                    .waits
+                    .waited((row.node_id, row.epoch, row.heartbeats), clock);
+
+                silent >= self.timeout_beats
             })
             .collect()
     }

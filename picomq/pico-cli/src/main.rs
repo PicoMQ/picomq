@@ -5,6 +5,7 @@ mod admin;
 mod auth;
 mod bench;
 mod config;
+mod identity;
 mod io;
 mod serve;
 mod stream;

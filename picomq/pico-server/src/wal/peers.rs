@@ -1,164 +1,121 @@
 use std::collections::HashMap;
 use std::io;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use picomq_metadata::{MetadataState, ViewPublisher};
+use picomq_metadata::{MetadataState, Proposer};
+use s3stream::WalError;
 use s3stream::block::{BlockReservationService, BlockWalConfig, Host, ReservationMode};
 
-pub(super) struct Peers {
-    registrations: Arc<Registrations>,
-    keeper: tokio::task::JoinHandle<()>,
-}
+use super::block::device_config;
+use super::{engine_identity, zone_peers};
 
-struct Registrations {
+pub(super) struct PeerReservations {
     host: Arc<dyn Host>,
-    own: BlockWalConfig,
-    zone: String,
-    held: Mutex<HashMap<String, Arc<BlockReservationService>>>,
+    cluster_id: String,
+    local: Proposer,
+    services: Mutex<HashMap<String, Arc<BlockReservationService>>>,
 }
 
-impl Peers {
-    pub(super) fn spawn(
-        host: Arc<dyn Host>,
-        views: Arc<ViewPublisher>,
-        own: BlockWalConfig,
-        zone: String,
-    ) -> Self {
-        let interval = own.verify_interval;
-        let registrations = Arc::new(Registrations {
-            host,
-            own,
-            zone,
-            held: Mutex::new(HashMap::new()),
-        });
-
-        let kept = registrations.clone();
-        let keeper = tokio::spawn(async move {
-            loop {
-                let devices = kept.devices(&views.load().state);
-                let keeping = kept.clone();
-                let _ = tokio::task::spawn_blocking(move || keeping.keep(&devices)).await;
-
-                tokio::time::sleep(interval).await;
-            }
-        });
-
+impl PeerReservations {
+    pub(super) fn new(host: Arc<dyn Host>, cluster_id: &str, local: Proposer) -> Self {
         Self {
-            registrations,
-            keeper,
+            host,
+            cluster_id: cluster_id.to_owned(),
+            local,
+            services: Mutex::new(HashMap::new()),
         }
     }
 
-    pub(super) async fn reservation(
-        &self,
-        device: &BlockWalConfig,
-    ) -> io::Result<Arc<BlockReservationService>> {
-        let registrations = self.registrations.clone();
-        let device = device.clone();
-
-        tokio::task::spawn_blocking(move || registrations.registered(&device))
-            .await
-            .map_err(io::Error::other)?
+    pub(super) fn config(&self, location: &str) -> Result<BlockWalConfig, WalError> {
+        device_config(&self.cluster_id, location, engine_identity(self.local))
     }
-}
 
-impl Drop for Peers {
-    fn drop(&mut self) {
-        self.keeper.abort();
-    }
-}
+    pub(super) fn configs(&self, state: &MetadataState) -> Vec<BlockWalConfig> {
+        let Some(local) = state.nodes().get(&self.local.node_id) else {
+            return Vec::new();
+        };
 
-impl Registrations {
-    fn devices(&self, state: &MetadataState) -> Vec<BlockWalConfig> {
-        state
-            .nodes()
-            .values()
-            .filter(|row| row.node_id as u32 != self.own.node_id && row.zone == self.zone)
-            .filter_map(|row| BlockWalConfig::from_uri(&row.wal).ok())
-            .filter(|device| device.reservation_mode == ReservationMode::Device)
+        zone_peers(state, local)
+            .filter_map(|row| match self.config(&row.wal) {
+                Ok(peer) => Some(peer),
+                Err(error) => {
+                    tracing::warn!(%error, node_id = row.node_id, "a zone peer's WAL location does not parse");
+                    None
+                }
+            })
+            .filter(|peer| peer.reservation_mode == ReservationMode::Device)
             .collect()
     }
 
-    fn keep(&self, devices: &[BlockWalConfig]) {
-        self.held()
-            .retain(|path, _| devices.iter().any(|device| device.path == *path));
+    pub(super) fn keep(&self, peers: &[BlockWalConfig]) {
+        self.services()
+            .retain(|path, _| peers.iter().any(|peer| peer.path == *path));
 
-        for device in devices {
-            if let Err(error) = self.registered(device) {
-                tracing::warn!(%error, path = device.path, "no registration on a zone peer's device");
+        for peer in peers {
+            if let Err(error) = self.verify_or_join(peer) {
+                tracing::warn!(%error, path = peer.path, "no registration on a zone peer's device");
             }
         }
     }
 
-    fn registered(&self, device: &BlockWalConfig) -> io::Result<Arc<BlockReservationService>> {
-        let held = self.held().get(&device.path).cloned();
-        let reservation = match held {
-            Some(reservation) => reservation,
-            None => self.open(device)?,
-        };
-        if !reservation.verify_registration()? {
-            reservation.join()?;
+    pub(super) fn service(
+        &self,
+        peer: &BlockWalConfig,
+    ) -> io::Result<Arc<BlockReservationService>> {
+        if let Some(service) = self.services().get(&peer.path) {
+            return Ok(service.clone());
         }
 
-        self.held().insert(device.path.clone(), reservation.clone());
-        Ok(reservation)
+        let service = Arc::new(BlockReservationService::open(self.host.as_ref(), peer)?);
+        self.services().insert(peer.path.clone(), service.clone());
+        Ok(service)
     }
 
-    fn open(&self, device: &BlockWalConfig) -> io::Result<Arc<BlockReservationService>> {
-        let handle = self.host.open_reservation(Path::new(&device.path))?;
+    fn verify_or_join(&self, peer: &BlockWalConfig) -> io::Result<()> {
+        let service = self.service(peer)?;
+        if !service.verify_registration()? {
+            service.join()?;
+        }
 
-        Ok(Arc::new(BlockReservationService::new(
-            handle,
-            &self.own.cluster_id,
-            self.own.node_id,
-            self.own.epoch,
-            device.settle_time,
-        )))
+        Ok(())
     }
 
-    fn held(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<BlockReservationService>>> {
-        self.held.lock().expect("peer registrations poisoned")
+    fn services(&self) -> MutexGuard<'_, HashMap<String, Arc<BlockReservationService>>> {
+        self.services.lock().expect("peer reservations poisoned")
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use s3stream::block::{MemoryHost, reservation_key};
 
-    use s3stream::block::MemoryHost;
-    use s3stream::block::reservation_key;
+    use crate::testing::{CLUSTER, ZONE, ZoneHosts, location, path, state};
 
-    use super::super::testing::{CLUSTER, ZONE, devices, host, location, path, state, views};
     use super::*;
 
-    fn own(node_id: u32) -> BlockWalConfig {
-        BlockWalConfig {
-            cluster_id: CLUSTER.into(),
-            node_id,
-            epoch: 1,
-            verify_interval: Duration::from_millis(10),
-            ..BlockWalConfig::from_uri(&location(node_id as i32)).unwrap()
-        }
+    const LOCAL: Proposer = Proposer {
+        node_id: 1,
+        node_epoch: 1,
+    };
+
+    fn reservations(host: Arc<MemoryHost>) -> PeerReservations {
+        PeerReservations::new(host, CLUSTER, LOCAL)
     }
 
-    fn registrations(host: &Arc<MemoryHost>, node_id: u32) -> Registrations {
-        Registrations {
-            host: host.clone(),
-            own: own(node_id),
-            zone: ZONE.into(),
-            held: Mutex::new(HashMap::new()),
-        }
+    fn peer(reservations: &PeerReservations, node_id: i32) -> BlockWalConfig {
+        reservations.config(&location(node_id)).unwrap()
     }
 
-    fn device(node_id: i32) -> BlockWalConfig {
-        BlockWalConfig::from_uri(&location(node_id)).unwrap()
+    fn held(reservations: &PeerReservations) -> Vec<String> {
+        let mut paths: Vec<String> = reservations.services().keys().cloned().collect();
+        paths.sort();
+
+        paths
     }
 
     #[test]
-    fn a_node_registers_on_the_reserved_block_devices_of_its_zone_peers_only() {
-        let devices = devices(&[1, 2, 3, 5]);
-        let host = host(1, &devices);
+    fn the_peers_to_keep_are_the_reserved_block_devices_of_the_zone() {
+        let host = ZoneHosts::new(&[1, 2, 3, 5]).host(1);
         let unreserved = format!("{}?reservation=none", location(5));
         let state = state(&[
             (1, &location(1), ZONE),
@@ -167,32 +124,37 @@ mod tests {
             (4, "1@s3://wal", ZONE),
             (5, &unreserved, ZONE),
         ]);
-        let registrations = registrations(&host, 1);
 
-        let peers = registrations.devices(&state);
-        registrations.keep(&peers);
+        let peers = reservations(host).configs(&state);
 
-        let paths: Vec<&str> = peers.iter().map(|device| device.path.as_str()).collect();
+        let paths: Vec<&str> = peers.iter().map(|peer| peer.path.as_str()).collect();
         assert_eq!(paths, ["/dev/wal-2"]);
+    }
+
+    #[test]
+    fn a_kept_peer_holds_this_nodes_registration() {
+        let host = ZoneHosts::new(&[1, 2, 3]).host(1);
+        let reservations = reservations(host.clone());
+
+        reservations.keep(&[peer(&reservations, 2)]);
+
         assert_eq!(
             host.registration(&path(2)).unwrap(),
             Some(reservation_key(CLUSTER, 1, 1))
         );
-        for other in [1, 3, 5] {
-            assert_eq!(host.registration(&path(other)).unwrap(), None);
-        }
+        assert_eq!(host.registration(&path(1)).unwrap(), None);
+        assert_eq!(host.registration(&path(3)).unwrap(), None);
     }
 
     #[test]
     fn a_lost_registration_is_joined_again() {
-        let devices = devices(&[2]);
-        let host = host(1, &devices);
-        let registrations = registrations(&host, 1);
-        registrations.keep(&[device(2)]);
+        let host = ZoneHosts::new(&[2]).host(1);
+        let reservations = reservations(host.clone());
+        reservations.keep(&[peer(&reservations, 2)]);
 
         host.controller_reset(&path(2)).unwrap();
         let lost = host.registration(&path(2)).unwrap();
-        registrations.keep(&[device(2)]);
+        reservations.keep(&[peer(&reservations, 2)]);
 
         assert_eq!(lost, None);
         assert_eq!(
@@ -202,61 +164,34 @@ mod tests {
     }
 
     #[test]
-    fn a_takeover_gets_the_registration_that_was_kept() {
-        let devices = devices(&[2]);
-        let registrations = registrations(&host(1, &devices), 1);
-        registrations.keep(&[device(2)]);
-        let kept = registrations.held()["/dev/wal-2"].clone();
+    fn a_takeover_gets_the_service_that_was_kept() {
+        let reservations = reservations(ZoneHosts::new(&[2]).host(1));
+        reservations.keep(&[peer(&reservations, 2)]);
+        let kept = reservations.services()["/dev/wal-2"].clone();
 
-        let given = registrations.registered(&device(2)).unwrap();
+        let given = reservations.service(&peer(&reservations, 2)).unwrap();
 
         assert!(Arc::ptr_eq(&kept, &given));
     }
 
     #[test]
-    fn a_device_that_left_the_zone_is_no_longer_held() {
-        let devices = devices(&[2, 3]);
-        let registrations = registrations(&host(1, &devices), 1);
-        registrations.keep(&[device(2), device(3)]);
+    fn a_peer_that_left_the_zone_is_no_longer_held() {
+        let reservations = reservations(ZoneHosts::new(&[2, 3]).host(1));
+        reservations.keep(&[peer(&reservations, 2), peer(&reservations, 3)]);
 
-        registrations.keep(&[device(3)]);
+        reservations.keep(&[peer(&reservations, 3)]);
 
-        let held: Vec<String> = registrations.held().keys().cloned().collect();
-        assert_eq!(held, ["/dev/wal-3"]);
+        assert_eq!(held(&reservations), ["/dev/wal-3"]);
     }
 
     #[test]
     fn a_device_that_does_not_open_does_not_stop_the_others() {
-        let devices = devices(&[3]);
-        let host = host(1, &devices);
-        let registrations = registrations(&host, 1);
+        let host = ZoneHosts::new(&[3]).host(1);
+        let reservations = reservations(host.clone());
 
-        registrations.keep(&[device(2), device(3)]);
+        reservations.keep(&[peer(&reservations, 2), peer(&reservations, 3)]);
 
         assert!(host.registration(&path(3)).unwrap().is_some());
-    }
-
-    #[tokio::test]
-    async fn peers_are_kept_registered_in_the_background() {
-        let devices = devices(&[1, 2]);
-        let host = host(1, &devices);
-        let views = views(&[(1, &location(1), ZONE), (2, &location(2), ZONE)]);
-        let peers = Peers::spawn(host.clone(), views, own(1), ZONE.into());
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while host.registration(&path(2)).unwrap().is_none() {
-            assert!(tokio::time::Instant::now() < deadline, "never registered");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        host.controller_reset(&path(2)).unwrap();
-        while host.registration(&path(2)).unwrap().is_none() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "never registered again"
-            );
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-
-        drop(peers);
+        assert_eq!(held(&reservations), ["/dev/wal-3"]);
     }
 }

@@ -7,7 +7,9 @@ use s3stream::{
     WriteAheadLogTrait,
 };
 
-use super::Wal;
+use picomq_metadata::Proposer;
+
+use super::{Wal, engine_identity};
 
 /// A WAL in object storage, fenced by a reservation object. A node writes
 /// only while the reservation still names its epoch, and a takeover rewrites
@@ -27,7 +29,7 @@ impl ObjectWal {
         }
     }
 
-    pub fn at(cluster_id: &str, location: &str) -> Result<Self, StreamError> {
+    pub(crate) fn from_location(cluster_id: &str, location: &str) -> Result<Self, StreamError> {
         let storage = Arc::new(ObjectStoreAdapter::from_bucket_uri(location)?);
 
         Ok(Self::new(cluster_id, location, storage))
@@ -71,16 +73,8 @@ impl Wal for ObjectWal {
         self.location.clone()
     }
 
-    async fn format(&self, _: i32, _: i64) -> Result<(), StreamError> {
-        Ok(())
-    }
-
-    async fn open(
-        &self,
-        node_id: i32,
-        epoch: i64,
-    ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
-        let (node_id, epoch) = (node_id as u32, epoch as u64);
+    async fn open(&self, node: Proposer) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
+        let (node_id, epoch) = engine_identity(node);
         let mut config = self.config(&self.location, node_id, epoch, OpenMode::ReadWrite)?;
         let reservation = self.reservation(&self.storage, &config);
         reservation.acquire(node_id, epoch, false).await?;
@@ -121,45 +115,40 @@ impl Wal for ObjectWal {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use s3stream::{MemoryObjectStorage, StreamRecordBatch, WalError};
+    use s3stream::{MemoryObjectStorage, WalError};
+
+    use crate::testing::{record, takeover};
 
     use super::*;
 
     const LOCATION: &str = "0@mem://wal";
+    const NODE: Proposer = Proposer {
+        node_id: 2,
+        node_epoch: 7,
+    };
 
     fn wal() -> ObjectWal {
         ObjectWal::new("cluster", LOCATION, Arc::new(MemoryObjectStorage::new(0)))
     }
 
-    fn record(offset: u64) -> StreamRecordBatch {
-        StreamRecordBatch::new(9, 1, offset, 1, Bytes::from_static(b"payload"))
-    }
-
-    fn takeover(node_id: u32, node_epoch: u64) -> FailoverRequest {
-        FailoverRequest {
-            node_id,
-            node_epoch,
-            wal_config: LOCATION.to_owned(),
-        }
-    }
-
     #[tokio::test]
     async fn a_taken_over_wal_rejects_its_owner() {
         let wal = wal();
-        let own = wal.open(2, 7).await.unwrap();
-        own.start().await.unwrap();
-        own.append(record(0)).await.unwrap();
+        let owned = wal.open(NODE).await.unwrap();
+        owned.start().await.unwrap();
+        owned.append(record(0)).await.unwrap();
 
-        wal.take_over(&takeover(2, 7)).await.unwrap();
+        wal.take_over(&takeover(NODE, LOCATION)).await.unwrap();
 
-        let fenced = own.append(record(1)).await.unwrap_err();
+        let fenced = owned.append(record(1)).await.unwrap_err();
         assert!(matches!(fenced, WalError::Fenced { .. }), "{fenced}");
     }
 
     #[tokio::test]
     async fn a_takeover_refuses_a_wal_it_cannot_see() {
-        let error = wal().take_over(&takeover(2, 7)).await.err().unwrap();
+        let request = takeover(NODE, LOCATION);
+
+        let error = wal().take_over(&request).await.err().unwrap();
 
         assert!(error.to_string().contains("is not visible"), "{error}");
     }
@@ -167,10 +156,17 @@ mod tests {
     #[tokio::test]
     async fn a_takeover_refuses_a_newer_incarnation() {
         let wal = wal();
-        wal.open(2, 7).await.unwrap();
-        wal.open(2, 8).await.unwrap();
+        wal.open(NODE).await.unwrap();
+        wal.open(Proposer::new(NODE.node_id, NODE.node_epoch + 1))
+            .await
+            .unwrap();
 
-        let error = wal.take_over(&takeover(2, 7)).await.err().unwrap();
+        let error = wal
+            .take_over(&takeover(NODE, LOCATION))
+            .await
+            .err()
+            .unwrap();
+
         assert!(error.to_string().contains("is not visible"), "{error}");
     }
 }

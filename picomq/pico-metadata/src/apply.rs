@@ -142,24 +142,16 @@ fn register_node(
         wal,
         zone,
     } = registration.clone();
-
     let stored = state.nodes.get(&node_id).cloned();
-    if let Some(node) = &stored {
-        let moved = !wal.is_empty() && node.wal != wal;
-        if moved && state.opening_count(node_id) > 0 {
-            return Err(MetadataError::WalNotRecovered {
-                node_id,
-                wal: node.wal.clone(),
-            });
-        }
-    }
+    let stored = stored.as_ref();
 
-    let epoch = match &stored {
+    let wal = kept(wal, stored.map(|node| &node.wal));
+    check_wal_recovered(state, stored, &wal)?;
+
+    let epoch = match stored {
         Some(node) => node_epoch.max(node.epoch + 1),
         None => node_epoch,
     };
-
-    let stored = stored.as_ref();
     state.nodes.insert(
         node_id,
         NodeRow {
@@ -171,13 +163,31 @@ fn register_node(
                 protocol_addresses,
                 stored.map(|node| &node.protocol_addresses),
             ),
-            wal: kept(wal, stored.map(|node| &node.wal)),
+            wal,
             zone: kept(zone, stored.map(|node| &node.zone)),
             heartbeats: stored.map_or(0, |node| node.heartbeats),
             fenced: false,
         },
     );
     Ok(MetadataResult::Id(epoch as u64))
+}
+
+fn check_wal_recovered(
+    state: &MetadataState,
+    stored: Option<&NodeRow>,
+    wal: &str,
+) -> Result<(), MetadataError> {
+    let Some(node) = stored.filter(|node| node.wal != wal) else {
+        return Ok(());
+    };
+    if !state.holds_open_streams(node.node_id) {
+        return Ok(());
+    }
+
+    Err(MetadataError::WalNotRecovered {
+        node_id: node.node_id,
+        wal: node.wal.clone(),
+    })
 }
 
 fn set_node_slots(

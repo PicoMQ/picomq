@@ -10,9 +10,9 @@ use picomq_auth::{AccessToken, Scope, TokenRecord, TokenStore, Verifier};
 use picomq_http::forward::{Forward, ForwardError};
 use picomq_http::{RunningServer, ServeOptions};
 use picomq_listener::{Listener, Tls};
-use picomq_metadata::{CommandSink, MetadataLifecycle, ObjectCleaner, ViewPublisher};
+use picomq_metadata::{CommandSink, MetadataLifecycle, ObjectCleaner, Proposer};
 use picomq_metrics::{ListenerKind, Metrics};
-use picomq_server::wal::{BlockWal, Kind, ObjectWal, Wal};
+use picomq_server::wal::{BlockWal, ObjectWal, Wal, WalKind};
 use picomq_server::{KvTokenStore, NodeConfig, PicoNode};
 use picomq_sql::{
     LeaseConfig, LeaseKeeper, MetaStore, PgStore, SqlSink, SqlSinkConfig, SqliteStore,
@@ -24,6 +24,8 @@ pub use picomq_listener::TlsConfig;
 
 /// (`MetadataLifecycle`).
 const LIFECYCLE_TICK: Duration = Duration::from_secs(1);
+
+const UNOPENED_EPOCH: i64 = 0;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
@@ -62,10 +64,8 @@ pub enum RuntimeError {
     },
     #[error("a block WAL needs a zone: the nodes of one zone take over each other's WAL")]
     Zone,
-    #[error("block WAL: {0}")]
-    BlockWal(#[source] std::io::Error),
-    #[error("only a block WAL is formatted, and {location} is not one")]
-    NotBlockWal { location: String },
+    #[error("block devices: {0}")]
+    Host(#[source] std::io::Error),
     #[error("WAL format: {0}")]
     Format(#[source] s3stream::Error),
     #[error("tls: {0}")]
@@ -107,6 +107,10 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
             interval: config.heartbeat_interval,
             timeout: config.node_timeout,
         });
+    }
+
+    if WalKind::of(&config.wal_uri()) == WalKind::Block && config.zone.is_empty() {
+        return Err(RuntimeError::Zone);
     }
 
     if !config.insecure_allow_remote {
@@ -185,7 +189,7 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         max_groups: config.max_groups,
         engine,
     };
-    let wal = open_wal(&config, views.clone())?;
+    let wal = open_wal(&config)?;
     let node = PicoNode::start(
         node_config,
         sink.clone() as Arc<dyn CommandSink>,
@@ -329,45 +333,29 @@ pub async fn format_wal(
     location: &str,
     node_id: i32,
 ) -> Result<(), RuntimeError> {
-    if Kind::of(location) != Kind::Block {
-        return Err(RuntimeError::NotBlockWal {
-            location: location.to_owned(),
-        });
-    }
-    let host = s3stream::block::current_host().map_err(RuntimeError::BlockWal)?;
+    let host = host()?;
+    let node = Proposer::new(node_id, UNOPENED_EPOCH);
 
-    BlockWal::format_at(host.as_ref(), cluster_id, location, node_id, 0)
+    BlockWal::format_device(host.as_ref(), cluster_id, location, node)
         .await
         .map_err(RuntimeError::Format)
 }
 
-fn open_wal(
-    config: &ServerConfig,
-    views: Arc<ViewPublisher>,
-) -> Result<Arc<dyn Wal>, RuntimeError> {
+fn open_wal(config: &ServerConfig) -> Result<Arc<dyn Wal>, RuntimeError> {
     let location = config.wal_uri();
-    if Kind::of(&location) == Kind::Object {
-        let storage = open_bucket(&location)?;
 
-        return Ok(Arc::new(ObjectWal::new(
+    Ok(match WalKind::of(&location) {
+        WalKind::Object => Arc::new(ObjectWal::new(
             &config.cluster_id,
             &location,
-            storage,
-        )));
-    }
+            open_bucket(&location)?,
+        )),
+        WalKind::Block => Arc::new(BlockWal::new(&config.cluster_id, &location, host()?)),
+    })
+}
 
-    if config.zone.is_empty() {
-        return Err(RuntimeError::Zone);
-    }
-    let host = s3stream::block::current_host().map_err(RuntimeError::BlockWal)?;
-
-    Ok(Arc::new(BlockWal::new(
-        &config.cluster_id,
-        &location,
-        &config.zone,
-        host,
-        views,
-    )))
+fn host() -> Result<Arc<dyn s3stream::block::Host>, RuntimeError> {
+    s3stream::block::current_host().map_err(RuntimeError::Host)
 }
 
 fn open_bucket(uri: &str) -> Result<Arc<dyn ObjectStorageTrait>, RuntimeError> {

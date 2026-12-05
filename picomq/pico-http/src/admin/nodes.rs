@@ -7,7 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use picomq_auth::Operation;
 use picomq_metadata::{MetadataState, NodeRow};
-use picomq_server::wal::{Kind, zone_peers};
+use picomq_server::wal::{WalKind, live_zone_peers};
 use serde_json::{Value, json};
 
 use super::{AdminState, offsets};
@@ -184,31 +184,30 @@ async fn update_node(
 }
 
 fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
+    let (wal_kind, zone_peer_count) = match WalKind::of(&node.wal) {
+        WalKind::Object => ("object", Value::Null),
+        WalKind::Block => ("block", json!(live_zone_peers(state, node).count())),
+    };
+
     json!({
         "nodeId": node.node_id,
         "nodeEpoch": node.epoch,
-        "advertisedAddress": if node.http_address.is_empty() {
-            Value::Null
-        } else {
-            Value::String(node.http_address.clone())
-        },
+        "advertisedAddress": text_or_null(&node.http_address),
         "slots": node.slots,
         "local": node.node_id == local_id,
         "openingCount": state.opening_count(node.node_id),
         "placedCount": state.placed_count(node.node_id),
         "fenced": node.fenced,
-        "zone": if node.zone.is_empty() {
-            Value::Null
-        } else {
-            Value::String(node.zone.clone())
-        },
-        "wal": match Kind::of(&node.wal) {
-            Kind::Object => "object",
-            Kind::Block => "block",
-        },
-        "zonePeers": match Kind::of(&node.wal) {
-            Kind::Object => Value::Null,
-            Kind::Block => json!(zone_peers(state, node).count()),
-        },
+        "zone": text_or_null(&node.zone),
+        "walKind": wal_kind,
+        "zonePeerCount": zone_peer_count,
     })
+}
+
+fn text_or_null(text: &str) -> Value {
+    if text.is_empty() {
+        Value::Null
+    } else {
+        Value::String(text.to_owned())
+    }
 }

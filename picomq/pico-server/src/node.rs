@@ -32,7 +32,7 @@ use crate::ownership::MetadataOwnershipService;
 use crate::page::Page;
 use crate::service::S3StreamService;
 use crate::streams::Streams;
-use crate::takeover::{Factory, Takeover};
+use crate::takeover::{self, Takeover};
 use crate::topics::Topics;
 use crate::transfer::TransferWatcher;
 use crate::waiter::StreamWaiterRegistry;
@@ -65,7 +65,7 @@ pub struct NodeConfig {
 }
 
 impl NodeConfig {
-    pub fn timeout_beats(&self) -> u64 {
+    fn timeout_beats(&self) -> u64 {
         let beats = self
             .node_timeout
             .as_millis()
@@ -107,6 +107,7 @@ pub struct PicoNode {
     transfer_watcher: tokio::task::JoinHandle<()>,
     deleted_cleanup: tokio::task::JoinHandle<()>,
     liveness: tokio::task::JoinHandle<()>,
+    peers: tokio::task::JoinHandle<()>,
     fenced: watch::Sender<bool>,
 }
 
@@ -138,13 +139,16 @@ impl PicoNode {
 
         let fenced = watch::Sender::new(false);
         let liveness = spawn_liveness(handle.clone(), config.heartbeat_interval, fenced.clone());
-        let engine = match Self::open_engine(&config, &handle, object_storage, wal, &fenced).await {
+        let opened =
+            Self::open_engine(&config, &handle, object_storage, wal.clone(), &fenced).await;
+        let engine = match opened {
             Ok(engine) => Arc::new(engine),
             Err(error) => {
                 liveness.abort();
                 return Err(error);
             }
         };
+        let peers = spawn_peers(wal, views.clone(), config.heartbeat_interval);
 
         let kv_client = handle.kv_client();
         let streams = Arc::new(Streams::new(
@@ -199,6 +203,7 @@ impl PicoNode {
             transfer_watcher,
             deleted_cleanup,
             liveness,
+            peers,
             fenced,
         })
     }
@@ -210,11 +215,14 @@ impl PicoNode {
         wal: Arc<dyn Wal>,
         fenced: &watch::Sender<bool>,
     ) -> Result<S3StreamEngine, ServiceError> {
-        let recovered = handle.views().load().state.opening_count(handle.node_id()) == 0;
-        if recovered {
-            wal.format(handle.node_id(), handle.node_epoch()).await?;
+        let node = handle.proposer();
+
+        let view = handle.views().load();
+        if !view.state.holds_open_streams(node.node_id) {
+            wal.format(node).await?;
         }
-        let own = wal.open(handle.node_id(), handle.node_epoch()).await?;
+        let log = wal.open(node).await?;
+
         let engine = Config {
             node_id: config.node_id as u32,
             node_epoch: handle.node_epoch() as u64,
@@ -224,10 +232,10 @@ impl PicoNode {
 
         Ok(S3StreamBuilder::new(engine)
             .object_storage(object_storage)
-            .write_ahead_log(own)
+            .write_ahead_log(log)
             .stream_manager(Arc::new(handle.stream_manager()))
             .object_manager(Arc::new(handle.object_manager()))
-            .failover_factory(Arc::new(Factory::new(
+            .failover_factory(Arc::new(takeover::Factory::new(
                 handle.clone(),
                 wal,
                 &config.cluster_id,
@@ -453,6 +461,7 @@ impl PicoNode {
         self.transfer_watcher.abort();
         self.deleted_cleanup.abort();
         self.liveness.abort();
+        self.peers.abort();
         self.service.shutdown().await;
         self.engine.shutdown().await;
 
@@ -515,6 +524,20 @@ fn spawn_liveness(
     })
 }
 
+fn spawn_peers(
+    wal: Arc<dyn Wal>,
+    views: Arc<ViewPublisher>,
+    interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            wal.keep_peers(&views.load().state).await;
+
+            tokio::time::sleep(interval).await;
+        }
+    })
+}
+
 /// Stops the node once its WAL is fenced: another node took it over, or a
 /// block WAL failed a write.
 struct FenceHandler(watch::Sender<bool>);
@@ -526,5 +549,36 @@ impl StorageFailureHandler for FenceHandler {
             tracing::error!(%error, "this node's WAL is fenced, stopping");
             self.0.send_replace(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn beats(heartbeat_interval: Duration, node_timeout: Duration) -> u64 {
+        let config = NodeConfig {
+            heartbeat_interval,
+            node_timeout,
+            ..Default::default()
+        };
+
+        config.timeout_beats()
+    }
+
+    #[test]
+    fn the_node_timeout_is_counted_in_heartbeats() {
+        assert_eq!(beats(Duration::from_secs(5), Duration::from_secs(30)), 6);
+    }
+
+    #[test]
+    fn a_partial_heartbeat_interval_rounds_up() {
+        assert_eq!(beats(Duration::from_secs(4), Duration::from_secs(30)), 8);
+    }
+
+    #[test]
+    fn the_node_timeout_is_at_least_one_heartbeat() {
+        assert_eq!(beats(Duration::from_secs(5), Duration::ZERO), 1);
+        assert_eq!(beats(Duration::ZERO, Duration::ZERO), 1);
     }
 }

@@ -11,9 +11,11 @@ export interface ClusterNode {
   placedCount: number
   fenced: boolean
   zone: string | null
-  wal: 'object' | 'block'
-  zonePeers: number | null
+  walKind: 'object' | 'block'
+  zonePeerCount: number | null
 }
+
+export const WAL_KINDS = { object: 'object storage', block: 'block device' }
 
 export const nodes = (fenced?: boolean) => listing<ClusterNode>(['nodes'], { fenced })
 

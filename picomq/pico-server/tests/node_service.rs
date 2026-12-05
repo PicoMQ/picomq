@@ -5,16 +5,17 @@ use std::time::Duration;
 use bytes::Bytes;
 use picomq_metadata::sink::Proposed;
 use picomq_metadata::{
-    CommandSink, LocalSink, MetadataCommand, MetadataError, MetadataState, ViewPublisher, apply,
+    CommandSink, LocalSink, MetadataCommand, MetadataError, MetadataState, Proposer, ViewPublisher,
+    apply,
 };
 use picomq_server::ownership::OwnershipService as _;
 use picomq_server::record::encode_batch;
+use picomq_server::testing::{ZONE, ZoneHosts, location, path, takeover};
 use picomq_server::wal::{BlockWal, ObjectWal};
 use picomq_server::{
     AppendBatchResult, AppendCommand, CreateCommand, ErrorKind, Log, LogRecord, MAX_NEW_PARTITIONS,
     NodeConfig, OffsetToken, PicoNode, Retention, ServiceError, Topic, Topics, partition_log,
 };
-use s3stream::block::{BLOCK_SIZE, MemoryDevice, MemoryHost, RING_START};
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait, StreamState};
 
 async fn start_node(
@@ -2068,17 +2069,12 @@ impl picomq_server::wal::Wal for Faulty {
         self.wal.location()
     }
 
-    async fn format(&self, node_id: i32, epoch: i64) -> Result<(), s3stream::Error> {
-        self.wal.format(node_id, epoch).await
-    }
-
     async fn open(
         &self,
-        node_id: i32,
-        epoch: i64,
+        node: Proposer,
     ) -> Result<Arc<dyn s3stream::WriteAheadLogTrait>, s3stream::Error> {
         Ok(Arc::new(FaultyLog {
-            log: self.wal.open(node_id, epoch).await?,
+            log: self.wal.open(node).await?,
             fail: self.fail.clone(),
         }))
     }
@@ -3084,64 +3080,31 @@ async fn a_former_owners_late_stream_seq_is_rejected() {
     node2.close().await;
 }
 
-const ZONE: &str = "a";
-
 struct Zone {
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
     storage: Arc<dyn ObjectStorageTrait>,
-    hosts: Vec<(i32, Arc<MemoryHost>)>,
-    devices: std::sync::Mutex<std::collections::HashMap<i32, Arc<MemoryDevice>>>,
+    hosts: ZoneHosts,
 }
 
 impl Zone {
     fn new(node_ids: &[i32]) -> Self {
         let (sink, views) = LocalSink::new();
-        let zone = Self {
+
+        Self {
             sink: Arc::new(sink),
             views,
             storage: Arc::new(MemoryObjectStorage::new(0)),
-            hosts: node_ids
-                .iter()
-                .map(|node_id| (*node_id, Arc::new(MemoryHost::new(*node_id as u32))))
-                .collect(),
-            devices: Default::default(),
-        };
-        for node_id in node_ids {
-            zone.attach_new_device(*node_id);
+            hosts: ZoneHosts::new(node_ids),
         }
-
-        zone
-    }
-
-    fn attach_new_device(&self, node_id: i32) {
-        let device = Arc::new(MemoryDevice::new(RING_START + 256 * BLOCK_SIZE));
-        for (_, host) in &self.hosts {
-            host.attach(format!("/dev/wal-{node_id}"), device.clone());
-        }
-        self.devices.lock().unwrap().insert(node_id, device);
-    }
-
-    fn device(&self, node_id: i32) -> Arc<MemoryDevice> {
-        self.devices.lock().unwrap()[&node_id].clone()
-    }
-
-    fn host(&self, node_id: i32) -> Arc<MemoryHost> {
-        let (_, host) = self
-            .hosts
-            .iter()
-            .find(|(owner, _)| *owner == node_id)
-            .unwrap();
-
-        host.clone()
     }
 
     fn crash(&self, node_id: i32) {
-        self.host(node_id).exit_process();
+        self.hosts.host(node_id).exit_process();
     }
 
     async fn start(&self, node_id: i32) -> Result<PicoNode, ServiceError> {
-        let location = format!("0@block:///dev/wal-{node_id}?settleTime=200");
+        let location = format!("{}?settleTime=200", location(node_id));
         let config = NodeConfig {
             node_id,
             node_epoch: 1,
@@ -3155,13 +3118,7 @@ impl Zone {
             },
             ..Default::default()
         };
-        let wal = BlockWal::new(
-            &config.cluster_id,
-            &location,
-            ZONE,
-            self.host(node_id),
-            self.views.clone(),
-        );
+        let wal = BlockWal::new(&config.cluster_id, &location, self.hosts.host(node_id));
 
         PicoNode::start(
             config,
@@ -3210,11 +3167,7 @@ async fn fence(node: &PicoNode) {
 fn takeover_of(node: &PicoNode) -> s3stream::FailoverRequest {
     let row = node.registration().unwrap();
 
-    s3stream::FailoverRequest {
-        node_id: row.node_id as u32,
-        node_epoch: row.epoch as u64,
-        wal_config: row.wal,
-    }
+    takeover(Proposer::new(row.node_id, row.epoch), &row.wal)
 }
 
 async fn assert_kept(survivors: &[&PicoNode], name: &str, partitions: &[u32]) {
@@ -3255,7 +3208,7 @@ async fn read_from(node: &PicoNode, name: &str, partition: u32) -> Vec<Bytes> {
 }
 
 #[tokio::test]
-async fn a_zone_peer_recovers_a_fenced_nodes_block_wal_and_fences_its_writer() {
+async fn a_zone_peer_recovers_a_fenced_nodes_block_wal_and_fences_its_owner() {
     let zone = Zone::new(&[1, 2, 3]);
     let node1 = zone.start(1).await.unwrap();
     let node2 = zone.start(2).await.unwrap();
@@ -3305,14 +3258,9 @@ async fn a_node_restarted_on_its_device_recovers_its_own_block_wal() {
         .unwrap();
     let partitions = appended_on(&crashed, "/restart").await;
 
-    let beside = zone.start(2).await.err().unwrap();
     zone.crash(2);
     let restarted = zone.start(2).await.unwrap();
 
-    assert!(
-        beside.to_string().contains("open in another process"),
-        "{beside}"
-    );
     for partition in &partitions {
         assert_eq!(
             read_from(&restarted, "/restart", *partition).await,
@@ -3322,6 +3270,37 @@ async fn a_node_restarted_on_its_device_recovers_its_own_block_wal() {
 
     node1.close().await;
     restarted.close().await;
+}
+
+#[tokio::test]
+async fn a_node_does_not_start_beside_a_process_that_holds_its_device() {
+    let zone = Zone::new(&[1]);
+    let running = zone.start(1).await.unwrap();
+
+    let beside = zone.start(1).await.err().unwrap();
+
+    assert!(
+        beside.to_string().contains("open in another process"),
+        "{beside}"
+    );
+
+    running.close().await;
+}
+
+#[tokio::test]
+async fn a_started_node_registers_on_the_devices_of_its_zone_peers() {
+    let zone = Zone::new(&[1, 2]);
+    let node1 = zone.start(1).await.unwrap();
+    let node2 = zone.start(2).await.unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while zone.hosts.host(1).registration(&path(2)).unwrap().is_none() {
+        assert!(tokio::time::Instant::now() < deadline, "never registered");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    node1.close().await;
+    node2.close().await;
 }
 
 #[tokio::test]
@@ -3340,7 +3319,7 @@ async fn a_node_with_open_streams_does_not_start_on_a_device_that_is_not_formatt
     appended_on(&crashed, "/replaced").await;
 
     zone.crash(2);
-    zone.attach_new_device(2);
+    zone.hosts.attach_new_device(2);
     let refused = zone.start(2).await.err().unwrap();
 
     assert!(refused.to_string().contains("not formatted"), "{refused}");
@@ -3403,9 +3382,9 @@ async fn a_block_wal_takeover_that_fails_on_a_read_is_retried_and_loses_nothing(
     let request = takeover_of(&node2);
     fence(&node2).await;
 
-    zone.device(2).fail_reads(true);
+    zone.hosts.device(2).fail_reads(true);
     let failed = node1.engine().failover(request.clone()).await;
-    zone.device(2).fail_reads(false);
+    zone.hosts.device(2).fail_reads(false);
     let retried = node3.engine().failover(request).await;
     let (_lease, leadership) = tokio::sync::watch::channel(true);
     let failover = node1.spawn_failover(leadership, Duration::from_millis(50));

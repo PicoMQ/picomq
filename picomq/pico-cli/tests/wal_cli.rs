@@ -13,6 +13,7 @@ fn format(dir: &TempDir, wal: &str) -> Run {
     )
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn a_wal_in_object_storage_is_not_formatted() {
     let dir = TempDir::new().unwrap();
@@ -22,7 +23,9 @@ fn a_wal_in_object_storage_is_not_formatted() {
 
     assert_ne!(refused.code, 0);
     assert!(
-        refused.stderr.contains("only a block WAL is formatted"),
+        refused
+            .stderr
+            .contains("a block WAL location starts with block://"),
         "{}",
         refused.stderr
     );
@@ -30,7 +33,7 @@ fn a_wal_in_object_storage_is_not_formatted() {
 
 #[cfg(not(target_os = "linux"))]
 #[test]
-fn a_block_wal_is_formatted_only_on_linux() {
+fn a_wal_is_formatted_only_on_linux() {
     let dir = TempDir::new().unwrap();
 
     let refused = format(&dir, "0@block:///dev/disk/by-id/wal");

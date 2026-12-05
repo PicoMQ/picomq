@@ -16,7 +16,7 @@ export const NODE_COLUMNS: Column<ClusterNode>[] = [
   { name: 'node', header: 'Node', width: '8rem', cell: (node) => nodeLink(node.nodeId) },
   { name: 'status', header: 'Status', width: '14rem', cell: status },
   { name: 'address', header: 'Address', cell: (node) => node.advertisedAddress ?? 'none' },
-  { name: 'zone', header: 'Zone', width: '9rem', cell: (node) => node.zone ?? 'none' },
+  { name: 'zone', header: 'Zone', width: '14rem', cell: zone },
   { name: 'open', header: 'Open logs', width: '9rem', kind: 'number', cell: (node) => format.count(node.openingCount) },
   { name: 'closed', header: 'Closed logs', width: '9rem', kind: 'number', cell: (node) => format.count(node.placedCount) },
   { name: 'slots', header: 'Slots', width: '7rem', kind: 'number', cell: (node) => format.count(node.slots) },
@@ -30,16 +30,22 @@ export function status(node: ClusterNode) {
   return (
     <>
       {node.fenced ? <Tag kind="danger">fenced</Tag> : <Tag kind="success">running</Tag>}{' '}
-      {node.local && <Tag>this node</Tag>} {takeover(node)}
+      {node.local && <Tag>this node</Tag>}
     </>
   )
 }
 
-export const WAL_KINDS = { object: 'object storage', block: 'block device' }
+export function zone(node: ClusterNode) {
+  return (
+    <>
+      {node.zone ?? 'none'} {zonePeerTag(node)}
+    </>
+  )
+}
 
-function takeover(node: ClusterNode) {
-  if (node.zonePeers === 0) return <Tag kind="danger">no takeover peer</Tag>
-  if (node.zonePeers === 1) return <Tag>one takeover peer</Tag>
+function zonePeerTag(node: ClusterNode) {
+  if (node.zonePeerCount === 0) return <Tag kind="danger">no zone peer</Tag>
+  if (node.zonePeerCount === 1) return <Tag>one zone peer</Tag>
   return null
 }
 
