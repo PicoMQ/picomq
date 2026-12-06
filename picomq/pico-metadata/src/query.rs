@@ -313,7 +313,6 @@ mod tests {
                 &mut state,
                 &MetadataCommand::RegisterNode(Registration {
                     wal: String::new(),
-                    zone: String::new(),
                     node_id,
                     node_epoch,
                     http_address: addr.into(),

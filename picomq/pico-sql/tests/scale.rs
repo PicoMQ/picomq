@@ -38,7 +38,6 @@ async fn run_gate(total: u64) {
     let sink = Arc::new(sink);
     sink.propose(MetadataCommand::RegisterNode(Registration {
         wal: String::new(),
-        zone: String::new(),
         node_id: NODE,
         node_epoch: EPOCH,
         http_address: String::new(),

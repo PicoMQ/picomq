@@ -39,7 +39,6 @@ pub struct Registration {
     pub slots: u32,
     pub protocol_addresses: std::collections::BTreeMap<String, String>,
     pub wal: String,
-    pub zone: String,
 }
 
 /// A command in the replicated metadata log.
@@ -48,7 +47,7 @@ pub enum MetadataCommand {
     /// Registers a node and assigns its epoch: the requested epoch, or one
     /// past the stored epoch when that is not higher. The new epoch fences
     /// every earlier incarnation. An empty `http_address`,
-    /// `protocol_addresses`, `wal` or `zone` keeps the stored value. A `wal`
+    /// `protocol_addresses` or `wal` keeps the stored value. A `wal`
     /// other than the stored one is rejected while the node holds open
     /// streams, whose unrecovered records are in the stored one.
     RegisterNode(Registration),

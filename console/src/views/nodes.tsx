@@ -16,7 +16,6 @@ export const NODE_COLUMNS: Column<ClusterNode>[] = [
   { name: 'node', header: 'Node', width: '8rem', cell: (node) => nodeLink(node.nodeId) },
   { name: 'status', header: 'Status', width: '14rem', cell: status },
   { name: 'address', header: 'Address', cell: (node) => node.advertisedAddress ?? 'none' },
-  { name: 'zone', header: 'Zone', width: '14rem', cell: zone },
   { name: 'open', header: 'Open logs', width: '9rem', kind: 'number', cell: (node) => format.count(node.openingCount) },
   { name: 'closed', header: 'Closed logs', width: '9rem', kind: 'number', cell: (node) => format.count(node.placedCount) },
   { name: 'slots', header: 'Slots', width: '7rem', kind: 'number', cell: (node) => format.count(node.slots) },
@@ -35,22 +34,8 @@ export function status(node: ClusterNode) {
   )
 }
 
-export function zone(node: ClusterNode) {
-  return (
-    <>
-      {node.zone ?? 'none'} {zonePeerTag(node)}
-    </>
-  )
-}
-
 export function wal(node: ClusterNode) {
-  return node.walKind === 'block' ? 'block device' : 'object storage'
-}
-
-function zonePeerTag(node: ClusterNode) {
-  if (node.liveZonePeerCount === 0) return <Tag kind="danger">no live zone peer</Tag>
-  if (node.liveZonePeerCount === 1) return <Tag>one live zone peer</Tag>
-  return null
+  return node.walKind === 'disk' ? 'disk' : 'object storage'
 }
 
 export default function Nodes() {

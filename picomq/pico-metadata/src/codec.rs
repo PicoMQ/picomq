@@ -10,12 +10,10 @@ use s3stream::{
 
 use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 
-/// Current command and result wire version, bumped on any layout change.
-/// Every earlier version is still read, because a metadata log holds the
+/// Current command and result wire version. A layout change bumps it and
+/// keeps reading every earlier version, because a metadata log holds the
 /// commands of the releases that wrote it.
-pub const CODEC_VERSION: u8 = 1;
-
-const ZONE_VERSION: u8 = 1;
+pub const CODEC_VERSION: u8 = 0;
 
 /// Decode failures (corrupt entry, unknown version/type).
 #[derive(Debug, thiserror::Error)]
@@ -42,8 +40,8 @@ pub fn encode_command(command: &MetadataCommand) -> Bytes {
 /// and trailing bytes.
 pub fn decode_command(bytes: &[u8]) -> Result<MetadataCommand, CodecError> {
     let mut buf = bytes;
-    let version = get_version(&mut buf)?;
-    let command = get_command_body(&mut buf, version)?;
+    check_version(&mut buf)?;
+    let command = get_command_body(&mut buf)?;
     ensure_drained(buf)?;
     Ok(command)
 }
@@ -63,11 +61,11 @@ pub fn encode_batch(commands: &[MetadataCommand]) -> Bytes {
 /// Decode a command batch (a full log entry payload).
 pub fn decode_batch(bytes: &[u8]) -> Result<Vec<MetadataCommand>, CodecError> {
     let mut buf = bytes;
-    let version = get_version(&mut buf)?;
+    check_version(&mut buf)?;
     let count = get_u32(&mut buf)? as usize;
     let mut commands = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        commands.push(get_command_body(&mut buf, version)?);
+        commands.push(get_command_body(&mut buf)?);
     }
     ensure_drained(buf)?;
     Ok(commands)
@@ -115,7 +113,7 @@ pub fn encode_result(result: &MetadataResult) -> Bytes {
 /// Decode a result.
 pub fn decode_result(bytes: &[u8]) -> Result<MetadataResult, CodecError> {
     let mut buf = bytes;
-    get_version(&mut buf)?;
+    check_version(&mut buf)?;
     let tag = get_u8(&mut buf)?;
     let result = match tag {
         0 => MetadataResult::Unit,
@@ -175,7 +173,6 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
             slots,
             protocol_addresses,
             wal,
-            zone,
         }) => {
             buf.put_i32_le(*node_id);
             buf.put_i64_le(*node_epoch);
@@ -183,7 +180,6 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
             buf.put_u32_le(*slots);
             put_str_map(buf, protocol_addresses);
             put_str(buf, wal);
-            put_str(buf, zone);
         }
         MetadataCommand::SetNodeSlots { node_id, slots, .. } => {
             buf.put_i32_le(*node_id);
@@ -307,7 +303,7 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
     }
 }
 
-fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, CodecError> {
+fn get_command_body(buf: &mut &[u8]) -> Result<MetadataCommand, CodecError> {
     let type_code = get_u8(buf)?;
     if type_code == 10 {
         return Ok(MetadataCommand::RegisterNode(Registration {
@@ -317,11 +313,6 @@ fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, Cod
             slots: get_u32(buf)?,
             protocol_addresses: get_str_map(buf)?,
             wal: get_str(buf)?,
-            zone: if version >= ZONE_VERSION {
-                get_str(buf)?
-            } else {
-                String::new()
-            },
         }));
     }
 
@@ -588,12 +579,12 @@ fn get_compact_request(buf: &mut &[u8]) -> Result<CompactStreamObjectRequest, Co
 
 // Primitive helpers: every read is bounds-checked, truncation is an error.
 
-fn get_version(buf: &mut &[u8]) -> Result<u8, CodecError> {
+fn check_version(buf: &mut &[u8]) -> Result<(), CodecError> {
     let version = get_u8(buf)?;
-    if version > CODEC_VERSION {
+    if version != CODEC_VERSION {
         return Err(CodecError::UnsupportedVersion(version));
     }
-    Ok(version)
+    Ok(())
 }
 
 fn ensure_drained(buf: &[u8]) -> Result<(), CodecError> {
@@ -774,7 +765,6 @@ mod tests {
             },
             MetadataCommand::RegisterNode(Registration {
                 wal: "2@s3://wal/node-7".into(),
-                zone: "us-east-1a".into(),
                 node_id: 7,
                 node_epoch: 100,
                 http_address: "http://127.0.0.1:8080".into(),
@@ -786,7 +776,6 @@ mod tests {
             }),
             MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
-                zone: String::new(),
                 node_id: 7,
                 node_epoch: 100,
                 http_address: "".into(),
@@ -919,7 +908,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_written_by_0_1_3_decodes_with_no_zone() {
+    fn a_batch_written_by_0_1_3_decodes() {
         let written = hex::decode("00020000000a010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c0a02000000140000000000000000000000010000000000000000000000").unwrap();
 
         let commands = decode_batch(&written).unwrap();
@@ -937,7 +926,6 @@ mod tests {
                         "kafka.picomq.internal:9092".to_owned(),
                     )]),
                     wal: "-1@s3://bucket/wal".into(),
-                    zone: String::new(),
                 }),
                 MetadataCommand::RegisterNode(Registration {
                     node_id: 2,
@@ -947,12 +935,6 @@ mod tests {
                 }),
             ]
         );
-    }
-
-    #[test]
-    fn a_command_is_written_at_the_current_version() {
-        assert_eq!(encode_command(&all_commands()[0])[0], CODEC_VERSION);
-        assert_eq!(encode_batch(&all_commands())[0], CODEC_VERSION);
     }
 
     #[test]
@@ -1041,14 +1023,12 @@ mod tests {
                 "[a-z/]{0,32}",
                 1u32..8,
                 proptest::collection::btree_map("[a-z]{1,8}", "[a-z:]{0,16}", 0..3),
-                "[a-z0-9@:/]{0,24}",
-                "[a-z0-9-]{0,12}"
+                "[a-z0-9@:/]{0,24}"
             )
                 .prop_map(
-                    |(node_id, node_epoch, http_address, slots, protocol_addresses, wal, zone)| {
+                    |(node_id, node_epoch, http_address, slots, protocol_addresses, wal)| {
                         MetadataCommand::RegisterNode(Registration {
                             wal,
-                            zone,
                             node_id,
                             node_epoch,
                             http_address,

@@ -8,12 +8,10 @@ use crate::state::{
     MetadataState, NodeRow, PendingTransfer, StreamObjectRow, StreamRow, StreamSetObjectRow,
 };
 
-/// Current snapshot format version, bumped on any layout change. Every
-/// earlier version is still read, because a node starts from the snapshot
+/// Current snapshot format version. A layout change bumps it and keeps
+/// reading every earlier version, because a node starts from the snapshot
 /// the release before it wrote.
-pub const SNAPSHOT_VERSION: u8 = 1;
-
-const ZONE_VERSION: u8 = 1;
+pub const SNAPSHOT_VERSION: u8 = 0;
 
 /// Snapshot decode failures (corrupt archive, unknown version).
 #[derive(Debug, thiserror::Error)]
@@ -52,7 +50,6 @@ pub fn encode(state: &MetadataState) -> Bytes {
         buf.put_u32_le(node.slots);
         put_str_map(&mut buf, &node.protocol_addresses);
         put_str(&mut buf, &node.wal);
-        put_str(&mut buf, &node.zone);
         buf.put_u64_le(node.heartbeats);
         buf.put_u8(u8::from(node.fenced));
     }
@@ -119,7 +116,7 @@ pub fn encode(state: &MetadataState) -> Bytes {
 pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
     let mut buf = bytes;
     let version = get_u8(&mut buf)?;
-    if version > SNAPSHOT_VERSION {
+    if version != SNAPSHOT_VERSION {
         return Err(SnapshotError::UnsupportedVersion(version));
     }
 
@@ -155,11 +152,6 @@ pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
         let slots = get_u32(&mut buf)?;
         let protocol_addresses = get_str_map(&mut buf)?;
         let wal = get_str(&mut buf)?;
-        let zone = if version >= ZONE_VERSION {
-            get_str(&mut buf)?
-        } else {
-            String::new()
-        };
         let heartbeats = get_u64(&mut buf)?;
         let fenced = match get_u8(&mut buf)? {
             0 => false,
@@ -175,7 +167,6 @@ pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
                 slots,
                 protocol_addresses,
                 wal,
-                zone,
                 heartbeats,
                 fenced,
             },
@@ -397,7 +388,6 @@ mod tests {
                 &mut state,
                 &MetadataCommand::RegisterNode(Registration {
                     wal: format!("2@s3://wal/node-{node_id}"),
-                    zone: format!("zone-{}", node_id % 2),
                     node_id,
                     node_epoch,
                     http_address: addr.into(),
@@ -568,7 +558,7 @@ mod tests {
     const WRITTEN_BY_0_1_3: &str = "0001000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000001010000000200000000000000010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c000000000000000000020000001400000000000000000000000100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000";
 
     #[test]
-    fn a_snapshot_written_by_0_1_3_decodes_with_no_zone() {
+    fn a_snapshot_written_by_0_1_3_decodes() {
         let written = hex::decode(WRITTEN_BY_0_1_3).unwrap();
 
         let state = decode(&written).unwrap();
@@ -587,7 +577,6 @@ mod tests {
                         "kafka.picomq.internal:9092".to_owned(),
                     )]),
                     wal: "-1@s3://bucket/wal".into(),
-                    zone: String::new(),
                     heartbeats: 0,
                     fenced: false,
                 },
@@ -598,7 +587,6 @@ mod tests {
                     slots: 1,
                     protocol_addresses: Default::default(),
                     wal: String::new(),
-                    zone: String::new(),
                     heartbeats: 0,
                     fenced: true,
                 },
@@ -618,14 +606,11 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_read_from_0_1_3_is_written_at_the_current_version() {
+    fn a_snapshot_read_from_0_1_3_is_written_back_unchanged() {
         let written = hex::decode(WRITTEN_BY_0_1_3).unwrap();
         let state = decode(&written).unwrap();
 
-        let rewritten = encode(&state);
-
-        assert_eq!(rewritten[0], SNAPSHOT_VERSION);
-        assert_eq!(encode(&decode(&rewritten).unwrap()), rewritten);
+        assert_eq!(encode(&state), written);
     }
 
     #[test]

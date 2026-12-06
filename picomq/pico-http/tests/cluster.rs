@@ -10,9 +10,7 @@ use picomq_http::forward::Forward;
 use picomq_http::{HttpProtocol, RoutingMode, RunningServer, ServeOptions, serve};
 use picomq_listener::testing::Authority;
 use picomq_listener::{Listener, Tls};
-use picomq_metadata::{
-    CommandSink, LocalSink, MetadataCommand, Proposer, Registration, ViewPublisher,
-};
+use picomq_metadata::{CommandSink, LocalSink, MetadataCommand, Registration, ViewPublisher};
 use picomq_metrics::Metrics;
 use picomq_server::testing::{location, registration};
 use picomq_server::wal::ObjectWal;
@@ -826,48 +824,26 @@ async fn nodes_page_by_id_and_filter_by_fenced() {
 }
 
 #[tokio::test]
-async fn nodes_show_their_zone_wal_kind_and_live_zone_peer_count() {
+async fn nodes_show_their_wal_kind() {
     let shared = Shared::new();
     let first = start(1, &shared, Options::default()).await;
-    for (node_id, zone) in [(6, "a"), (7, "a"), (8, "a"), (9, "b")] {
-        let registration = registration(node_id, &location(node_id), zone);
-        shared
-            .sink
-            .propose(MetadataCommand::RegisterNode(registration))
-            .await
-            .unwrap();
-    }
-    let fence = MetadataCommand::FenceNode {
-        proposer: Proposer::new(6, 1),
-        node_id: 6,
-        node_epoch: 1,
-        heartbeats: 0,
-    };
-    shared.sink.propose(fence).await.unwrap();
+    let registration = registration(6, &location(6));
+    shared
+        .sink
+        .propose(MetadataCommand::RegisterNode(registration))
+        .await
+        .unwrap();
     let client = reqwest::Client::new();
 
     let (nodes, _) = every(&client, &format!("{}/admin/nodes", first.admin())).await;
 
     let shown: Vec<serde_json::Value> = nodes
         .iter()
-        .map(|node| {
-            serde_json::json!([
-                node["nodeId"],
-                node["zone"],
-                node["walKind"],
-                node["liveZonePeerCount"]
-            ])
-        })
+        .map(|node| serde_json::json!([node["nodeId"], node["walKind"]]))
         .collect();
     assert_eq!(
         serde_json::Value::Array(shown),
-        serde_json::json!([
-            [1, null, "object", null],
-            [6, "a", "block", 2],
-            [7, "a", "block", 1],
-            [8, "a", "block", 1],
-            [9, "b", "block", 0],
-        ])
+        serde_json::json!([[1, "object"], [6, "disk"]])
     );
 
     first.server.shutdown().await;
@@ -886,7 +862,6 @@ async fn transfers_list_the_partitions_and_group_logs_in_flight() {
             slots: 1,
             protocol_addresses: BTreeMap::new(),
             wal: String::new(),
-            zone: String::new(),
         }))
         .await
         .unwrap();

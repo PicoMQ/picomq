@@ -52,7 +52,6 @@ pub struct NodeRow {
     /// protocol name (e.g. `"kafka"`).
     pub protocol_addresses: BTreeMap<String, String>,
     pub wal: String,
-    pub zone: String,
     pub heartbeats: u64,
     pub fenced: bool,
 }

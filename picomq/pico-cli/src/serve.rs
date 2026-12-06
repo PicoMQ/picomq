@@ -15,13 +15,12 @@ use clap::{Args, ValueEnum};
 use picomq_http::{HttpProtocol, RoutingMode};
 use picomq_runtime::{AuthMode, KafkaConfig, MetaBackend, ServerConfig, TlsConfig};
 
-use crate::identity::Identity;
 use crate::stream::ProtocolArg;
 
 #[derive(Debug, Args)]
 pub struct ServeArgs {
-    #[command(flatten)]
-    identity: Identity,
+    #[arg(long, env = "PICO_NODE_ID", default_value_t = 1)]
+    node_id: i32,
 
     /// `--http-port`, collapsed into one flag).
     #[arg(long, env = "PICO_LISTEN", default_value = "127.0.0.1:4437")]
@@ -65,15 +64,13 @@ pub struct ServeArgs {
     )]
     storage: String,
 
-    /// WAL location: a bucket URI, or a block device as
-    /// `0@block:///dev/...`. Defaults to the data bucket with its own bucket id
+    /// WAL location: a bucket URI, or a disk of this node only as
+    /// `0@disk:///dev/...`. Defaults to the data bucket with its own bucket id
     #[arg(long, env = "PICO_WAL", allow_hyphen_values = true)]
     wal: Option<String>,
 
-    /// Zone this node runs in. Nodes of one zone take over each other's
-    /// block WAL
-    #[arg(long, env = "PICO_ZONE", default_value = "")]
-    zone: String,
+    #[arg(long, env = "PICO_CLUSTER_ID", default_value = "picomq")]
+    cluster_id: String,
 
     /// `--routing`).
     #[arg(long, value_enum, env = "PICO_ROUTING", default_value_t = RoutingArg::Redirect)]
@@ -240,7 +237,7 @@ impl ServeArgs {
         };
 
         Ok(ServerConfig {
-            node_id: self.identity.node_id,
+            node_id: self.node_id,
             node_epoch: defaults.node_epoch,
             addr: self.listen,
             admin_addr: (!self.no_admin).then_some(self.admin_listen),
@@ -254,8 +251,7 @@ impl ServeArgs {
             meta_backend: MetaBackend::parse(&self.meta_url)?,
             storage_uri: self.storage,
             wal_uri: self.wal,
-            cluster_id: self.identity.cluster_id,
-            zone: self.zone,
+            cluster_id: self.cluster_id,
             routing_mode: match self.routing {
                 RoutingArg::Redirect => RoutingMode::Redirect,
                 RoutingArg::Local => RoutingMode::LocalAlways,

@@ -7,10 +7,9 @@ use picomq_metadata::{
     MetadataCommand, MetadataResult, MetadataState, Proposer, Registration, apply,
 };
 use s3stream::StreamRecordBatch;
-use s3stream::block::{BLOCK_SIZE, MemoryDevice, MemoryHost, RING_START};
+use s3stream::disk::{BLOCK_SIZE, MemoryDevice, MemoryHost, RING_START};
 
 pub const CLUSTER: &str = "picomq";
-pub const ZONE: &str = "a";
 pub const OBJECT_WAL: &str = "1@s3://wal";
 
 pub fn path(node_id: i32) -> PathBuf {
@@ -18,24 +17,19 @@ pub fn path(node_id: i32) -> PathBuf {
 }
 
 pub fn location(node_id: i32) -> String {
-    format!("0@block://{}", path(node_id).display())
-}
-
-pub fn unreserved(node_id: i32) -> String {
-    format!("{}?reservation=none", location(node_id))
+    format!("0@disk://{}", path(node_id).display())
 }
 
 pub fn record(base_offset: u64) -> StreamRecordBatch {
     StreamRecordBatch::new(9, 1, base_offset, 1, Bytes::from_static(b"payload"))
 }
 
-pub fn registration(node_id: i32, wal: &str, zone: &str) -> Registration {
+pub fn registration(node_id: i32, wal: &str) -> Registration {
     Registration {
         node_id,
         node_epoch: 1,
         slots: 1,
         wal: wal.to_owned(),
-        zone: zone.to_owned(),
         ..Default::default()
     }
 }
@@ -81,38 +75,17 @@ pub fn open_stream(state: &mut MetadataState, proposer: Proposer) {
     apply(state, &open).unwrap();
 }
 
-pub fn state(nodes: &[(i32, &str, &str)]) -> MetadataState {
-    let mut state = MetadataState::new();
-    for (node_id, wal, zone) in nodes {
-        register(&mut state, registration(*node_id, wal, zone));
-    }
-
-    state
-}
-
 #[derive(Default)]
-pub struct ZoneHosts {
+pub struct Disks {
     hosts: Mutex<HashMap<i32, Arc<MemoryHost>>>,
-    devices: Mutex<HashMap<i32, Arc<MemoryDevice>>>,
 }
 
-impl ZoneHosts {
-    pub fn new(node_ids: &[i32]) -> Self {
-        let zone = Self::default();
-        for node_id in node_ids {
-            zone.attach_new_device(*node_id);
-        }
-
-        zone
-    }
-
+impl Disks {
     pub fn host(&self, node_id: i32) -> Arc<MemoryHost> {
         let mut hosts = self.hosts.lock().unwrap();
         let host = hosts.entry(node_id).or_insert_with(|| {
-            let host = MemoryHost::new(node_id as u32);
-            for (owner, device) in self.devices.lock().unwrap().iter() {
-                host.attach(path(*owner), device.clone());
-            }
+            let host = MemoryHost::new();
+            host.attach(path(node_id), unformatted());
 
             Arc::new(host)
         });
@@ -120,16 +93,11 @@ impl ZoneHosts {
         host.clone()
     }
 
-    pub fn device(&self, node_id: i32) -> Arc<MemoryDevice> {
-        self.devices.lock().unwrap()[&node_id].clone()
+    pub fn replace(&self, node_id: i32) {
+        self.host(node_id).attach(path(node_id), unformatted());
     }
+}
 
-    pub fn attach_new_device(&self, node_id: i32) {
-        let device = Arc::new(MemoryDevice::new(RING_START + 256 * BLOCK_SIZE));
-        for host in self.hosts.lock().unwrap().values() {
-            host.attach(path(node_id), device.clone());
-        }
-
-        self.devices.lock().unwrap().insert(node_id, device);
-    }
+fn unformatted() -> Arc<MemoryDevice> {
+    Arc::new(MemoryDevice::new(RING_START + 256 * BLOCK_SIZE))
 }

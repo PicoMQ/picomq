@@ -12,8 +12,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use picomq_auth::Authorizer;
 use picomq_metadata::{
-    CommandSink, MetadataError, MetadataNodeHandle, MetadataState, NodeRow, PendingTransfer,
-    Proposer, Registration, ViewPublisher,
+    CommandSink, MetadataError, MetadataNodeHandle, NodeRow, PendingTransfer, Registration,
+    ViewPublisher,
 };
 use s3stream::{
     Config, Error as StreamError, ObjectStorageTrait, S3StreamBuilder, S3StreamEngine,
@@ -36,8 +36,7 @@ use crate::takeover::{self, Takeover};
 use crate::topics::Topics;
 use crate::transfer::TransferWatcher;
 use crate::waiter::StreamWaiterRegistry;
-use crate::wal::{Wal, WalKind};
-use crate::zone;
+use crate::wal::Wal;
 
 const DELETED_CLEANUP_TICK: Duration = Duration::from_secs(1);
 
@@ -56,7 +55,6 @@ pub struct NodeConfig {
     /// name (e.g. `"kafka"`).
     pub protocol_addresses: std::collections::BTreeMap<String, String>,
     pub cluster_id: String,
-    pub zone: String,
     pub heartbeat_interval: Duration,
     /// How long a node may go without a heartbeat before the cluster fences
     /// it.
@@ -85,7 +83,6 @@ impl Default for NodeConfig {
             slots: 1,
             protocol_addresses: Default::default(),
             cluster_id: "picomq".to_owned(),
-            zone: String::new(),
             heartbeat_interval: Duration::from_secs(5),
             node_timeout: Duration::from_secs(30),
             max_groups: crate::group::DEFAULT_MAX_GROUPS,
@@ -108,7 +105,6 @@ pub struct PicoNode {
     transfer_watcher: tokio::task::JoinHandle<()>,
     deleted_cleanup: tokio::task::JoinHandle<()>,
     liveness: tokio::task::JoinHandle<()>,
-    peer_joins: Option<tokio::task::JoinHandle<()>>,
     fenced: watch::Sender<bool>,
 }
 
@@ -133,15 +129,13 @@ impl PicoNode {
                 slots: config.slots,
                 protocol_addresses: config.protocol_addresses.clone(),
                 wal: wal.location(),
-                zone: config.zone.clone(),
             },
         )
         .await?;
 
         let fenced = watch::Sender::new(false);
         let liveness = spawn_liveness(handle.clone(), config.heartbeat_interval, fenced.clone());
-        let opened =
-            Self::open_engine(&config, &handle, object_storage, wal.clone(), &fenced).await;
+        let opened = Self::open_engine(&config, &handle, object_storage, wal, &fenced).await;
         let engine = match opened {
             Ok(engine) => Arc::new(engine),
             Err(error) => {
@@ -149,14 +143,6 @@ impl PicoNode {
                 return Err(error);
             }
         };
-        let peer_joins = (WalKind::of(&wal.location()) == WalKind::Block).then(|| {
-            spawn_peer_joins(
-                wal,
-                views.clone(),
-                handle.proposer(),
-                config.heartbeat_interval,
-            )
-        });
 
         let kv_client = handle.kv_client();
         let streams = Arc::new(Streams::new(
@@ -211,7 +197,6 @@ impl PicoNode {
             transfer_watcher,
             deleted_cleanup,
             liveness,
-            peer_joins,
             fenced,
         })
     }
@@ -243,11 +228,7 @@ impl PicoNode {
             .write_ahead_log(log)
             .stream_manager(Arc::new(handle.stream_manager()))
             .object_manager(Arc::new(handle.object_manager()))
-            .failover_factory(Arc::new(takeover::Factory::new(
-                handle.clone(),
-                wal,
-                &config.cluster_id,
-            )))
+            .failover_factory(Arc::new(takeover::Factory::new(handle.clone(), wal)))
             .storage_failure_handler(Arc::new(FenceHandler(fenced.clone())))
             .build()
             .await?)
@@ -437,7 +418,6 @@ impl PicoNode {
             handle: self.handle.clone(),
             views: self.views.clone(),
             engine: self.engine.clone(),
-            timeout_beats: self.config.timeout_beats(),
         };
 
         tokio::spawn(takeover.run(leadership, tick))
@@ -469,9 +449,6 @@ impl PicoNode {
         self.transfer_watcher.abort();
         self.deleted_cleanup.abort();
         self.liveness.abort();
-        if let Some(peer_joins) = &self.peer_joins {
-            peer_joins.abort();
-        }
         self.service.shutdown().await;
         self.engine.shutdown().await;
 
@@ -499,9 +476,9 @@ impl PicoNode {
 
 /// Keeps this node's membership: heartbeats every interval and stops the
 /// node once its registration is fenced or replaced. A node cut off from the
-/// metadata log keeps serving. If the cluster fences it meanwhile, taking
-/// over its WAL stops its writes, and it stops as soon as it can see the
-/// fence.
+/// metadata log keeps serving. If the cluster fences it meanwhile, a takeover
+/// of its object WAL stops its writes, while the streams of a disk WAL node
+/// wait for it. Either way it stops as soon as it can see the fence.
 fn spawn_liveness(
     handle: MetadataNodeHandle,
     interval: Duration,
@@ -534,34 +511,8 @@ fn spawn_liveness(
     })
 }
 
-fn spawn_peer_joins(
-    wal: Arc<dyn Wal>,
-    views: Arc<ViewPublisher>,
-    local: Proposer,
-    interval: Duration,
-) -> tokio::task::JoinHandle<()> {
-    tokio::spawn(async move {
-        loop {
-            wal.join_peers(&peer_locations(&views.load().state, local))
-                .await;
-
-            tokio::time::sleep(interval).await;
-        }
-    })
-}
-
-fn peer_locations(state: &MetadataState, local: Proposer) -> Vec<String> {
-    let Some(local) = state.nodes().get(&local.node_id) else {
-        return Vec::new();
-    };
-
-    zone::peers(state, local)
-        .map(|row| row.wal.clone())
-        .collect()
-}
-
-/// Stops the node once its WAL is fenced: another node took it over, or a
-/// block WAL failed a write.
+/// Stops the node once its WAL is fenced: another node took its object WAL
+/// over, or its disk WAL failed a write.
 struct FenceHandler(watch::Sender<bool>);
 
 #[async_trait]

@@ -163,7 +163,7 @@ mod tests {
     fn live(state: &mut MetadataState, node: Proposer) {
         let registration = Registration {
             node_epoch: node.node_epoch,
-            ..registration(node.node_id, "", "")
+            ..registration(node.node_id, "")
         };
 
         register(state, registration);

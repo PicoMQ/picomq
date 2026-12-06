@@ -10,9 +10,9 @@ use picomq_auth::{AccessToken, Scope, TokenRecord, TokenStore, Verifier};
 use picomq_http::forward::{Forward, ForwardError};
 use picomq_http::{RunningServer, ServeOptions};
 use picomq_listener::{Listener, Tls};
-use picomq_metadata::{CommandSink, MetadataLifecycle, ObjectCleaner, Proposer};
+use picomq_metadata::{CommandSink, MetadataLifecycle, ObjectCleaner};
 use picomq_metrics::{ListenerKind, Metrics};
-use picomq_server::wal::{BlockWal, ObjectWal, UNOPENED_EPOCH, Wal, WalKind};
+use picomq_server::wal::{DiskWal, ObjectWal, Wal, WalKind};
 use picomq_server::{KvTokenStore, NodeConfig, PicoNode};
 use picomq_sql::{
     LeaseConfig, LeaseKeeper, MetaStore, PgStore, SqlSink, SqlSinkConfig, SqliteStore,
@@ -60,12 +60,8 @@ pub enum RuntimeError {
         interval: Duration,
         timeout: Duration,
     },
-    #[error("a block WAL needs a zone: the nodes of one zone take over each other's WAL")]
-    Zone,
-    #[error("block devices: {0}")]
-    BlockHost(#[source] std::io::Error),
-    #[error("WAL format: {0}")]
-    WalFormat(#[source] s3stream::Error),
+    #[error("disk WAL: {0}")]
+    DiskHost(#[source] std::io::Error),
     #[error("tls: {0}")]
     Tls(#[from] picomq_listener::TlsError),
     #[error("tls ca certificate {path}: {reason}")]
@@ -105,10 +101,6 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
             interval: config.heartbeat_interval,
             timeout: config.node_timeout,
         });
-    }
-
-    if WalKind::of(&config.wal_uri()) == WalKind::Block && config.zone.is_empty() {
-        return Err(RuntimeError::Zone);
     }
 
     if !config.insecure_allow_remote {
@@ -181,7 +173,6 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         slots: config.slots,
         protocol_addresses,
         cluster_id: config.cluster_id.clone(),
-        zone: config.zone.clone(),
         heartbeat_interval: config.heartbeat_interval,
         node_timeout: config.node_timeout,
         max_groups: config.max_groups,
@@ -326,18 +317,6 @@ fn open_adapter(uri: &str) -> Result<ObjectStoreAdapter, RuntimeError> {
     Ok(ObjectStoreAdapter::from_bucket_uri(uri)?)
 }
 
-pub async fn format_wal(
-    cluster_id: &str,
-    location: &str,
-    node_id: i32,
-) -> Result<(), RuntimeError> {
-    let wal = BlockWal::new(cluster_id, location, host()?);
-
-    wal.format(Proposer::new(node_id, UNOPENED_EPOCH))
-        .await
-        .map_err(RuntimeError::WalFormat)
-}
-
 fn open_wal(config: &ServerConfig) -> Result<Arc<dyn Wal>, RuntimeError> {
     let location = config.wal_uri();
 
@@ -347,12 +326,12 @@ fn open_wal(config: &ServerConfig) -> Result<Arc<dyn Wal>, RuntimeError> {
             &location,
             open_bucket(&location)?,
         )),
-        WalKind::Block => Arc::new(BlockWal::new(&config.cluster_id, &location, host()?)),
-    })
-}
+        WalKind::Disk => {
+            let host = s3stream::disk::current_host().map_err(RuntimeError::DiskHost)?;
 
-fn host() -> Result<Arc<dyn s3stream::block::Host>, RuntimeError> {
-    s3stream::block::current_host().map_err(RuntimeError::BlockHost)
+            Arc::new(DiskWal::new(&config.cluster_id, &location, host))
+        }
+    })
 }
 
 fn open_bucket(uri: &str) -> Result<Arc<dyn ObjectStorageTrait>, RuntimeError> {

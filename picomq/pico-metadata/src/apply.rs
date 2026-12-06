@@ -140,7 +140,6 @@ fn register_node(
         slots,
         protocol_addresses,
         wal,
-        zone,
     } = registration.clone();
     let stored = state.nodes.get(&node_id).cloned();
     let stored = stored.as_ref();
@@ -164,7 +163,6 @@ fn register_node(
                 stored.map(|node| &node.protocol_addresses),
             ),
             wal,
-            zone: kept(zone, stored.map(|node| &node.zone)),
             heartbeats: stored.map_or(0, |node| node.heartbeats),
             fenced: false,
         },
@@ -1204,7 +1202,6 @@ mod tests {
             state,
             &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
-                zone: String::new(),
                 node_id,
                 node_epoch,
                 http_address: String::new(),
@@ -1349,7 +1346,6 @@ mod tests {
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
-                zone: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1,
                 http_address: String::new(),
@@ -1386,7 +1382,6 @@ mod tests {
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
-                zone: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1,
                 http_address: "http://n1:9090".into(),
@@ -1411,7 +1406,6 @@ mod tests {
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
-                zone: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1 + 1,
                 http_address: String::new(),
@@ -1432,7 +1426,6 @@ mod tests {
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
-                zone: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1 + 2,
                 http_address: String::new(),
@@ -2535,7 +2528,6 @@ mod tests {
                         slots: 1,
                         protocol_addresses: Default::default(),
                         wal: String::new(),
-                        zone: String::new(),
                     })
                 }),
                 node.clone().prop_map(|(n, e)| MetadataCommand::Heartbeat {
@@ -2858,7 +2850,6 @@ mod tests {
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
-                zone: String::new(),
                 node_id: NODE_2,
                 node_epoch: EPOCH_2,
                 http_address: String::new(),
@@ -2877,13 +2868,12 @@ mod tests {
         ));
     }
 
-    fn registered(state: &mut MetadataState, wal: &str, zone: &str) -> Result<i64, MetadataError> {
+    fn registered(state: &mut MetadataState, wal: &str) -> Result<i64, MetadataError> {
         let registration = Registration {
             node_id: NODE_1,
             node_epoch: EPOCH_1,
             slots: 1,
             wal: wal.to_owned(),
-            zone: zone.to_owned(),
             ..Default::default()
         };
 
@@ -2896,14 +2886,8 @@ mod tests {
     const WAL_ONE: &str = "2@s3://wal/one";
     const WAL_TWO: &str = "2@s3://wal/two";
 
-    fn wal_and_zone(state: &MetadataState) -> (&str, &str) {
-        let node = &state.nodes[&NODE_1];
-
-        (node.wal.as_str(), node.zone.as_str())
-    }
-
     fn holding_an_open_stream(state: &mut MetadataState) -> (i64, u64) {
-        let epoch = registered(state, WAL_ONE, "").unwrap();
+        let epoch = registered(state, WAL_ONE).unwrap();
         let stream_id = create(state, NODE_1, epoch);
         open(state, NODE_1, epoch, stream_id, 0).unwrap();
 
@@ -2911,23 +2895,23 @@ mod tests {
     }
 
     #[test]
-    fn a_registration_that_names_no_wal_or_zone_keeps_the_stored_ones() {
+    fn a_registration_that_names_no_wal_keeps_the_stored_one() {
         let mut state = MetadataState::new();
-        registered(&mut state, WAL_ONE, "zone-a").unwrap();
+        registered(&mut state, WAL_ONE).unwrap();
 
-        registered(&mut state, "", "").unwrap();
+        registered(&mut state, "").unwrap();
 
-        assert_eq!(wal_and_zone(&state), (WAL_ONE, "zone-a"));
+        assert_eq!(state.nodes[&NODE_1].wal, WAL_ONE);
     }
 
     #[test]
-    fn a_registration_that_names_a_wal_and_a_zone_replaces_the_stored_ones() {
+    fn a_registration_that_names_a_wal_replaces_the_stored_one() {
         let mut state = MetadataState::new();
-        registered(&mut state, WAL_ONE, "zone-a").unwrap();
+        registered(&mut state, WAL_ONE).unwrap();
 
-        registered(&mut state, WAL_TWO, "zone-b").unwrap();
+        registered(&mut state, WAL_TWO).unwrap();
 
-        assert_eq!(wal_and_zone(&state), (WAL_TWO, "zone-b"));
+        assert_eq!(state.nodes[&NODE_1].wal, WAL_TWO);
     }
 
     #[test]
@@ -2935,7 +2919,7 @@ mod tests {
         let mut state = MetadataState::new();
         holding_an_open_stream(&mut state);
 
-        let moved = registered(&mut state, WAL_TWO, "");
+        let moved = registered(&mut state, WAL_TWO);
 
         assert_eq!(
             moved,
@@ -2951,7 +2935,7 @@ mod tests {
         let mut state = MetadataState::new();
         let (epoch, _) = holding_an_open_stream(&mut state);
 
-        assert_eq!(registered(&mut state, WAL_ONE, ""), Ok(epoch + 1));
+        assert_eq!(registered(&mut state, WAL_ONE), Ok(epoch + 1));
     }
 
     #[test]
@@ -2959,7 +2943,7 @@ mod tests {
         let mut state = MetadataState::new();
         let (epoch, _) = holding_an_open_stream(&mut state);
 
-        assert_eq!(registered(&mut state, "", ""), Ok(epoch + 1));
+        assert_eq!(registered(&mut state, ""), Ok(epoch + 1));
     }
 
     #[test]
@@ -2968,7 +2952,7 @@ mod tests {
         let (epoch, stream_id) = holding_an_open_stream(&mut state);
         close(&mut state, NODE_1, epoch, stream_id, 0).unwrap();
 
-        registered(&mut state, WAL_TWO, "").unwrap();
+        registered(&mut state, WAL_TWO).unwrap();
 
         assert_eq!(state.nodes[&NODE_1].wal, WAL_TWO);
     }
