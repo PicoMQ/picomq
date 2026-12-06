@@ -2056,6 +2056,32 @@ async fn a_failed_append_reopens_the_stream_at_a_new_epoch() {
     node.close().await;
 }
 
+#[tokio::test]
+async fn a_node_that_is_stopping_opens_no_stream() {
+    let node = local_node().await;
+    let topics = node.topics();
+    topics
+        .create(create("/stopping", "text/plain"))
+        .await
+        .unwrap();
+    topics
+        .append("/stopping", 0, append(&[b"kept"], "text/plain"))
+        .await
+        .unwrap();
+    let topic = topics.get("/stopping").await.unwrap().unwrap();
+
+    node.service().shutdown().await;
+    let late = topics
+        .append("/stopping", 0, append(&[b"late"], "text/plain"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(late.kind, ErrorKind::Unavailable);
+    assert_eq!(placements(&node, &topic)[0].1, StreamState::Closed);
+
+    node.close().await;
+}
+
 /// A node WAL that can be told to fail its next append before writing it.
 struct Faulty {
     wal: picomq_server::wal::ObjectWal,
