@@ -1,7 +1,8 @@
 //! Fault injection against a running cluster. No acknowledged write may be
 //! lost or stored twice, and no healthy node may be fenced. A fenced node's
 //! object WAL is taken over, which closes its streams. A disk WAL is private
-//! to its node, so its streams wait for the node to return.
+//! to its node, so its streams wait for the node to return. A node that stops
+//! cleanly closes its streams first, whatever its WAL.
 
 mod common;
 
@@ -49,6 +50,10 @@ impl Action {
             Self::CutMetadata => Self::RestoreMetadata,
             other => panic!("{} has no inverse", other.name()),
         }
+    }
+
+    fn stops_cleanly(self) -> bool {
+        matches!(self, Self::Stop | Self::PowerOff)
     }
 }
 
@@ -171,10 +176,10 @@ struct Row {
 }
 
 impl Row {
-    fn open_streams_while_fenced(&self) -> u64 {
+    fn open_streams_after(&self, action: Action) -> u64 {
         match self.wal {
-            Wal::Object => 0,
-            Wal::Disk => self.open_streams,
+            Wal::Disk if !action.stops_cleanly() => self.open_streams,
+            _ => 0,
         }
     }
 }
@@ -490,12 +495,12 @@ async fn a_fenced_node_loses_no_acknowledged_write(name: &str, action: Action, v
 
     let fault = cluster.faults.inject(action, nodes(victims));
     for (id, before) in victims.iter().zip(&victims_before) {
-        let held = before.open_streams_while_fenced();
+        let held = before.open_streams_after(action);
         cluster.wait_fenced_holding(*id, *before, held).await;
     }
     workload.wait_more_acknowledged().await;
     for (id, before) in victims.iter().zip(&victims_before) {
-        let held = before.open_streams_while_fenced();
+        let held = before.open_streams_after(action);
         cluster.assert_fenced_holding(*id, *before, held).await;
     }
     fault.undo();
