@@ -53,7 +53,7 @@ run "a_node_attaches_its_own_wal_volume_only" {
   }
 
   assert {
-    condition     = keys(aws_volume_attachment.wal) == tolist(["1", "2", "3"])
+    condition     = join(",", keys(aws_volume_attachment.wal)) == "1,2,3"
     error_message = "expected one attachment for each node"
   }
   assert {

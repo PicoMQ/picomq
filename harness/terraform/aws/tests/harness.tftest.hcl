@@ -84,7 +84,7 @@ run "a_disk_wal_gives_every_node_one_volume" {
     error_message = "expected three instances"
   }
   assert {
-    condition     = keys(output.wal_volume_ids) == tolist(["1", "2", "3"])
+    condition     = join(",", keys(output.wal_volume_ids)) == "1,2,3"
     error_message = "expected one volume for each node"
   }
 }
