@@ -53,6 +53,25 @@ jobs:
           path: picomq/pico-http/_console
           if-no-files-found: error
 
+  harness:
+    name: harness / fmt / validate / test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: harness/terraform/aws
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - run: terraform test
+
   core:
     name: core / fmt / clippy / test
     needs: console
