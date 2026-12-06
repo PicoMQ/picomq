@@ -9,10 +9,10 @@ mod peers;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use picomq_metadata::{MetadataState, NodeRow, Proposer};
+use picomq_metadata::Proposer;
 use s3stream::{Error as StreamError, FailoverRequest, IdUri, WriteAheadLogTrait};
 
-pub use block::BlockWal;
+pub use block::{BlockWal, UNOPENED_EPOCH};
 pub use object::ObjectWal;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,24 +28,23 @@ impl WalKind {
             _ => Self::Object,
         }
     }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Object => "object",
+            Self::Block => "block",
+        }
+    }
 }
 
-pub fn zone_peers<'a>(
-    state: &'a MetadataState,
-    node: &'a NodeRow,
-) -> impl Iterator<Item = &'a NodeRow> {
-    state
-        .nodes()
-        .values()
-        .filter(move |row| row.node_id != node.node_id && row.zone == node.zone)
-        .filter(|row| WalKind::of(&row.wal) == WalKind::Block)
-}
+pub fn takeover_request(fenced: Proposer, location: &str) -> FailoverRequest {
+    let (node_id, node_epoch) = node_and_epoch(fenced);
 
-pub fn live_zone_peers<'a>(
-    state: &'a MetadataState,
-    node: &'a NodeRow,
-) -> impl Iterator<Item = &'a NodeRow> {
-    zone_peers(state, node).filter(|row| !row.fenced)
+    FailoverRequest {
+        node_id,
+        node_epoch,
+        wal_config: location.to_owned(),
+    }
 }
 
 pub(crate) async fn take_over(
@@ -69,7 +68,7 @@ pub(crate) async fn take_over(
     }
 }
 
-fn engine_identity(node: Proposer) -> (u32, u64) {
+fn node_and_epoch(node: Proposer) -> (u32, u64) {
     (node.node_id as u32, node.node_epoch as u64)
 }
 
@@ -92,51 +91,16 @@ pub trait Wal: Send + Sync {
         request: &FailoverRequest,
     ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError>;
 
-    async fn keep_peers(&self, _state: &MetadataState) {}
+    async fn join_peers(&self, _locations: &[String]) {}
 }
 
 #[cfg(test)]
 mod tests {
     use s3stream::MemoryObjectStorage;
 
-    use crate::testing::{CLUSTER, ZONE, ZoneHosts, fence, location, state, takeover};
+    use crate::testing::{CLUSTER, OBJECT_WAL, ZoneHosts, location};
 
     use super::*;
-
-    const OBJECT: &str = "1@s3://wal";
-
-    fn ids<'a>(rows: impl Iterator<Item = &'a NodeRow>) -> Vec<i32> {
-        rows.map(|row| row.node_id).collect()
-    }
-
-    fn zone() -> MetadataState {
-        state(&[
-            (1, &location(1), ZONE),
-            (2, &location(2), ZONE),
-            (3, &location(3), ZONE),
-            (4, OBJECT, ZONE),
-            (5, &location(5), "b"),
-        ])
-    }
-
-    #[test]
-    fn zone_peers_are_the_other_block_wal_nodes_of_the_zone() {
-        let state = zone();
-
-        assert_eq!(ids(zone_peers(&state, &state.nodes()[&1])), [2, 3]);
-        assert!(ids(zone_peers(&state, &state.nodes()[&5])).is_empty());
-    }
-
-    #[test]
-    fn a_fenced_node_is_a_zone_peer_but_not_a_live_one() {
-        let mut state = zone();
-        fence(&mut state, Proposer::new(3, 1));
-        let nodes = state.nodes();
-
-        assert_eq!(ids(zone_peers(&state, &nodes[&1])), [2, 3]);
-        assert_eq!(ids(live_zone_peers(&state, &nodes[&1])), [2]);
-        assert_eq!(ids(live_zone_peers(&state, &nodes[&3])), [1, 2]);
-    }
 
     #[test]
     fn a_location_is_a_block_wal_only_under_the_block_protocol() {
@@ -150,11 +114,21 @@ mod tests {
         assert_eq!(WalKind::of(""), WalKind::Object);
     }
 
+    #[test]
+    fn a_takeover_request_names_the_fenced_node_its_epoch_and_its_wal() {
+        let request = takeover_request(Proposer::new(2, 7), OBJECT_WAL);
+
+        assert_eq!(
+            (request.node_id, request.node_epoch, request.wal_config),
+            (2, 7, OBJECT_WAL.to_owned())
+        );
+    }
+
     #[tokio::test]
     async fn a_node_without_a_block_wal_does_not_take_one_over() {
         let storage = Arc::new(MemoryObjectStorage::new(0));
         let local = ObjectWal::new(CLUSTER, "0@mem://wal", storage);
-        let request = takeover(Proposer::new(2, 1), &location(2));
+        let request = takeover_request(Proposer::new(2, 1), &location(2));
 
         let refused = take_over(&local, CLUSTER, &request).await.err().unwrap();
 
@@ -176,7 +150,7 @@ mod tests {
             .unwrap();
         let local = BlockWal::new(CLUSTER, &location(1), ZoneHosts::new(&[1]).host(1));
 
-        let taken = take_over(&local, CLUSTER, &takeover(fenced, &bucket)).await;
+        let taken = take_over(&local, CLUSTER, &takeover_request(fenced, &bucket)).await;
 
         assert!(taken.is_ok());
     }

@@ -7,7 +7,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use picomq_auth::Operation;
 use picomq_metadata::{MetadataState, NodeRow};
-use picomq_server::wal::{WalKind, live_zone_peers};
+use picomq_server::wal::WalKind;
+use picomq_server::zone;
 use serde_json::{Value, json};
 
 use super::{AdminState, offsets};
@@ -184,9 +185,10 @@ async fn update_node(
 }
 
 fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
-    let (wal_kind, zone_peer_count) = match WalKind::of(&node.wal) {
-        WalKind::Object => ("object", Value::Null),
-        WalKind::Block => ("block", json!(live_zone_peers(state, node).count())),
+    let wal_kind = WalKind::of(&node.wal);
+    let live_zone_peer_count = match wal_kind {
+        WalKind::Object => Value::Null,
+        WalKind::Block => json!(zone::live_peers(state, node).count()),
     };
 
     json!({
@@ -199,8 +201,8 @@ fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
         "placedCount": state.placed_count(node.node_id),
         "fenced": node.fenced,
         "zone": text_or_null(&node.zone),
-        "walKind": wal_kind,
-        "zonePeerCount": zone_peer_count,
+        "walKind": wal_kind.name(),
+        "liveZonePeerCount": live_zone_peer_count,
     })
 }
 

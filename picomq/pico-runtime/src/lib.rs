@@ -12,7 +12,7 @@ use picomq_http::{RunningServer, ServeOptions};
 use picomq_listener::{Listener, Tls};
 use picomq_metadata::{CommandSink, MetadataLifecycle, ObjectCleaner, Proposer};
 use picomq_metrics::{ListenerKind, Metrics};
-use picomq_server::wal::{BlockWal, ObjectWal, Wal, WalKind};
+use picomq_server::wal::{BlockWal, ObjectWal, UNOPENED_EPOCH, Wal, WalKind};
 use picomq_server::{KvTokenStore, NodeConfig, PicoNode};
 use picomq_sql::{
     LeaseConfig, LeaseKeeper, MetaStore, PgStore, SqlSink, SqlSinkConfig, SqliteStore,
@@ -24,8 +24,6 @@ pub use picomq_listener::TlsConfig;
 
 /// (`MetadataLifecycle`).
 const LIFECYCLE_TICK: Duration = Duration::from_secs(1);
-
-const UNOPENED_EPOCH: i64 = 0;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
@@ -65,9 +63,9 @@ pub enum RuntimeError {
     #[error("a block WAL needs a zone: the nodes of one zone take over each other's WAL")]
     Zone,
     #[error("block devices: {0}")]
-    Host(#[source] std::io::Error),
+    BlockHost(#[source] std::io::Error),
     #[error("WAL format: {0}")]
-    Format(#[source] s3stream::Error),
+    WalFormat(#[source] s3stream::Error),
     #[error("tls: {0}")]
     Tls(#[from] picomq_listener::TlsError),
     #[error("tls ca certificate {path}: {reason}")]
@@ -333,12 +331,11 @@ pub async fn format_wal(
     location: &str,
     node_id: i32,
 ) -> Result<(), RuntimeError> {
-    let host = host()?;
-    let node = Proposer::new(node_id, UNOPENED_EPOCH);
+    let wal = BlockWal::new(cluster_id, location, host()?);
 
-    BlockWal::format_device(host.as_ref(), cluster_id, location, node)
+    wal.format(Proposer::new(node_id, UNOPENED_EPOCH))
         .await
-        .map_err(RuntimeError::Format)
+        .map_err(RuntimeError::WalFormat)
 }
 
 fn open_wal(config: &ServerConfig) -> Result<Arc<dyn Wal>, RuntimeError> {
@@ -355,7 +352,7 @@ fn open_wal(config: &ServerConfig) -> Result<Arc<dyn Wal>, RuntimeError> {
 }
 
 fn host() -> Result<Arc<dyn s3stream::block::Host>, RuntimeError> {
-    s3stream::block::current_host().map_err(RuntimeError::Host)
+    s3stream::block::current_host().map_err(RuntimeError::BlockHost)
 }
 
 fn open_bucket(uri: &str) -> Result<Arc<dyn ObjectStorageTrait>, RuntimeError> {

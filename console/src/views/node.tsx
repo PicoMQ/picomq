@@ -5,7 +5,7 @@ import { useState } from 'preact/hooks'
 
 import * as metrics from '../api/metrics'
 import { REFRESH_MS } from '../api/query'
-import { node, updateNode, WAL_KINDS, type ClusterNode } from '../api/nodes'
+import { node, updateNode, type ClusterNode } from '../api/nodes'
 import { Button } from '../components/button'
 import { Input, numberOf } from '../components/control'
 import { Details } from '../components/details'
@@ -16,7 +16,7 @@ import { Pending } from '../components/notice'
 import { View } from '../components/view'
 import * as format from '../format'
 import { withQuery } from '../location'
-import { status, zone } from './nodes'
+import { status, wal, zone } from './nodes'
 
 import './node.css'
 
@@ -110,7 +110,7 @@ export default function NodeView() {
           { label: 'Slots', value: format.count(shown.slots) },
           { label: 'Epoch', value: shown.nodeEpoch },
           { label: 'Zone', value: zone(shown) },
-          { label: 'WAL', value: WAL_KINDS[shown.walKind] },
+          { label: 'WAL', value: wal(shown) },
           { label: 'Address', value: shown.advertisedAddress ?? 'none', wide: true },
         ]}
       />

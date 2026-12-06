@@ -15,8 +15,6 @@ use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 /// commands of the releases that wrote it.
 pub const CODEC_VERSION: u8 = 1;
 
-/// The first version whose `RegisterNode` carries a zone. Version 0 is the
-/// layout of the 0.1 releases.
 const ZONE_VERSION: u8 = 1;
 
 /// Decode failures (corrupt entry, unknown version/type).

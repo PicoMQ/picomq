@@ -9,9 +9,10 @@ use s3stream::{
 };
 use tokio::sync::watch;
 
+use crate::elapsed::Elapsed;
 use crate::leadership;
-use crate::waits::Waits;
-use crate::wal::{self, Wal, WalKind, live_zone_peers};
+use crate::wal::{self, Wal, WalKind};
+use crate::zone;
 
 pub(crate) struct Factory {
     handle: MetadataNodeHandle,
@@ -67,11 +68,8 @@ impl Takeover {
             }
 
             for row in turns.due(&view.state, local, leading) {
-                let request = FailoverRequest {
-                    node_id: row.node_id as u32,
-                    node_epoch: row.epoch as u64,
-                    wal_config: row.wal.clone(),
-                };
+                let fenced = Proposer::new(row.node_id, row.epoch);
+                let request = wal::takeover_request(fenced, &row.wal);
 
                 if let Err(error) = self.engine.failover(request).await {
                     tracing::warn!(%error, node_id = row.node_id, "wal takeover failed");
@@ -83,19 +81,19 @@ impl Takeover {
 
 struct Turns {
     timeout_beats: u64,
-    waits: Waits<(i32, i64)>,
+    elapsed: Elapsed<(i32, i64)>,
 }
 
 impl Turns {
     fn new(timeout_beats: u64) -> Self {
         Self {
             timeout_beats,
-            waits: Waits::new(),
+            elapsed: Elapsed::new(),
         }
     }
 
     fn forget(&mut self) {
-        self.waits.forget();
+        self.elapsed.forget();
     }
 
     fn due<'a>(
@@ -115,7 +113,7 @@ impl Turns {
             .filter(|row| row.fenced && row.node_id != local.node_id)
             .filter(|row| state.holds_open_streams(row.node_id))
             .collect();
-        self.waits.retain(|(node_id, epoch)| {
+        self.elapsed.retain(|(node_id, epoch)| {
             fenced
                 .iter()
                 .any(|row| (row.node_id, row.epoch) == (*node_id, *epoch))
@@ -124,7 +122,7 @@ impl Turns {
         fenced
             .into_iter()
             .filter(|row| {
-                let waited = self.waits.waited((row.node_id, row.epoch), clock);
+                let waited = self.elapsed.elapsed((row.node_id, row.epoch), clock);
 
                 rank(state, local, row, leading)
                     .is_some_and(|rank| waited >= rank * self.timeout_beats)
@@ -136,7 +134,7 @@ impl Turns {
 fn rank(state: &MetadataState, local: &NodeRow, fenced: &NodeRow, leading: bool) -> Option<u64> {
     match WalKind::of(&fenced.wal) {
         WalKind::Object => leading.then_some(0),
-        WalKind::Block => live_zone_peers(state, fenced)
+        WalKind::Block => zone::live_peers(state, fenced)
             .position(|row| row.node_id == local.node_id)
             .map(|position| position as u64),
     }
@@ -144,15 +142,16 @@ fn rank(state: &MetadataState, local: &NodeRow, fenced: &NodeRow, leading: bool)
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{fence, heartbeat, location, node, open_stream, register};
+    use crate::testing::{
+        OBJECT_WAL, ZONE, fence, heartbeat, location, open_stream, register, registration,
+    };
 
     use super::*;
 
     const BEATS: u64 = 6;
-    const OBJECT: &str = "1@s3://wal";
 
     fn live(state: &mut MetadataState, node_id: i32, wal: &str, zone: &str) -> Proposer {
-        register(state, node(node_id, wal, zone))
+        register(state, registration(node_id, wal, zone))
     }
 
     fn fenced_with_open_stream(
@@ -163,7 +162,7 @@ mod tests {
     ) -> Proposer {
         let proposer = live(state, node_id, wal, zone);
         open_stream(state, proposer);
-        fence(state, proposer);
+        fence(state, proposer, proposer);
 
         proposer
     }
@@ -179,8 +178,8 @@ mod tests {
     #[test]
     fn an_object_wal_is_taken_over_by_the_lease_holder_only() {
         let mut state = MetadataState::new();
-        let local = live(&mut state, 1, OBJECT, "");
-        fenced_with_open_stream(&mut state, 2, OBJECT, "");
+        let local = live(&mut state, 1, OBJECT_WAL, "");
+        fenced_with_open_stream(&mut state, 2, OBJECT_WAL, "");
         let mut turns = Turns::new(BEATS);
 
         let following = due(&mut turns, &state, local, false);
@@ -193,35 +192,45 @@ mod tests {
     #[test]
     fn a_block_wal_is_taken_over_by_a_zone_peer_whether_or_not_it_leads() {
         let mut state = MetadataState::new();
-        let local = live(&mut state, 1, &location(1), "a");
-        fenced_with_open_stream(&mut state, 2, &location(2), "a");
+        let local = live(&mut state, 1, &location(1), ZONE);
+        fenced_with_open_stream(&mut state, 2, &location(2), ZONE);
 
         assert_eq!(due(&mut Turns::new(BEATS), &state, local, false), [2]);
     }
 
+    fn never_due(state: &mut MetadataState, local: Proposer) -> bool {
+        let mut turns = Turns::new(BEATS);
+        let at_once = due(&mut turns, state, local, true);
+        heartbeat(state, local, 10 * BEATS);
+        let later = due(&mut turns, state, local, true);
+
+        at_once.is_empty() && later.is_empty()
+    }
+
     #[test]
-    fn a_block_wal_is_never_taken_over_from_another_zone_or_without_a_block_wal() {
+    fn a_block_wal_is_never_taken_over_from_another_zone() {
         let mut state = MetadataState::new();
         let elsewhere = live(&mut state, 1, &location(1), "b");
-        fenced_with_open_stream(&mut state, 2, &location(2), "a");
-        let without = live(&mut state, 3, OBJECT, "a");
-        let mut turns = Turns::new(BEATS);
+        fenced_with_open_stream(&mut state, 2, &location(2), ZONE);
 
-        due(&mut turns, &state, elsewhere, true);
-        due(&mut turns, &state, without, true);
-        heartbeat(&mut state, elsewhere, 10 * BEATS);
-        heartbeat(&mut state, without, 10 * BEATS);
+        assert!(never_due(&mut state, elsewhere));
+    }
 
-        assert!(due(&mut turns, &state, elsewhere, true).is_empty());
-        assert!(due(&mut turns, &state, without, true).is_empty());
+    #[test]
+    fn a_block_wal_is_never_taken_over_by_a_node_without_one() {
+        let mut state = MetadataState::new();
+        fenced_with_open_stream(&mut state, 2, &location(2), ZONE);
+        let without = live(&mut state, 3, OBJECT_WAL, ZONE);
+
+        assert!(never_due(&mut state, without));
     }
 
     #[test]
     fn zone_peers_take_turns_one_node_timeout_apart() {
         let mut state = MetadataState::new();
-        fenced_with_open_stream(&mut state, 1, &location(1), "a");
-        let first = live(&mut state, 2, &location(2), "a");
-        let second = live(&mut state, 3, &location(3), "a");
+        fenced_with_open_stream(&mut state, 1, &location(1), ZONE);
+        let first = live(&mut state, 2, &location(2), ZONE);
+        let second = live(&mut state, 3, &location(3), ZONE);
         let mut turns = Turns::new(BEATS);
 
         let at_once = due(&mut Turns::new(BEATS), &state, first, false);
@@ -240,9 +249,9 @@ mod tests {
     #[test]
     fn a_fenced_peer_holds_no_turn() {
         let mut state = MetadataState::new();
-        fenced_with_open_stream(&mut state, 1, &location(1), "a");
-        fenced_with_open_stream(&mut state, 2, &location(2), "a");
-        let local = live(&mut state, 3, &location(3), "a");
+        fenced_with_open_stream(&mut state, 1, &location(1), ZONE);
+        fenced_with_open_stream(&mut state, 2, &location(2), ZONE);
+        let local = live(&mut state, 3, &location(3), ZONE);
 
         assert_eq!(due(&mut Turns::new(BEATS), &state, local, false), [1, 2]);
     }
@@ -250,9 +259,9 @@ mod tests {
     #[test]
     fn a_fenced_node_with_no_open_streams_is_not_taken_over() {
         let mut state = MetadataState::new();
-        let local = live(&mut state, 1, &location(1), "a");
-        let idle = live(&mut state, 2, &location(2), "a");
-        fence(&mut state, idle);
+        let local = live(&mut state, 1, &location(1), ZONE);
+        let idle = live(&mut state, 2, &location(2), ZONE);
+        fence(&mut state, idle, idle);
 
         assert!(due(&mut Turns::new(BEATS), &state, local, true).is_empty());
     }
@@ -260,15 +269,15 @@ mod tests {
     #[test]
     fn a_node_fenced_again_at_a_new_epoch_restarts_the_wait() {
         let mut state = MetadataState::new();
-        fenced_with_open_stream(&mut state, 1, &location(1), "a");
-        live(&mut state, 2, &location(2), "a");
-        let local = live(&mut state, 3, &location(3), "a");
+        fenced_with_open_stream(&mut state, 1, &location(1), ZONE);
+        live(&mut state, 2, &location(2), ZONE);
+        let local = live(&mut state, 3, &location(3), ZONE);
         let mut turns = Turns::new(BEATS);
         due(&mut turns, &state, local, false);
         heartbeat(&mut state, local, BEATS - 1);
 
-        let returned = live(&mut state, 1, &location(1), "a");
-        fence(&mut state, returned);
+        let returned = live(&mut state, 1, &location(1), ZONE);
+        fence(&mut state, returned, returned);
         let restarted = due(&mut turns, &state, local, false);
         heartbeat(&mut state, local, BEATS - 1);
         let waiting = due(&mut turns, &state, local, false);
@@ -283,8 +292,8 @@ mod tests {
     #[test]
     fn this_node_never_takes_itself_over() {
         let mut state = MetadataState::new();
-        let local = fenced_with_open_stream(&mut state, 1, &location(1), "a");
-        live(&mut state, 2, &location(2), "a");
+        let local = fenced_with_open_stream(&mut state, 1, &location(1), ZONE);
+        live(&mut state, 2, &location(2), ZONE);
 
         assert!(due(&mut Turns::new(BEATS), &state, local, true).is_empty());
     }

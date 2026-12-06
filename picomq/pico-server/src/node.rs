@@ -12,8 +12,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use picomq_auth::Authorizer;
 use picomq_metadata::{
-    CommandSink, MetadataError, MetadataNodeHandle, NodeRow, PendingTransfer, Registration,
-    ViewPublisher,
+    CommandSink, MetadataError, MetadataNodeHandle, MetadataState, NodeRow, PendingTransfer,
+    Proposer, Registration, ViewPublisher,
 };
 use s3stream::{
     Config, Error as StreamError, ObjectStorageTrait, S3StreamBuilder, S3StreamEngine,
@@ -36,7 +36,8 @@ use crate::takeover::{self, Takeover};
 use crate::topics::Topics;
 use crate::transfer::TransferWatcher;
 use crate::waiter::StreamWaiterRegistry;
-use crate::wal::Wal;
+use crate::wal::{Wal, WalKind};
+use crate::zone;
 
 const DELETED_CLEANUP_TICK: Duration = Duration::from_secs(1);
 
@@ -107,7 +108,7 @@ pub struct PicoNode {
     transfer_watcher: tokio::task::JoinHandle<()>,
     deleted_cleanup: tokio::task::JoinHandle<()>,
     liveness: tokio::task::JoinHandle<()>,
-    peers: tokio::task::JoinHandle<()>,
+    peer_joins: Option<tokio::task::JoinHandle<()>>,
     fenced: watch::Sender<bool>,
 }
 
@@ -148,7 +149,14 @@ impl PicoNode {
                 return Err(error);
             }
         };
-        let peers = spawn_peers(wal, views.clone(), config.heartbeat_interval);
+        let peer_joins = (WalKind::of(&wal.location()) == WalKind::Block).then(|| {
+            spawn_peer_joins(
+                wal,
+                views.clone(),
+                handle.proposer(),
+                config.heartbeat_interval,
+            )
+        });
 
         let kv_client = handle.kv_client();
         let streams = Arc::new(Streams::new(
@@ -203,7 +211,7 @@ impl PicoNode {
             transfer_watcher,
             deleted_cleanup,
             liveness,
-            peers,
+            peer_joins,
             fenced,
         })
     }
@@ -461,7 +469,9 @@ impl PicoNode {
         self.transfer_watcher.abort();
         self.deleted_cleanup.abort();
         self.liveness.abort();
-        self.peers.abort();
+        if let Some(peer_joins) = &self.peer_joins {
+            peer_joins.abort();
+        }
         self.service.shutdown().await;
         self.engine.shutdown().await;
 
@@ -524,18 +534,30 @@ fn spawn_liveness(
     })
 }
 
-fn spawn_peers(
+fn spawn_peer_joins(
     wal: Arc<dyn Wal>,
     views: Arc<ViewPublisher>,
+    local: Proposer,
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            wal.keep_peers(&views.load().state).await;
+            wal.join_peers(&peer_locations(&views.load().state, local))
+                .await;
 
             tokio::time::sleep(interval).await;
         }
     })
+}
+
+fn peer_locations(state: &MetadataState, local: Proposer) -> Vec<String> {
+    let Some(local) = state.nodes().get(&local.node_id) else {
+        return Vec::new();
+    };
+
+    zone::peers(state, local)
+        .map(|row| row.wal.clone())
+        .collect()
 }
 
 /// Stops the node once its WAL is fenced: another node took it over, or a

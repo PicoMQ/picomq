@@ -8,11 +8,11 @@ use std::time::Duration;
 use picomq_metadata::{MetadataNodeHandle, MetadataState, NodeRow, Proposer, ViewPublisher};
 use tokio::sync::watch;
 
+use crate::elapsed::Elapsed;
 use crate::error::ServiceError;
 use crate::leadership;
 use crate::log::stream_id_key;
 use crate::streams::Streams;
-use crate::waits::Waits;
 
 pub(crate) struct Failover {
     pub(crate) handle: MetadataNodeHandle,
@@ -94,19 +94,19 @@ impl Failover {
 /// so time it did not observe never counts against anyone.
 struct Liveness {
     timeout_beats: u64,
-    waits: Waits<(i32, i64, u64)>,
+    elapsed: Elapsed<(i32, i64, u64)>,
 }
 
 impl Liveness {
     fn new(timeout_beats: u64) -> Self {
         Self {
             timeout_beats,
-            waits: Waits::new(),
+            elapsed: Elapsed::new(),
         }
     }
 
     fn forget(&mut self) {
-        self.waits.forget();
+        self.elapsed.forget();
     }
 
     /// Nodes that stayed silent for the timeout, as last seen: a fence must
@@ -116,7 +116,7 @@ impl Liveness {
             return Vec::new();
         };
 
-        self.waits.retain(|(node_id, epoch, heartbeats)| {
+        self.elapsed.retain(|(node_id, epoch, heartbeats)| {
             state
                 .nodes()
                 .get(node_id)
@@ -129,8 +129,8 @@ impl Liveness {
             .filter(|row| row.node_id != local.node_id && !row.fenced)
             .filter(|row| {
                 let silent = self
-                    .waits
-                    .waited((row.node_id, row.epoch, row.heartbeats), clock);
+                    .elapsed
+                    .elapsed((row.node_id, row.epoch, row.heartbeats), clock);
 
                 silent >= self.timeout_beats
             })
@@ -140,7 +140,9 @@ impl Liveness {
 
 #[cfg(test)]
 mod tests {
-    use picomq_metadata::{MetadataCommand, Registration, apply};
+    use picomq_metadata::Registration;
+
+    use crate::testing::{fence, heartbeat, register, registration};
 
     use super::*;
 
@@ -149,109 +151,96 @@ mod tests {
         node_id: 1,
         node_epoch: 10,
     };
+    const SECOND: Proposer = Proposer {
+        node_id: 2,
+        node_epoch: 20,
+    };
+    const THIRD: Proposer = Proposer {
+        node_id: 3,
+        node_epoch: 30,
+    };
 
-    fn register(state: &mut MetadataState, node_id: i32, node_epoch: i64) {
-        let command = MetadataCommand::RegisterNode(Registration {
-            node_id,
-            node_epoch,
-            http_address: String::new(),
-            slots: 1,
-            protocol_addresses: Default::default(),
-            wal: String::new(),
-            zone: String::new(),
-        });
-        apply(state, &command).unwrap();
-    }
-
-    fn heartbeat(state: &mut MetadataState, node_id: i32, node_epoch: i64) {
-        let command = MetadataCommand::Heartbeat {
-            proposer: Proposer::new(node_id, node_epoch),
+    fn live(state: &mut MetadataState, node: Proposer) {
+        let registration = Registration {
+            node_epoch: node.node_epoch,
+            ..registration(node.node_id, "", "")
         };
-        apply(state, &command).unwrap();
-    }
 
-    fn leader_heartbeats(state: &mut MetadataState, count: u64) {
-        for _ in 0..count {
-            heartbeat(state, LEADER.node_id, LEADER.node_epoch);
-        }
+        register(state, registration);
     }
 
     fn cluster() -> MetadataState {
         let mut state = MetadataState::new();
-        register(&mut state, 1, 10);
-        register(&mut state, 2, 20);
-        register(&mut state, 3, 30);
+        for node in [LEADER, SECOND, THIRD] {
+            live(&mut state, node);
+        }
+
         state
+    }
+
+    fn dead(liveness: &mut Liveness, state: &MetadataState) -> Vec<i32> {
+        liveness
+            .dead(state, LEADER)
+            .into_iter()
+            .map(|row| row.node_id)
+            .collect()
     }
 
     #[test]
     fn silent_nodes_are_reported_after_the_leader_heartbeats_through_the_timeout() {
         let mut state = cluster();
         let mut liveness = Liveness::new(BEATS);
-        assert!(liveness.dead(&state, LEADER).is_empty());
+        let at_first = dead(&mut liveness, &state);
 
-        leader_heartbeats(&mut state, 5);
-        heartbeat(&mut state, 3, 30);
-        assert!(liveness.dead(&state, LEADER).is_empty());
+        heartbeat(&mut state, LEADER, BEATS - 1);
+        heartbeat(&mut state, THIRD, 1);
+        let early = dead(&mut liveness, &state);
+        heartbeat(&mut state, LEADER, 1);
+        let timed_out = dead(&mut liveness, &state);
 
-        leader_heartbeats(&mut state, 1);
-        assert_eq!(liveness.dead(&state, LEADER), vec![&state.nodes()[&2]]);
+        assert!(at_first.is_empty());
+        assert!(early.is_empty());
+        assert_eq!(timed_out, [2]);
     }
 
     #[test]
     fn a_leader_whose_heartbeats_stop_reports_nobody() {
         let state = cluster();
         let mut liveness = Liveness::new(BEATS);
-        liveness.dead(&state, LEADER);
+        dead(&mut liveness, &state);
 
         for _ in 0..100 {
-            assert!(liveness.dead(&state, LEADER).is_empty());
+            assert!(dead(&mut liveness, &state).is_empty());
         }
     }
 
     #[test]
     fn this_node_and_fenced_nodes_are_never_reported() {
         let mut state = cluster();
-        let heartbeats = state.nodes()[&3].heartbeats;
-        apply(
-            &mut state,
-            &MetadataCommand::FenceNode {
-                proposer: LEADER,
-                node_id: 3,
-                node_epoch: 30,
-                heartbeats,
-            },
-        )
-        .unwrap();
+        fence(&mut state, LEADER, THIRD);
         let mut liveness = Liveness::new(BEATS);
-        liveness.dead(&state, LEADER);
+        dead(&mut liveness, &state);
 
-        leader_heartbeats(&mut state, 6);
-        let dead: Vec<i32> = liveness
-            .dead(&state, LEADER)
-            .into_iter()
-            .map(|row| row.node_id)
-            .collect();
+        heartbeat(&mut state, LEADER, BEATS);
 
-        assert_eq!(dead, vec![2]);
+        assert_eq!(dead(&mut liveness, &state), [2]);
     }
 
     #[test]
     fn a_new_epoch_restarts_the_clock() {
         let mut state = cluster();
         let mut liveness = Liveness::new(BEATS);
-        liveness.dead(&state, LEADER);
+        dead(&mut liveness, &state);
 
-        leader_heartbeats(&mut state, 3);
-        register(&mut state, 2, 21);
-        assert!(liveness.dead(&state, LEADER).is_empty());
+        heartbeat(&mut state, LEADER, BEATS / 2);
+        live(
+            &mut state,
+            Proposer::new(SECOND.node_id, SECOND.node_epoch + 1),
+        );
+        let restarted = dead(&mut liveness, &state);
+        heartbeat(&mut state, LEADER, BEATS / 2);
 
-        leader_heartbeats(&mut state, 3);
-        let dead: Vec<i32> = liveness
-            .dead(&state, LEADER)
-            .into_iter()
-            .map(|row| row.node_id)
-            .collect();
-        assert_eq!(dead, vec![3], "node 2 restarted three heartbeats ago");
+        assert!(restarted.is_empty());
+        assert_eq!(dead(&mut liveness, &state), [3]);
     }
 }

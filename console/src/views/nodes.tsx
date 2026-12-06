@@ -43,9 +43,13 @@ export function zone(node: ClusterNode) {
   )
 }
 
+export function wal(node: ClusterNode) {
+  return node.walKind === 'block' ? 'block device' : 'object storage'
+}
+
 function zonePeerTag(node: ClusterNode) {
-  if (node.zonePeerCount === 0) return <Tag kind="danger">no zone peer</Tag>
-  if (node.zonePeerCount === 1) return <Tag>one zone peer</Tag>
+  if (node.liveZonePeerCount === 0) return <Tag kind="danger">no live zone peer</Tag>
+  if (node.liveZonePeerCount === 1) return <Tag>one live zone peer</Tag>
   return null
 }
 

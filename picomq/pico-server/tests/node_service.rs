@@ -10,8 +10,8 @@ use picomq_metadata::{
 };
 use picomq_server::ownership::OwnershipService as _;
 use picomq_server::record::encode_batch;
-use picomq_server::testing::{ZONE, ZoneHosts, location, path, takeover};
-use picomq_server::wal::{BlockWal, ObjectWal};
+use picomq_server::testing::{ZONE, ZoneHosts, location, path};
+use picomq_server::wal::{BlockWal, ObjectWal, takeover_request};
 use picomq_server::{
     AppendBatchResult, AppendCommand, CreateCommand, ErrorKind, Log, LogRecord, MAX_NEW_PARTITIONS,
     NodeConfig, OffsetToken, PicoNode, Retention, ServiceError, Topic, Topics, partition_log,
@@ -3155,7 +3155,7 @@ async fn appended_on(node: &PicoNode, name: &str) -> Vec<u32> {
     partitions
 }
 
-async fn fence(node: &PicoNode) {
+async fn fence_itself(node: &PicoNode) {
     let metadata = node.metadata();
 
     metadata
@@ -3164,10 +3164,10 @@ async fn fence(node: &PicoNode) {
         .unwrap();
 }
 
-fn takeover_of(node: &PicoNode) -> s3stream::FailoverRequest {
+fn takeover_request_of(node: &PicoNode) -> s3stream::FailoverRequest {
     let row = node.registration().unwrap();
 
-    takeover(Proposer::new(row.node_id, row.epoch), &row.wal)
+    takeover_request(Proposer::new(row.node_id, row.epoch), &row.wal)
 }
 
 async fn assert_kept(survivors: &[&PicoNode], name: &str, partitions: &[u32]) {
@@ -3207,40 +3207,85 @@ async fn read_from(node: &PicoNode, name: &str, partition: u32) -> Vec<Bytes> {
         .collect()
 }
 
+struct TakenOver {
+    _zone: Zone,
+    _lease: tokio::sync::watch::Sender<bool>,
+    _following: tokio::sync::watch::Sender<bool>,
+    lease_holder: PicoNode,
+    fenced: PicoNode,
+    zone_peer: PicoNode,
+    partitions: Vec<u32>,
+    failover: tokio::task::JoinHandle<()>,
+    takeover: tokio::task::JoinHandle<()>,
+}
+
+impl TakenOver {
+    async fn by_a_zone_peer_that_does_not_lead(topic: &str) -> Self {
+        let zone = Zone::new(&[1, 2, 3]);
+        let lease_holder = zone.start(1).await.unwrap();
+        let fenced = zone.start(2).await.unwrap();
+        let zone_peer = zone.start(3).await.unwrap();
+        let (lease, leadership) = tokio::sync::watch::channel(true);
+        let (following, follower) = tokio::sync::watch::channel(false);
+        let failover = lease_holder.spawn_failover(leadership, Duration::from_millis(50));
+        let takeover = zone_peer.spawn_takeover(follower, Duration::from_millis(50));
+        lease_holder
+            .topics()
+            .create(CreateCommand {
+                partitions: 6,
+                ..create(topic, "text/plain")
+            })
+            .await
+            .unwrap();
+        let partitions = appended_on(&fenced, topic).await;
+
+        fence_itself(&fenced).await;
+        assert_kept(&[&lease_holder, &zone_peer], topic, &partitions).await;
+
+        Self {
+            _zone: zone,
+            _lease: lease,
+            _following: following,
+            lease_holder,
+            fenced,
+            zone_peer,
+            partitions,
+            failover,
+            takeover,
+        }
+    }
+
+    async fn close(self) {
+        self.failover.abort();
+        self.takeover.abort();
+        self.lease_holder.close().await;
+        self.zone_peer.close().await;
+    }
+}
+
 #[tokio::test]
-async fn a_zone_peer_recovers_a_fenced_nodes_block_wal_and_fences_its_owner() {
-    let zone = Zone::new(&[1, 2, 3]);
-    let node1 = zone.start(1).await.unwrap();
-    let node2 = zone.start(2).await.unwrap();
-    let node3 = zone.start(3).await.unwrap();
-    let (_lease, leadership) = tokio::sync::watch::channel(true);
-    let (_following, follower) = tokio::sync::watch::channel(false);
-    let failover = node1.spawn_failover(leadership, Duration::from_millis(50));
-    let takeover = node3.spawn_takeover(follower, Duration::from_millis(50));
+async fn a_zone_peer_that_does_not_lead_recovers_a_fenced_nodes_block_wal() {
+    let taken_over = TakenOver::by_a_zone_peer_that_does_not_lead("/zone").await;
 
-    node1
+    taken_over.close().await;
+}
+
+#[tokio::test]
+async fn a_fenced_node_appends_nothing_once_its_block_wal_is_taken_over() {
+    let taken_over = TakenOver::by_a_zone_peer_that_does_not_lead("/late").await;
+
+    let late = taken_over
+        .fenced
         .topics()
-        .create(CreateCommand {
-            partitions: 6,
-            ..create("/zone", "text/plain")
-        })
-        .await
-        .unwrap();
-    let partitions = appended_on(&node2, "/zone").await;
-
-    fence(&node2).await;
-
-    assert_kept(&[&node1, &node3], "/zone", &partitions).await;
-    let late = node2
-        .topics()
-        .append("/zone", partitions[0], append(&[b"late"], "text/plain"))
+        .append(
+            "/late",
+            taken_over.partitions[0],
+            append(&[b"late"], "text/plain"),
+        )
         .await;
-    assert!(late.is_err());
 
-    failover.abort();
-    takeover.abort();
-    node1.close().await;
-    node3.close().await;
+    assert!(late.is_err());
+    taken_over.close().await;
 }
 
 #[tokio::test]
@@ -3288,14 +3333,14 @@ async fn a_node_does_not_start_beside_a_process_that_holds_its_device() {
 }
 
 #[tokio::test]
-async fn a_started_node_registers_on_the_devices_of_its_zone_peers() {
+async fn a_started_node_joins_the_devices_of_its_zone_peers() {
     let zone = Zone::new(&[1, 2]);
     let node1 = zone.start(1).await.unwrap();
     let node2 = zone.start(2).await.unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while zone.hosts.host(1).registration(&path(2)).unwrap().is_none() {
-        assert!(tokio::time::Instant::now() < deadline, "never registered");
+        assert!(tokio::time::Instant::now() < deadline, "never joined");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
@@ -3344,8 +3389,8 @@ async fn two_zone_peers_taking_one_block_wal_over_at_once_keep_every_record_once
         .await
         .unwrap();
     let partitions = appended_on(&node2, "/twice").await;
-    let request = takeover_of(&node2);
-    fence(&node2).await;
+    let request = takeover_request_of(&node2);
+    fence_itself(&node2).await;
 
     let (first, second) = tokio::join!(
         node1.engine().failover(request.clone()),
@@ -3379,8 +3424,8 @@ async fn a_block_wal_takeover_that_fails_on_a_read_is_retried_and_loses_nothing(
         .await
         .unwrap();
     let partitions = appended_on(&node2, "/retried").await;
-    let request = takeover_of(&node2);
-    fence(&node2).await;
+    let request = takeover_request_of(&node2);
+    fence_itself(&node2).await;
 
     zone.hosts.device(2).fail_reads(true);
     let failed = node1.engine().failover(request.clone()).await;

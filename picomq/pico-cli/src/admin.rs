@@ -120,7 +120,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             }
             for node in &nodes {
                 println!(
-                    "node={} epoch={} address={} slots={} open={} closed={} fenced={} zone={} wal_kind={} zone_peers={}{}",
+                    "node={} epoch={} address={} slots={} open={} closed={} fenced={} zone={} wal_kind={} live_zone_peers={}{}",
                     node["nodeId"],
                     node["nodeEpoch"],
                     node["advertisedAddress"].as_str().unwrap_or("-"),
@@ -130,7 +130,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                     node["fenced"],
                     node["zone"].as_str().unwrap_or("-"),
                     node["walKind"].as_str().unwrap_or("-"),
-                    node["zonePeerCount"]
+                    node["liveZonePeerCount"]
                         .as_u64()
                         .map_or("-".to_owned(), |count| count.to_string()),
                     if node["local"] == Value::Bool(true) {

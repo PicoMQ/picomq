@@ -9,7 +9,7 @@ use s3stream::{
 
 use picomq_metadata::Proposer;
 
-use super::{Wal, engine_identity};
+use super::{Wal, node_and_epoch};
 
 /// A WAL in object storage, fenced by a reservation object. A node writes
 /// only while the reservation still names its epoch, and a takeover rewrites
@@ -74,7 +74,7 @@ impl Wal for ObjectWal {
     }
 
     async fn open(&self, node: Proposer) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
-        let (node_id, epoch) = engine_identity(node);
+        let (node_id, epoch) = node_and_epoch(node);
         let mut config = self.config(&self.location, node_id, epoch, OpenMode::ReadWrite)?;
         let reservation = self.reservation(&self.storage, &config);
         reservation.acquire(node_id, epoch, false).await?;
@@ -117,7 +117,8 @@ impl Wal for ObjectWal {
 mod tests {
     use s3stream::{MemoryObjectStorage, WalError};
 
-    use crate::testing::{record, takeover};
+    use crate::testing::record;
+    use crate::wal::takeover_request;
 
     use super::*;
 
@@ -138,7 +139,9 @@ mod tests {
         owned.start().await.unwrap();
         owned.append(record(0)).await.unwrap();
 
-        wal.take_over(&takeover(NODE, LOCATION)).await.unwrap();
+        wal.take_over(&takeover_request(NODE, LOCATION))
+            .await
+            .unwrap();
 
         let fenced = owned.append(record(1)).await.unwrap_err();
         assert!(matches!(fenced, WalError::Fenced { .. }), "{fenced}");
@@ -146,7 +149,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_takeover_refuses_a_wal_it_cannot_see() {
-        let request = takeover(NODE, LOCATION);
+        let request = takeover_request(NODE, LOCATION);
 
         let error = wal().take_over(&request).await.err().unwrap();
 
@@ -162,7 +165,7 @@ mod tests {
             .unwrap();
 
         let error = wal
-            .take_over(&takeover(NODE, LOCATION))
+            .take_over(&takeover_request(NODE, LOCATION))
             .await
             .err()
             .unwrap();

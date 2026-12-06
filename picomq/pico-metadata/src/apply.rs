@@ -2893,51 +2893,84 @@ mod tests {
         }
     }
 
-    #[test]
-    fn registration_keeps_the_wal_and_the_zone_unless_replaced() {
-        let mut state = MetadataState::new();
+    const WAL_ONE: &str = "2@s3://wal/one";
+    const WAL_TWO: &str = "2@s3://wal/two";
 
-        registered(&mut state, "2@s3://wal/one", "zone-a").unwrap();
-        registered(&mut state, "", "").unwrap();
-        let kept = state.nodes[&NODE_1].clone();
-        registered(&mut state, "2@s3://wal/two", "zone-b").unwrap();
-        let replaced = state.nodes[&NODE_1].clone();
+    fn wal_and_zone(state: &MetadataState) -> (&str, &str) {
+        let node = &state.nodes[&NODE_1];
 
-        assert_eq!(
-            (kept.wal.as_str(), kept.zone.as_str()),
-            ("2@s3://wal/one", "zone-a")
-        );
-        assert_eq!(
-            (replaced.wal.as_str(), replaced.zone.as_str()),
-            ("2@s3://wal/two", "zone-b")
-        );
+        (node.wal.as_str(), node.zone.as_str())
+    }
+
+    fn holding_an_open_stream(state: &mut MetadataState) -> (i64, u64) {
+        let epoch = registered(state, WAL_ONE, "").unwrap();
+        let stream_id = create(state, NODE_1, epoch);
+        open(state, NODE_1, epoch, stream_id, 0).unwrap();
+
+        (epoch, stream_id)
     }
 
     #[test]
-    fn a_wal_does_not_change_while_the_node_holds_open_streams() {
+    fn a_registration_that_names_no_wal_or_zone_keeps_the_stored_ones() {
         let mut state = MetadataState::new();
-        let first = registered(&mut state, "2@s3://wal/one", "").unwrap();
-        let stream_id = create(&mut state, NODE_1, first);
-        open(&mut state, NODE_1, first, stream_id, 0).unwrap();
+        registered(&mut state, WAL_ONE, "zone-a").unwrap();
 
-        let moved = registered(&mut state, "2@s3://wal/two", "");
-        let same = registered(&mut state, "2@s3://wal/one", "").unwrap();
-        let unnamed = registered(&mut state, "", "").unwrap();
-        close(&mut state, NODE_1, unnamed, stream_id, 0).unwrap();
-        let recovered = registered(&mut state, "2@s3://wal/two", "").unwrap();
+        registered(&mut state, "", "").unwrap();
+
+        assert_eq!(wal_and_zone(&state), (WAL_ONE, "zone-a"));
+    }
+
+    #[test]
+    fn a_registration_that_names_a_wal_and_a_zone_replaces_the_stored_ones() {
+        let mut state = MetadataState::new();
+        registered(&mut state, WAL_ONE, "zone-a").unwrap();
+
+        registered(&mut state, WAL_TWO, "zone-b").unwrap();
+
+        assert_eq!(wal_and_zone(&state), (WAL_TWO, "zone-b"));
+    }
+
+    #[test]
+    fn another_wal_is_rejected_while_the_node_holds_open_streams() {
+        let mut state = MetadataState::new();
+        holding_an_open_stream(&mut state);
+
+        let moved = registered(&mut state, WAL_TWO, "");
 
         assert_eq!(
             moved,
             Err(MetadataError::WalNotRecovered {
                 node_id: NODE_1,
-                wal: "2@s3://wal/one".into(),
+                wal: WAL_ONE.into(),
             })
         );
-        assert_eq!(
-            (same, unnamed, recovered),
-            (first + 1, first + 2, first + 3)
-        );
-        assert_eq!(state.nodes[&NODE_1].wal, "2@s3://wal/two");
+    }
+
+    #[test]
+    fn the_same_wal_is_accepted_while_the_node_holds_open_streams() {
+        let mut state = MetadataState::new();
+        let (epoch, _) = holding_an_open_stream(&mut state);
+
+        assert_eq!(registered(&mut state, WAL_ONE, ""), Ok(epoch + 1));
+    }
+
+    #[test]
+    fn no_named_wal_is_accepted_while_the_node_holds_open_streams() {
+        let mut state = MetadataState::new();
+        let (epoch, _) = holding_an_open_stream(&mut state);
+
+        assert_eq!(registered(&mut state, "", ""), Ok(epoch + 1));
+    }
+
+    #[test]
+    fn another_wal_is_accepted_once_the_streams_are_closed() {
+        let mut state = MetadataState::new();
+        let (epoch, stream_id) = holding_an_open_stream(&mut state);
+        close(&mut state, NODE_1, epoch, stream_id, 0).unwrap();
+
+        registered(&mut state, WAL_TWO, "").unwrap();
+
+        assert_eq!(state.nodes[&NODE_1].wal, WAL_TWO);
     }
 
     #[test]

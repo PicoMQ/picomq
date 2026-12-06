@@ -14,7 +14,7 @@ use picomq_metadata::{
     CommandSink, LocalSink, MetadataCommand, Proposer, Registration, ViewPublisher,
 };
 use picomq_metrics::Metrics;
-use picomq_server::testing::{location, node};
+use picomq_server::testing::{location, registration};
 use picomq_server::wal::ObjectWal;
 use picomq_server::{CreateCommand, JoinInput, Log, Membership, NodeConfig, PicoNode};
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait};
@@ -830,7 +830,7 @@ async fn nodes_show_their_zone_wal_kind_and_live_zone_peer_count() {
     let shared = Shared::new();
     let first = start(1, &shared, Options::default()).await;
     for (node_id, zone) in [(6, "a"), (7, "a"), (8, "a"), (9, "b")] {
-        let registration = node(node_id, &location(node_id), zone);
+        let registration = registration(node_id, &location(node_id), zone);
         shared
             .sink
             .propose(MetadataCommand::RegisterNode(registration))
@@ -855,7 +855,7 @@ async fn nodes_show_their_zone_wal_kind_and_live_zone_peer_count() {
                 node["nodeId"],
                 node["zone"],
                 node["walKind"],
-                node["zonePeerCount"]
+                node["liveZonePeerCount"]
             ])
         })
         .collect();

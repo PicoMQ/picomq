@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod codec;
+mod elapsed;
 pub mod error;
 pub mod failover;
 pub mod group;
@@ -18,7 +19,7 @@ pub mod retention;
 pub mod service;
 pub mod streams;
 mod takeover;
-#[cfg(any(test, feature = "testing"))]
+#[cfg(feature = "testing")]
 pub mod testing;
 mod timestamps;
 pub mod topic;
@@ -26,8 +27,8 @@ pub mod topics;
 pub mod transfer;
 pub mod types;
 pub mod waiter;
-mod waits;
 pub mod wal;
+pub mod zone;
 
 pub use auth::{KvTokenStore, TOKEN_KEY_PREFIX, TokenService};
 pub use error::{ErrorKind, ServiceError};

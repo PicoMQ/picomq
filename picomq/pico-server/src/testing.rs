@@ -4,14 +4,14 @@ use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use picomq_metadata::{
-    MetadataCommand, MetadataResult, MetadataState, MetadataView, Proposer, Registration,
-    ViewPublisher, apply,
+    MetadataCommand, MetadataResult, MetadataState, Proposer, Registration, apply,
 };
+use s3stream::StreamRecordBatch;
 use s3stream::block::{BLOCK_SIZE, MemoryDevice, MemoryHost, RING_START};
-use s3stream::{FailoverRequest, StreamRecordBatch};
 
 pub const CLUSTER: &str = "picomq";
 pub const ZONE: &str = "a";
+pub const OBJECT_WAL: &str = "1@s3://wal";
 
 pub fn path(node_id: i32) -> PathBuf {
     PathBuf::from(format!("/dev/wal-{node_id}"))
@@ -21,19 +21,15 @@ pub fn location(node_id: i32) -> String {
     format!("0@block://{}", path(node_id).display())
 }
 
+pub fn unreserved(node_id: i32) -> String {
+    format!("{}?reservation=none", location(node_id))
+}
+
 pub fn record(base_offset: u64) -> StreamRecordBatch {
     StreamRecordBatch::new(9, 1, base_offset, 1, Bytes::from_static(b"payload"))
 }
 
-pub fn takeover(fenced: Proposer, location: &str) -> FailoverRequest {
-    FailoverRequest {
-        node_id: fenced.node_id as u32,
-        node_epoch: fenced.node_epoch as u64,
-        wal_config: location.to_owned(),
-    }
-}
-
-pub fn node(node_id: i32, wal: &str, zone: &str) -> Registration {
+pub fn registration(node_id: i32, wal: &str, zone: &str) -> Registration {
     Registration {
         node_id,
         node_epoch: 1,
@@ -53,12 +49,13 @@ pub fn register(state: &mut MetadataState, registration: Registration) -> Propos
     }
 }
 
-pub fn fence(state: &mut MetadataState, proposer: Proposer) {
+pub fn fence(state: &mut MetadataState, proposer: Proposer, node: Proposer) {
+    let heartbeats = state.nodes()[&node.node_id].heartbeats;
     let fence = MetadataCommand::FenceNode {
         proposer,
-        node_id: proposer.node_id,
-        node_epoch: proposer.node_epoch,
-        heartbeats: 0,
+        node_id: node.node_id,
+        node_epoch: node.node_epoch,
+        heartbeats,
     };
 
     apply(state, &fence).unwrap();
@@ -87,17 +84,10 @@ pub fn open_stream(state: &mut MetadataState, proposer: Proposer) {
 pub fn state(nodes: &[(i32, &str, &str)]) -> MetadataState {
     let mut state = MetadataState::new();
     for (node_id, wal, zone) in nodes {
-        register(&mut state, node(*node_id, wal, zone));
+        register(&mut state, registration(*node_id, wal, zone));
     }
 
     state
-}
-
-pub fn views(nodes: &[(i32, &str, &str)]) -> Arc<ViewPublisher> {
-    Arc::new(ViewPublisher::with_view(MetadataView {
-        applied_index: nodes.len() as u64,
-        state: state(nodes),
-    }))
 }
 
 #[derive(Default)]
