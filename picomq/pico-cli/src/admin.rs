@@ -120,7 +120,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             }
             for node in &nodes {
                 println!(
-                    "node={} epoch={} address={} slots={} open={} closed={} fenced={}{}",
+                    "node={} epoch={} address={} slots={} open={} closed={} fenced={} wal_kind={}{}",
                     node["nodeId"],
                     node["nodeEpoch"],
                     node["advertisedAddress"].as_str().unwrap_or("-"),
@@ -128,6 +128,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                     node["openingCount"],
                     node["placedCount"],
                     node["fenced"],
+                    node["walKind"].as_str().unwrap_or("-"),
                     if node["local"] == Value::Bool(true) {
                         " (this node)"
                     } else {

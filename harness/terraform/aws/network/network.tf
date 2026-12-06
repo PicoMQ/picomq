@@ -4,6 +4,12 @@ data "aws_availability_zones" "available" {
   state = "available"
 }
 
+data "aws_subnet" "existing_private" {
+  count = local.create_network ? 0 : length(var.private_subnet_ids)
+
+  id = var.private_subnet_ids[count.index]
+}
+
 data "aws_route_table" "existing_private" {
   for_each = local.create_network || !var.create_s3_endpoint ? toset([]) : toset(var.private_subnet_ids)
 
@@ -33,7 +39,7 @@ resource "aws_internet_gateway" "this" {
 }
 
 resource "aws_subnet" "public" {
-  count = local.create_network ? 2 : 0
+  count = local.create_network ? var.created_subnet_count : 0
 
   vpc_id                  = aws_vpc.this[0].id
   availability_zone       = data.aws_availability_zones.available[0].names[count.index]
@@ -46,7 +52,7 @@ resource "aws_subnet" "public" {
 }
 
 resource "aws_subnet" "private" {
-  count = local.create_network ? 2 : 0
+  count = local.create_network ? var.created_subnet_count : 0
 
   vpc_id            = aws_vpc.this[0].id
   availability_zone = data.aws_availability_zones.available[0].names[count.index]
@@ -101,7 +107,7 @@ resource "aws_route" "public_internet" {
 }
 
 resource "aws_route_table_association" "public" {
-  count = local.create_network ? 2 : 0
+  count = local.create_network ? var.created_subnet_count : 0
 
   subnet_id      = aws_subnet.public[count.index].id
   route_table_id = aws_route_table.public[0].id
@@ -126,7 +132,7 @@ resource "aws_route" "private_nat" {
 }
 
 resource "aws_route_table_association" "private" {
-  count = local.create_network ? 2 : 0
+  count = local.create_network ? var.created_subnet_count : 0
 
   subnet_id      = aws_subnet.private[count.index].id
   route_table_id = aws_route_table.private[0].id

@@ -558,7 +558,7 @@ mod tests {
     use super::*;
     use crate::store::SqliteStore;
     use bytes::Bytes;
-    use picomq_metadata::{LocalSink, Proposer};
+    use picomq_metadata::{LocalSink, Proposer, Registration};
 
     fn fast_config() -> SqlSinkConfig {
         SqlSinkConfig {
@@ -806,14 +806,14 @@ mod tests {
     }
 
     fn register(node_id: i32, node_epoch: i64) -> MetadataCommand {
-        MetadataCommand::RegisterNode {
+        MetadataCommand::RegisterNode(Registration {
             wal: String::new(),
             node_id,
             node_epoch,
             http_address: String::new(),
             slots: 1,
             protocol_addresses: Default::default(),
-        }
+        })
     }
 
     /// A diverse sequence exercising successes, failures (fencing), KV, and

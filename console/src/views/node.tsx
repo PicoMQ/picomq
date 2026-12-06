@@ -16,7 +16,7 @@ import { Pending } from '../components/notice'
 import { View } from '../components/view'
 import * as format from '../format'
 import { withQuery } from '../location'
-import { status } from './nodes'
+import { status, wal } from './nodes'
 
 import './node.css'
 
@@ -109,6 +109,7 @@ export default function NodeView() {
           { label: 'Closed logs', value: format.count(shown.placedCount) },
           { label: 'Slots', value: format.count(shown.slots) },
           { label: 'Epoch', value: shown.nodeEpoch },
+          { label: 'WAL', value: wal(shown) },
           { label: 'Address', value: shown.advertisedAddress ?? 'none', wide: true },
         ]}
       />

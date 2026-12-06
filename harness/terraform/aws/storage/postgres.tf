@@ -1,6 +1,15 @@
+resource "random_password" "postgres" {
+  count = var.create_postgres ? 1 : 0
+
+  length  = 32
+  special = false
+}
+
 resource "aws_db_subnet_group" "meta" {
+  count = var.create_postgres ? 1 : 0
+
   name       = "${var.project}-meta"
-  subnet_ids = local.private_subnet_ids
+  subnet_ids = var.private_subnet_ids
 
   tags = {
     Name = "${var.project}-meta"
@@ -8,6 +17,8 @@ resource "aws_db_subnet_group" "meta" {
 }
 
 resource "aws_db_parameter_group" "meta" {
+  count = var.create_postgres ? 1 : 0
+
   name   = "${var.project}-meta-pg16"
   family = "postgres16"
 
@@ -22,11 +33,13 @@ resource "aws_db_parameter_group" "meta" {
 }
 
 resource "aws_db_instance" "meta" {
+  count = var.create_postgres ? 1 : 0
+
   identifier     = "${var.project}-meta"
   engine         = "postgres"
   engine_version = "16"
 
-  parameter_group_name = aws_db_parameter_group.meta.name
+  parameter_group_name = aws_db_parameter_group.meta[0].name
 
   instance_class        = var.db_instance_class
   allocated_storage     = 20
@@ -36,10 +49,10 @@ resource "aws_db_instance" "meta" {
 
   db_name  = "picomq"
   username = "picomq"
-  password = var.db_password
+  password = random_password.postgres[0].result
 
-  db_subnet_group_name   = aws_db_subnet_group.meta.name
-  vpc_security_group_ids = [aws_security_group.rds.id]
+  db_subnet_group_name   = aws_db_subnet_group.meta[0].name
+  vpc_security_group_ids = [var.postgres_security_group]
   publicly_accessible    = false
   multi_az               = var.db_multi_az
 

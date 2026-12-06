@@ -5,7 +5,7 @@ mod common;
 use std::process::Command;
 use std::time::Duration;
 
-use common::{await_ready, start, start_node};
+use common::{Server, await_ready, start, start_node};
 
 #[tokio::test]
 async fn serves_streams_with_only_flags() {
@@ -98,21 +98,28 @@ async fn owner_of(client: &reqwest::Client, admin_url: &str, stream: &str) -> i6
     body["ownerNodeId"].as_i64().unwrap()
 }
 
-async fn kill_and_fail_over(dir: &std::path::Path, wal: impl Fn(i32) -> String, extra: &[&str]) {
-    let liveness = [
-        &["--heartbeat-interval-sec", "1", "--node-timeout-sec", "3"][..],
-        extra,
-    ]
-    .concat();
+const LIVENESS: [&str; 4] = ["--heartbeat-interval-sec", "1", "--node-timeout-sec", "3"];
+
+struct Stranded {
+    client: reqwest::Client,
+    first: Server,
+    second: Server,
+    stream: String,
+}
+
+async fn records_only_in_the_wal_of_node_two(
+    dir: &std::path::Path,
+    wal: &impl Fn(i32) -> String,
+) -> Stranded {
     let client = reqwest::Client::new();
 
-    let first = start_node(dir, 1, &wal(1), &liveness);
+    let first = start_node(dir, 1, &wal(1), &LIVENESS);
     await_ready(&client, &first.admin_url).await;
     let second = start_node(
         dir,
         2,
         &wal(2),
-        &[&liveness[..], &["--wal-upload-interval-ms", "600000"]].concat(),
+        &[&LIVENESS[..], &["--wal-upload-interval-ms", "600000"]].concat(),
     );
     await_ready(&client, &second.admin_url).await;
 
@@ -161,12 +168,19 @@ async fn kill_and_fail_over(dir: &std::path::Path, wal: impl Fn(i32) -> String, 
         assert_eq!(appended.status(), 200);
     }
 
-    drop(second);
+    Stranded {
+        client,
+        first,
+        second,
+        stream,
+    }
+}
 
+async fn await_bodies(client: &reqwest::Client, base_url: &str, stream: &str) -> Vec<String> {
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
     let records: Vec<serde_json::Value> = loop {
         let read = client
-            .get(format!("{}/{stream}?seq=0", first.base_url))
+            .get(format!("{base_url}/{stream}?seq=0"))
             .send()
             .await;
         if let Ok(read) = read
@@ -177,17 +191,59 @@ async fn kill_and_fail_over(dir: &std::path::Path, wal: impl Fn(i32) -> String, 
 
         assert!(
             std::time::Instant::now() < deadline,
-            "{stream} never failed over"
+            "{stream} never became readable at {base_url}"
         );
         tokio::time::sleep(Duration::from_millis(250)).await;
     };
-    let bodies: Vec<&str> = records
+
+    records
         .iter()
-        .map(|record| record["body"].as_str().unwrap())
-        .collect();
+        .map(|record| record["body"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+async fn await_fenced(client: &reqwest::Client, admin_url: &str, node_id: i32, within: Duration) {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let nodes: serde_json::Value = client
+            .get(format!("{admin_url}/admin/nodes"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let fenced = nodes["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["nodeId"] == node_id && node["fenced"] == true);
+        if fenced {
+            return;
+        }
+
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node {node_id} was not fenced within {within:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn kill_and_fail_over(dir: &std::path::Path, wal: impl Fn(i32) -> String) {
+    let Stranded {
+        client,
+        first,
+        second,
+        stream,
+    } = records_only_in_the_wal_of_node_two(dir, &wal).await;
+
+    drop(second);
+
+    let bodies = await_bodies(&client, &first.base_url, &stream).await;
     assert_eq!(bodies, ["one", "two", "three"]);
 
-    let returned = start_node(dir, 2, &wal(2), &liveness);
+    let returned = start_node(dir, 2, &wal(2), &LIVENESS);
     await_ready(&client, &returned.admin_url).await;
 
     let created = client
@@ -220,31 +276,40 @@ async fn sigterm_hands_the_node_off_and_exits_cleanly() {
     let status = second.terminate();
 
     assert!(status.success(), "{status}");
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let nodes: serde_json::Value = client
-            .get(format!("{}/admin/nodes", first.admin_url))
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        let fenced = nodes["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|node| node["nodeId"] == 2 && node["fenced"] == true);
-        if fenced {
-            break;
-        }
+    await_fenced(&client, &first.admin_url, 2, Duration::from_secs(5)).await;
+}
 
-        assert!(
-            std::time::Instant::now() < deadline,
-            "a clean exit hands the node off long before its timeout"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_killed_node_with_a_disk_wal_keeps_its_stream_until_it_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    for node_id in [1, 2] {
+        std::fs::File::create(path.join(format!("wal-{node_id}")))
+            .unwrap()
+            .set_len(256 << 20)
+            .unwrap();
     }
+    let wal = |node_id: i32| {
+        let disk = path.join(format!("wal-{node_id}"));
+
+        format!("0@disk://{}", disk.display())
+    };
+    let Stranded {
+        client,
+        first,
+        second,
+        stream,
+    } = records_only_in_the_wal_of_node_two(dir.path(), &wal).await;
+
+    drop(second);
+    await_fenced(&client, &first.admin_url, 2, Duration::from_secs(30)).await;
+    let returned = start_node(dir.path(), 2, &wal(2), &LIVENESS);
+    await_ready(&client, &returned.admin_url).await;
+
+    let bodies = await_bodies(&client, &returned.base_url, &stream).await;
+    assert_eq!(bodies, ["one", "two", "three"]);
+    assert_eq!(owner_of(&client, &first.admin_url, &stream).await, 2);
 }
 
 #[tokio::test]
@@ -252,23 +317,8 @@ async fn a_killed_node_fails_over_to_the_survivor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
 
-    kill_and_fail_over(
-        dir.path(),
-        |node_id| format!("2@file://{}", path.join(format!("wal-{node_id}")).display()),
-        &[],
-    )
+    kill_and_fail_over(dir.path(), |node_id| {
+        format!("2@file://{}", path.join(format!("wal-{node_id}")).display())
+    })
     .await;
-}
-
-#[tokio::test]
-#[ignore = "run explicitly: PICO_TEST_PG_URL=postgres://... cargo test -p picomq-cli --test serve_cli -- --ignored"]
-async fn a_killed_node_fails_over_from_a_postgres_wal() {
-    let url = std::env::var("PICO_TEST_PG_URL").expect("PICO_TEST_PG_URL is not set");
-    let dir = tempfile::tempdir().unwrap();
-    let cluster = format!(
-        "failover-{}",
-        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
-    );
-
-    kill_and_fail_over(dir.path(), |_| url.clone(), &["--cluster-id", &cluster]).await;
 }

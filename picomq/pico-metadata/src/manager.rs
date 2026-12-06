@@ -13,25 +13,13 @@ use s3stream::{
     Error as StreamError, ObjectManagerTrait, S3ObjectMetadata, StreamManagerTrait, StreamMetadata,
 };
 
-use crate::command::{MetadataCommand, MetadataResult, Proposer};
+use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 use crate::error::MetadataError;
 use crate::sink::{CommandSink, Proposed};
 use crate::view::ViewPublisher;
 
 const RETRY_MIN: Duration = Duration::from_millis(50);
 const RETRY_MAX: Duration = Duration::from_secs(2);
-
-/// What a node announces when it registers. `node_epoch` is the requested
-/// epoch; the log may assign a higher one.
-#[derive(Debug, Clone, Default)]
-pub struct Registration {
-    pub node_id: i32,
-    pub node_epoch: i64,
-    pub http_address: String,
-    pub slots: u32,
-    pub protocol_addresses: std::collections::BTreeMap<String, String>,
-    pub wal: String,
-}
 
 /// A registered node's identity plus its channels to the metadata plane.
 /// Every command it proposes names this node as the proposer. Cheap to
@@ -51,23 +39,9 @@ impl MetadataNodeHandle {
         views: Arc<ViewPublisher>,
         registration: Registration,
     ) -> Result<Self, MetadataError> {
-        let Registration {
-            node_id,
-            node_epoch,
-            http_address,
-            slots,
-            protocol_addresses,
-            wal,
-        } = registration;
+        let node_id = registration.node_id;
         let proposed = sink
-            .propose(MetadataCommand::RegisterNode {
-                node_id,
-                node_epoch,
-                http_address,
-                slots,
-                protocol_addresses,
-                wal,
-            })
+            .propose(MetadataCommand::RegisterNode(registration))
             .await?;
 
         match proposed.result {

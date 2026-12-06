@@ -8,8 +8,9 @@ use crate::state::{
     MetadataState, NodeRow, PendingTransfer, StreamObjectRow, StreamRow, StreamSetObjectRow,
 };
 
-/// Current snapshot format version. Pre-release: no compatibility shims for
-/// older layouts. Bump only once real deployments have snapshots to migrate.
+/// Current snapshot format version. A layout change bumps it and keeps
+/// reading every earlier version, because a node starts from the snapshot
+/// the release before it wrote.
 pub const SNAPSHOT_VERSION: u8 = 0;
 
 /// Snapshot decode failures (corrupt archive, unknown version).
@@ -370,7 +371,7 @@ checked_get!(get_i64, i64, get_i64_le, 8);
 mod tests {
     use super::*;
     use crate::apply::apply;
-    use crate::command::{MetadataCommand, Proposer};
+    use crate::command::{MetadataCommand, Proposer, Registration};
     use s3stream::{CommitStreamSetObjectRequest, CompactStreamObjectRequest, ObjectStreamRange};
 
     /// A state exercising every section: streams (opened + closed), nodes with
@@ -385,7 +386,7 @@ mod tests {
         ] {
             apply(
                 &mut state,
-                &MetadataCommand::RegisterNode {
+                &MetadataCommand::RegisterNode(Registration {
                     wal: format!("2@s3://wal/node-{node_id}"),
                     node_id,
                     node_epoch,
@@ -399,7 +400,7 @@ mod tests {
                             )])
                         })
                         .unwrap_or_default(),
-                },
+                }),
             )
             .unwrap();
         }
@@ -552,6 +553,64 @@ mod tests {
     #[test]
     fn encoding_is_deterministic() {
         assert_eq!(encode(&rich_state()), encode(&rich_state()));
+    }
+
+    const WRITTEN_BY_0_1_3: &str = "0001000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000001010000000200000000000000010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c000000000000000000020000001400000000000000000000000100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn a_snapshot_written_by_0_1_3_decodes() {
+        let written = hex::decode(WRITTEN_BY_0_1_3).unwrap();
+
+        let state = decode(&written).unwrap();
+
+        let nodes: Vec<NodeRow> = state.nodes().values().cloned().collect();
+        assert_eq!(
+            nodes,
+            [
+                NodeRow {
+                    node_id: 1,
+                    epoch: 10,
+                    http_address: "http://pico-1.picomq.internal".into(),
+                    slots: 2,
+                    protocol_addresses: std::collections::BTreeMap::from([(
+                        "kafka".to_owned(),
+                        "kafka.picomq.internal:9092".to_owned(),
+                    )]),
+                    wal: "-1@s3://bucket/wal".into(),
+                    heartbeats: 0,
+                    fenced: false,
+                },
+                NodeRow {
+                    node_id: 2,
+                    epoch: 20,
+                    http_address: String::new(),
+                    slots: 1,
+                    protocol_addresses: Default::default(),
+                    wal: String::new(),
+                    heartbeats: 0,
+                    fenced: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_snapshot_written_by_0_1_3_keeps_its_open_streams() {
+        let written = hex::decode(WRITTEN_BY_0_1_3).unwrap();
+
+        let state = decode(&written).unwrap();
+
+        let stream = &state.streams()[&0];
+        assert_eq!((stream.node_id, stream.state), (1, StreamState::Opened));
+        assert!(state.holds_open_streams(1));
+    }
+
+    #[test]
+    fn a_snapshot_read_from_0_1_3_is_written_back_unchanged() {
+        let written = hex::decode(WRITTEN_BY_0_1_3).unwrap();
+        let state = decode(&written).unwrap();
+
+        assert_eq!(encode(&state), written);
     }
 
     #[test]

@@ -1,0 +1,94 @@
+use std::collections::HashMap;
+use std::hash::Hash;
+
+pub(crate) struct Elapsed<K> {
+    since: HashMap<K, u64>,
+}
+
+impl<K: Eq + Hash + Copy> Elapsed<K> {
+    pub(crate) fn new() -> Self {
+        Self {
+            since: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn forget(&mut self) {
+        self.since.clear();
+    }
+
+    pub(crate) fn retain(&mut self, tracked: impl Fn(&K) -> bool) {
+        self.since.retain(|key, _| tracked(key));
+    }
+
+    pub(crate) fn elapsed(&mut self, key: K, clock: u64) -> u64 {
+        let since = *self.since.entry(key).or_insert(clock);
+
+        clock.saturating_sub(since)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_has_elapsed_when_a_key_is_first_seen() {
+        let mut elapsed = Elapsed::new();
+
+        assert_eq!(elapsed.elapsed("a", 10), 0);
+    }
+
+    #[test]
+    fn the_clock_elapses_from_when_a_key_was_first_seen() {
+        let mut elapsed = Elapsed::new();
+        elapsed.elapsed("a", 10);
+
+        assert_eq!(elapsed.elapsed("a", 14), 4);
+    }
+
+    #[test]
+    fn each_key_elapses_on_its_own() {
+        let mut elapsed = Elapsed::new();
+        elapsed.elapsed("a", 10);
+
+        assert_eq!(elapsed.elapsed("b", 14), 0);
+    }
+
+    #[test]
+    fn a_retained_key_keeps_elapsing() {
+        let mut elapsed = Elapsed::new();
+        elapsed.elapsed("a", 10);
+
+        elapsed.retain(|key| *key == "a");
+
+        assert_eq!(elapsed.elapsed("a", 15), 5);
+    }
+
+    #[test]
+    fn a_key_that_is_not_retained_starts_again() {
+        let mut elapsed = Elapsed::new();
+        elapsed.elapsed("b", 10);
+
+        elapsed.retain(|key| *key == "a");
+
+        assert_eq!(elapsed.elapsed("b", 15), 0);
+    }
+
+    #[test]
+    fn a_forgotten_key_starts_again() {
+        let mut elapsed = Elapsed::new();
+        elapsed.elapsed("a", 10);
+
+        elapsed.forget();
+
+        assert_eq!(elapsed.elapsed("a", 20), 0);
+    }
+
+    #[test]
+    fn a_clock_that_goes_back_counts_as_nothing_elapsed() {
+        let mut elapsed = Elapsed::new();
+        elapsed.elapsed("a", 10);
+
+        assert_eq!(elapsed.elapsed("a", 3), 0);
+    }
+}

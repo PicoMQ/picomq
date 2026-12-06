@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use picomq_auth::Operation;
 use picomq_metadata::{MetadataState, NodeRow};
+use picomq_server::wal::WalKind;
 use serde_json::{Value, json};
 
 use super::{AdminState, offsets};
@@ -196,5 +197,6 @@ fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
         "openingCount": state.opening_count(node.node_id),
         "placedCount": state.placed_count(node.node_id),
         "fenced": node.fenced,
+        "walKind": WalKind::of(&node.wal).name(),
     })
 }

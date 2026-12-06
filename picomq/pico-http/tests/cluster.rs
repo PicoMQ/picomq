@@ -10,8 +10,9 @@ use picomq_http::forward::Forward;
 use picomq_http::{HttpProtocol, RoutingMode, RunningServer, ServeOptions, serve};
 use picomq_listener::testing::Authority;
 use picomq_listener::{Listener, Tls};
-use picomq_metadata::{CommandSink, LocalSink, MetadataCommand, ViewPublisher};
+use picomq_metadata::{CommandSink, LocalSink, MetadataCommand, Registration, ViewPublisher};
 use picomq_metrics::Metrics;
+use picomq_server::testing::{location, registration};
 use picomq_server::wal::ObjectWal;
 use picomq_server::{CreateCommand, JoinInput, Log, Membership, NodeConfig, PicoNode};
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait};
@@ -823,19 +824,45 @@ async fn nodes_page_by_id_and_filter_by_fenced() {
 }
 
 #[tokio::test]
+async fn nodes_show_their_wal_kind() {
+    let shared = Shared::new();
+    let first = start(1, &shared, Options::default()).await;
+    let registration = registration(6, &location(6));
+    shared
+        .sink
+        .propose(MetadataCommand::RegisterNode(registration))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    let (nodes, _) = every(&client, &format!("{}/admin/nodes", first.admin())).await;
+
+    let shown: Vec<serde_json::Value> = nodes
+        .iter()
+        .map(|node| serde_json::json!([node["nodeId"], node["walKind"]]))
+        .collect();
+    assert_eq!(
+        serde_json::Value::Array(shown),
+        serde_json::json!([[1, "object"], [6, "disk"]])
+    );
+
+    first.server.shutdown().await;
+}
+
+#[tokio::test]
 async fn transfers_list_the_partitions_and_group_logs_in_flight() {
     let shared = Shared::new();
     let first = start(1, &shared, Options::default()).await;
     shared
         .sink
-        .propose(MetadataCommand::RegisterNode {
+        .propose(MetadataCommand::RegisterNode(Registration {
             node_id: 9,
             node_epoch: 1,
             http_address: String::new(),
             slots: 1,
             protocol_addresses: BTreeMap::new(),
             wal: String::new(),
-        })
+        }))
         .await
         .unwrap();
     let mut command = CreateCommand::new("/moving", "text/plain");

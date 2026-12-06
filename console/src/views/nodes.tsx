@@ -34,6 +34,10 @@ export function status(node: ClusterNode) {
   )
 }
 
+export function wal(node: ClusterNode) {
+  return node.walKind === 'disk' ? 'disk' : 'object storage'
+}
+
 export default function Nodes() {
   const { path, query, route } = useLocation()
   const fenced = query.fenced === undefined ? undefined : query.fenced === 'true'

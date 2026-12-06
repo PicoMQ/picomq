@@ -29,21 +29,28 @@ impl Proposer {
     }
 }
 
+/// What a node announces when it registers. `node_epoch` is the requested
+/// epoch; the log may assign a higher one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Registration {
+    pub node_id: i32,
+    pub node_epoch: i64,
+    pub http_address: String,
+    pub slots: u32,
+    pub protocol_addresses: std::collections::BTreeMap<String, String>,
+    pub wal: String,
+}
+
 /// A command in the replicated metadata log.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataCommand {
     /// Registers a node and assigns its epoch: the requested epoch, or one
     /// past the stored epoch when that is not higher. The new epoch fences
     /// every earlier incarnation. An empty `http_address`,
-    /// `protocol_addresses` or `wal` keeps the stored value.
-    RegisterNode {
-        node_id: i32,
-        node_epoch: i64,
-        http_address: String,
-        slots: u32,
-        protocol_addresses: std::collections::BTreeMap<String, String>,
-        wal: String,
-    },
+    /// `protocol_addresses` or `wal` keeps the stored value. A `wal`
+    /// other than the stored one is rejected while the node holds open
+    /// streams, whose unrecovered records are in the stored one.
+    RegisterNode(Registration),
 
     /// Sets a registered node's placement weight.
     SetNodeSlots {
@@ -241,7 +248,7 @@ impl MetadataCommand {
             MetadataCommand::CommitStreamSetObject { .. } => 7,
             MetadataCommand::CompactStreamObject { .. } => 8,
             MetadataCommand::ExpirePreparedObjects { .. } => 9,
-            MetadataCommand::RegisterNode { .. } => 10,
+            MetadataCommand::RegisterNode(_) => 10,
             MetadataCommand::CleanDestroyedObjects { .. } => 11,
             MetadataCommand::PutKv { .. } => 12,
             MetadataCommand::PutKvIfAbsent { .. } => 13,
@@ -263,7 +270,7 @@ impl MetadataCommand {
     /// is how a node gets an identity.
     pub fn proposer(&self) -> Option<Proposer> {
         match self {
-            MetadataCommand::RegisterNode { .. } => None,
+            MetadataCommand::RegisterNode(_) => None,
             MetadataCommand::SetNodeSlots { proposer, .. }
             | MetadataCommand::Heartbeat { proposer }
             | MetadataCommand::FenceNode { proposer, .. }

@@ -10,6 +10,7 @@ export interface ClusterNode {
   openingCount: number
   placedCount: number
   fenced: boolean
+  walKind: 'object' | 'disk'
 }
 
 export const nodes = (fenced?: boolean) => listing<ClusterNode>(['nodes'], { fenced })

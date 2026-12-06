@@ -52,7 +52,7 @@ async fn kafka_clients_ride_through_a_node_restart() {
     assert_eq!(resumed.last().unwrap().offset, 99);
 
     let expected: Vec<String> = (0..100).map(|value| value.to_string()).collect();
-    assert_eq!(read_partitions(&h, &topic, 1, 100).await, expected);
+    assert_eq!(read_partitions(&h, &topic, 1).await, expected);
 
     h.admin()
         .delete_topics(&[&topic], &rdkafka::admin::AdminOptions::new())
@@ -63,7 +63,7 @@ async fn kafka_clients_ride_through_a_node_restart() {
     wait_head_gone(&h, &format!("/{topic}")).await;
     h.create_topic(&topic, 1).await;
     assert_eq!(produce(&h.producer(), &topic, None, "fresh").await, 0);
-    assert_eq!(read_partitions(&h, &topic, 1, 1).await, vec!["fresh"]);
+    assert_eq!(read_partitions(&h, &topic, 1).await, vec!["fresh"]);
 }
 
 fn group_member(h: &Harness, group: &str, topic: &str) -> StreamConsumer {

@@ -12,7 +12,7 @@ use picomq_http::{RunningServer, ServeOptions};
 use picomq_listener::{Listener, Tls};
 use picomq_metadata::{CommandSink, MetadataLifecycle, ObjectCleaner};
 use picomq_metrics::{ListenerKind, Metrics};
-use picomq_server::wal::ObjectWal;
+use picomq_server::wal::{DiskWal, ObjectWal, Wal, WalKind};
 use picomq_server::{KvTokenStore, NodeConfig, PicoNode};
 use picomq_sql::{
     LeaseConfig, LeaseKeeper, MetaStore, PgStore, SqlSink, SqlSinkConfig, SqliteStore,
@@ -60,6 +60,8 @@ pub enum RuntimeError {
         interval: Duration,
         timeout: Duration,
     },
+    #[error("disk WAL: {0}")]
+    DiskHost(#[source] std::io::Error),
     #[error("tls: {0}")]
     Tls(#[from] picomq_listener::TlsError),
     #[error("tls ca certificate {path}: {reason}")]
@@ -80,6 +82,7 @@ pub struct PicoServer {
     ttl_sweep: tokio::task::JoinHandle<()>,
     retention_sweep: tokio::task::JoinHandle<()>,
     failover: tokio::task::JoinHandle<()>,
+    takeover: tokio::task::JoinHandle<()>,
     compaction_check: tokio::task::JoinHandle<()>,
     /// Kept alive for the process lifetime: dropping it aborts the log's
     /// flusher/tailer tasks, so it must outlive the node.
@@ -175,14 +178,13 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         max_groups: config.max_groups,
         engine,
     };
-    let wal_uri = config.wal_uri();
-    let wal = ObjectWal::new(&node_config.cluster_id, &wal_uri, open_bucket(&wal_uri)?);
+    let wal = open_wal(&config)?;
     let node = PicoNode::start(
         node_config,
         sink.clone() as Arc<dyn CommandSink>,
         views,
         object_storage.clone(),
-        Arc::new(wal),
+        wal,
     )
     .await?;
     let node = Arc::new(node);
@@ -212,6 +214,7 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         .topics()
         .spawn_ttl_sweep(lease.leadership(), LIFECYCLE_TICK);
     let failover = node.spawn_failover(lease.leadership(), LIFECYCLE_TICK);
+    let takeover = node.spawn_takeover(lease.leadership(), LIFECYCLE_TICK);
     let retention_sweep = node.topics().spawn_retention_sweep(LIFECYCLE_TICK);
     let compaction_check = node
         .service()
@@ -255,6 +258,7 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         ttl_sweep,
         retention_sweep,
         failover,
+        takeover,
         compaction_check,
         sink,
     })
@@ -313,6 +317,23 @@ fn open_adapter(uri: &str) -> Result<ObjectStoreAdapter, RuntimeError> {
     Ok(ObjectStoreAdapter::from_bucket_uri(uri)?)
 }
 
+fn open_wal(config: &ServerConfig) -> Result<Arc<dyn Wal>, RuntimeError> {
+    let location = config.wal_uri();
+
+    Ok(match WalKind::of(&location) {
+        WalKind::Object => Arc::new(ObjectWal::new(
+            &config.cluster_id,
+            &location,
+            open_bucket(&location)?,
+        )),
+        WalKind::Disk => {
+            let host = s3stream::disk::current_host().map_err(RuntimeError::DiskHost)?;
+
+            Arc::new(DiskWal::new(&config.cluster_id, &location, host))
+        }
+    })
+}
+
 fn open_bucket(uri: &str) -> Result<Arc<dyn ObjectStorageTrait>, RuntimeError> {
     Ok(Arc::new(open_adapter(uri)?))
 }
@@ -367,6 +388,7 @@ impl PicoServer {
         self.ttl_sweep.abort();
         self.retention_sweep.abort();
         self.failover.abort();
+        self.takeover.abort();
         self.compaction_check.abort();
         self.server.shutdown().await;
         self.lease.shutdown().await;

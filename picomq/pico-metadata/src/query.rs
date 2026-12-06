@@ -49,6 +49,13 @@ impl MetadataState {
             .collect()
     }
 
+    pub fn holds_open_streams(&self, node_id: i32) -> bool {
+        self.opening_by_node
+            .range((node_id, 0)..=(node_id, u64::MAX))
+            .next()
+            .is_some()
+    }
+
     pub fn opening_count(&self, node_id: i32) -> usize {
         self.opening_by_node
             .range((node_id, 0)..=(node_id, u64::MAX))
@@ -277,7 +284,7 @@ mod tests {
     };
 
     use crate::apply::apply;
-    use crate::command::{MetadataCommand, MetadataResult, Proposer};
+    use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
     use crate::state::MetadataState;
 
     const NODE_1: i32 = 1;
@@ -304,7 +311,7 @@ mod tests {
         ] {
             apply(
                 &mut state,
-                &MetadataCommand::RegisterNode {
+                &MetadataCommand::RegisterNode(Registration {
                     wal: String::new(),
                     node_id,
                     node_epoch,
@@ -315,7 +322,7 @@ mod tests {
                             std::collections::BTreeMap::from([("kafka".to_owned(), address)])
                         })
                         .unwrap_or_default(),
-                },
+                }),
             )
             .unwrap();
         }

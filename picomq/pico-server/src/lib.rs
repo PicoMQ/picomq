@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod codec;
+mod elapsed;
 pub mod error;
 pub mod failover;
 pub mod group;
@@ -17,6 +18,9 @@ pub mod record;
 pub mod retention;
 pub mod service;
 pub mod streams;
+mod takeover;
+#[cfg(feature = "testing")]
+pub mod testing;
 mod timestamps;
 pub mod topic;
 pub mod topics;

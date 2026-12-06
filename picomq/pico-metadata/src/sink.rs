@@ -135,17 +135,17 @@ impl CommandSink for LocalSink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::Proposer;
+    use crate::command::{Proposer, Registration};
 
     fn register(node_id: i32, node_epoch: i64) -> MetadataCommand {
-        MetadataCommand::RegisterNode {
+        MetadataCommand::RegisterNode(Registration {
             wal: String::new(),
             node_id,
             node_epoch,
             http_address: String::new(),
             slots: 1,
             protocol_addresses: Default::default(),
-        }
+        })
     }
 
     #[tokio::test]

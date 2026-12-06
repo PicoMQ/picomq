@@ -12,7 +12,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use picomq_metadata::{CommandSink, MetadataCommand, MetadataResult, Proposer};
+use picomq_metadata::{CommandSink, MetadataCommand, MetadataResult, Proposer, Registration};
 use picomq_sql::{LeaseConfig, LeaseKeeper, MetaStore, PgStore, SqlSink, SqlSinkConfig};
 
 fn config() -> SqlSinkConfig {
@@ -28,14 +28,14 @@ fn config() -> SqlSinkConfig {
 }
 
 fn register(node_id: i32, node_epoch: i64) -> MetadataCommand {
-    MetadataCommand::RegisterNode {
+    MetadataCommand::RegisterNode(Registration {
         wal: String::new(),
         node_id,
         node_epoch,
         http_address: String::new(),
         slots: 1,
         protocol_addresses: Default::default(),
-    }
+    })
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ use s3stream::{
     S3ObjectMetadata, S3ObjectType, StreamObject, StreamOffsetRange, StreamState,
 };
 
-use crate::command::{MetadataCommand, MetadataResult, Proposer};
+use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 use crate::error::MetadataError;
 use crate::state::{
     MetadataState, NodeRow, PendingTransfer, StreamObjectRow, StreamRow, StreamSetObjectRow,
@@ -41,22 +41,7 @@ fn apply_inner(
     }
 
     match command {
-        MetadataCommand::RegisterNode {
-            node_id,
-            node_epoch,
-            http_address,
-            slots,
-            protocol_addresses,
-            wal,
-        } => register_node(
-            state,
-            *node_id,
-            *node_epoch,
-            http_address,
-            *slots,
-            protocol_addresses,
-            wal,
-        ),
+        MetadataCommand::RegisterNode(registration) => register_node(state, registration),
         MetadataCommand::SetNodeSlots { node_id, slots, .. } => {
             set_node_slots(state, *node_id, *slots)
         }
@@ -146,42 +131,61 @@ fn apply_inner(
 
 fn register_node(
     state: &mut MetadataState,
-    node_id: i32,
-    node_epoch: i64,
-    http_address: &str,
-    slots: u32,
-    protocol_addresses: &std::collections::BTreeMap<String, String>,
-    wal: &str,
+    registration: &Registration,
 ) -> Result<MetadataResult, MetadataError> {
+    let Registration {
+        node_id,
+        node_epoch,
+        http_address,
+        slots,
+        protocol_addresses,
+        wal,
+    } = registration.clone();
     let stored = state.nodes.get(&node_id).cloned();
-    let epoch = match &stored {
+    let stored = stored.as_ref();
+
+    let wal = kept(wal, stored.map(|node| &node.wal));
+    check_wal_recovered(state, stored, &wal)?;
+
+    let epoch = match stored {
         Some(node) => node_epoch.max(node.epoch + 1),
         None => node_epoch,
     };
-
-    let stored = stored.as_ref();
     state.nodes.insert(
         node_id,
         NodeRow {
             node_id,
             epoch,
-            http_address: kept(
-                http_address.to_owned(),
-                http_address.is_empty(),
-                stored.map(|node| &node.http_address),
-            ),
+            http_address: kept(http_address, stored.map(|node| &node.http_address)),
             slots,
             protocol_addresses: kept(
-                protocol_addresses.clone(),
-                protocol_addresses.is_empty(),
+                protocol_addresses,
                 stored.map(|node| &node.protocol_addresses),
             ),
-            wal: kept(wal.to_owned(), wal.is_empty(), stored.map(|node| &node.wal)),
+            wal,
             heartbeats: stored.map_or(0, |node| node.heartbeats),
             fenced: false,
         },
     );
     Ok(MetadataResult::Id(epoch as u64))
+}
+
+fn check_wal_recovered(
+    state: &MetadataState,
+    stored: Option<&NodeRow>,
+    wal: &str,
+) -> Result<(), MetadataError> {
+    let Some(node) = stored.filter(|node| node.wal != wal) else {
+        return Ok(());
+    };
+    if !state.holds_open_streams(node.node_id) {
+        return Ok(());
+    }
+
+    Err(MetadataError::WalNotRecovered {
+        node_id: node.node_id,
+        wal: node.wal.clone(),
+    })
 }
 
 fn set_node_slots(
@@ -241,9 +245,9 @@ fn fence_node(
     }
 }
 
-fn kept<T: Clone>(given: T, unset: bool, stored: Option<&T>) -> T {
+fn kept<T: Clone + Default + PartialEq>(given: T, stored: Option<&T>) -> T {
     match stored {
-        Some(stored) if unset => stored.clone(),
+        Some(stored) if given == T::default() => stored.clone(),
         _ => given,
     }
 }
@@ -1196,14 +1200,14 @@ mod tests {
     fn register_with_slots(state: &mut MetadataState, node_id: i32, node_epoch: i64, slots: u32) {
         apply(
             state,
-            &MetadataCommand::RegisterNode {
+            &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
                 node_id,
                 node_epoch,
                 http_address: String::new(),
                 slots,
                 protocol_addresses: Default::default(),
-            },
+            }),
         )
         .unwrap();
     }
@@ -1340,14 +1344,14 @@ mod tests {
 
         let reregistered = apply(
             &mut state,
-            &MetadataCommand::RegisterNode {
+            &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1,
                 http_address: String::new(),
                 slots: 1,
                 protocol_addresses: Default::default(),
-            },
+            }),
         )
         .unwrap();
         assert_eq!(
@@ -1376,14 +1380,14 @@ mod tests {
         let mut state = MetadataState::new();
         apply(
             &mut state,
-            &MetadataCommand::RegisterNode {
+            &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1,
                 http_address: "http://n1:9090".into(),
                 slots: 1,
                 protocol_addresses: addrs(&[("kafka", "n1:9092")]),
-            },
+            }),
         )
         .unwrap();
         assert_eq!(
@@ -1400,14 +1404,14 @@ mod tests {
         // An empty map keeps the stored addresses across a re-register.
         apply(
             &mut state,
-            &MetadataCommand::RegisterNode {
+            &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1 + 1,
                 http_address: String::new(),
                 slots: 2,
                 protocol_addresses: Default::default(),
-            },
+            }),
         )
         .unwrap();
         let node = state.nodes.get(&NODE_1).unwrap();
@@ -1420,14 +1424,14 @@ mod tests {
         // A non-empty map replaces the stored addresses wholesale.
         apply(
             &mut state,
-            &MetadataCommand::RegisterNode {
+            &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1 + 2,
                 http_address: String::new(),
                 slots: 2,
                 protocol_addresses: addrs(&[("kafka", "n1:19092")]),
-            },
+            }),
         )
         .unwrap();
         assert_eq!(
@@ -2517,14 +2521,14 @@ mod tests {
                         node_id: None
                     }),
                 (node.clone(), 0i64..2).prop_map(|((n, e), bump)| {
-                    MetadataCommand::RegisterNode {
+                    MetadataCommand::RegisterNode(Registration {
                         node_id: n,
                         node_epoch: e + bump,
                         http_address: String::new(),
                         slots: 1,
                         protocol_addresses: Default::default(),
                         wal: String::new(),
-                    }
+                    })
                 }),
                 node.clone().prop_map(|(n, e)| MetadataCommand::Heartbeat {
                     proposer: Proposer::new(n, e),
@@ -2844,14 +2848,14 @@ mod tests {
 
         let reregistered = apply(
             &mut state,
-            &MetadataCommand::RegisterNode {
+            &MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
                 node_id: NODE_2,
                 node_epoch: EPOCH_2,
                 http_address: String::new(),
                 slots: 1,
                 protocol_addresses: Default::default(),
-            },
+            }),
         )
         .unwrap();
         assert_eq!(reregistered, MetadataResult::Id((EPOCH_2 + 1) as u64));
@@ -2864,30 +2868,93 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn registration_keeps_the_wal_unless_replaced() {
-        let mut state = MetadataState::new();
-        let register_wal = |state: &mut MetadataState, epoch: i64, wal: &str| {
-            apply(
-                state,
-                &MetadataCommand::RegisterNode {
-                    wal: wal.to_owned(),
-                    node_id: NODE_1,
-                    node_epoch: epoch,
-                    http_address: String::new(),
-                    slots: 1,
-                    protocol_addresses: Default::default(),
-                },
-            )
-            .unwrap();
+    fn registered(state: &mut MetadataState, wal: &str) -> Result<i64, MetadataError> {
+        let registration = Registration {
+            node_id: NODE_1,
+            node_epoch: EPOCH_1,
+            slots: 1,
+            wal: wal.to_owned(),
+            ..Default::default()
         };
 
-        register_wal(&mut state, EPOCH_1, "2@s3://wal/one");
-        register_wal(&mut state, EPOCH_1, "");
-        assert_eq!(state.nodes[&NODE_1].wal, "2@s3://wal/one");
+        match apply(state, &MetadataCommand::RegisterNode(registration))? {
+            MetadataResult::Id(epoch) => Ok(epoch as i64),
+            other => panic!("unexpected result {other:?}"),
+        }
+    }
 
-        register_wal(&mut state, EPOCH_1 + 1, "2@s3://wal/two");
-        assert_eq!(state.nodes[&NODE_1].wal, "2@s3://wal/two");
+    const WAL_ONE: &str = "2@s3://wal/one";
+    const WAL_TWO: &str = "2@s3://wal/two";
+
+    fn holding_an_open_stream(state: &mut MetadataState) -> (i64, u64) {
+        let epoch = registered(state, WAL_ONE).unwrap();
+        let stream_id = create(state, NODE_1, epoch);
+        open(state, NODE_1, epoch, stream_id, 0).unwrap();
+
+        (epoch, stream_id)
+    }
+
+    #[test]
+    fn a_registration_that_names_no_wal_keeps_the_stored_one() {
+        let mut state = MetadataState::new();
+        registered(&mut state, WAL_ONE).unwrap();
+
+        registered(&mut state, "").unwrap();
+
+        assert_eq!(state.nodes[&NODE_1].wal, WAL_ONE);
+    }
+
+    #[test]
+    fn a_registration_that_names_a_wal_replaces_the_stored_one() {
+        let mut state = MetadataState::new();
+        registered(&mut state, WAL_ONE).unwrap();
+
+        registered(&mut state, WAL_TWO).unwrap();
+
+        assert_eq!(state.nodes[&NODE_1].wal, WAL_TWO);
+    }
+
+    #[test]
+    fn another_wal_is_rejected_while_the_node_holds_open_streams() {
+        let mut state = MetadataState::new();
+        holding_an_open_stream(&mut state);
+
+        let moved = registered(&mut state, WAL_TWO);
+
+        assert_eq!(
+            moved,
+            Err(MetadataError::WalNotRecovered {
+                node_id: NODE_1,
+                wal: WAL_ONE.into(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_same_wal_is_accepted_while_the_node_holds_open_streams() {
+        let mut state = MetadataState::new();
+        let (epoch, _) = holding_an_open_stream(&mut state);
+
+        assert_eq!(registered(&mut state, WAL_ONE), Ok(epoch + 1));
+    }
+
+    #[test]
+    fn no_named_wal_is_accepted_while_the_node_holds_open_streams() {
+        let mut state = MetadataState::new();
+        let (epoch, _) = holding_an_open_stream(&mut state);
+
+        assert_eq!(registered(&mut state, ""), Ok(epoch + 1));
+    }
+
+    #[test]
+    fn another_wal_is_accepted_once_the_streams_are_closed() {
+        let mut state = MetadataState::new();
+        let (epoch, stream_id) = holding_an_open_stream(&mut state);
+        close(&mut state, NODE_1, epoch, stream_id, 0).unwrap();
+
+        registered(&mut state, WAL_TWO).unwrap();
+
+        assert_eq!(state.nodes[&NODE_1].wal, WAL_TWO);
     }
 
     #[test]

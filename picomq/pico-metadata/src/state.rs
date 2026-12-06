@@ -173,10 +173,6 @@ impl MetadataState {
         &self.nodes
     }
 
-    pub fn opening_by_node(&self) -> &OrdMap<(i32, u64), ()> {
-        &self.opening_by_node
-    }
-
     pub fn streams_by_node(&self) -> &OrdMap<i32, u64> {
         &self.streams_by_node
     }

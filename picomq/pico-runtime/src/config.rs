@@ -107,8 +107,8 @@ pub struct ServerConfig {
     pub kafka: KafkaConfig,
     pub meta_backend: MetaBackend,
     pub storage_uri: String,
-    /// WAL bucket URI. Defaults to the data bucket (with the next bucket id)
-    /// when unset.
+    /// WAL location: a bucket URI or a disk. Defaults to the data bucket
+    /// (with the next bucket id) when unset.
     pub wal_uri: Option<String>,
     pub cluster_id: String,
     pub routing_mode: RoutingMode,

@@ -8,11 +8,11 @@ use s3stream::{
     StreamMetadata, StreamObject, StreamState,
 };
 
-use crate::command::{MetadataCommand, MetadataResult, Proposer};
+use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 
-/// Current command/result wire version. Bumped on any layout change. Decoders
-/// Pre-release: no compatibility shims for older layouts. Bump only once
-/// there are real deployments with logs to migrate.
+/// Current command and result wire version. A layout change bumps it and
+/// keeps reading every earlier version, because a metadata log holds the
+/// commands of the releases that wrote it.
 pub const CODEC_VERSION: u8 = 0;
 
 /// Decode failures (corrupt entry, unknown version/type).
@@ -166,14 +166,14 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
     }
 
     match command {
-        MetadataCommand::RegisterNode {
+        MetadataCommand::RegisterNode(Registration {
             node_id,
             node_epoch,
             http_address,
             slots,
             protocol_addresses,
             wal,
-        } => {
+        }) => {
             buf.put_i32_le(*node_id);
             buf.put_i64_le(*node_epoch);
             put_str(buf, http_address);
@@ -306,14 +306,14 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
 fn get_command_body(buf: &mut &[u8]) -> Result<MetadataCommand, CodecError> {
     let type_code = get_u8(buf)?;
     if type_code == 10 {
-        return Ok(MetadataCommand::RegisterNode {
+        return Ok(MetadataCommand::RegisterNode(Registration {
             node_id: get_i32(buf)?,
             node_epoch: get_i64(buf)?,
             http_address: get_str(buf)?,
             slots: get_u32(buf)?,
             protocol_addresses: get_str_map(buf)?,
             wal: get_str(buf)?,
-        });
+        }));
     }
 
     Ok(match type_code {
@@ -763,7 +763,7 @@ mod tests {
                 proposer: Proposer::new(1, 10),
                 now_ms: 99,
             },
-            MetadataCommand::RegisterNode {
+            MetadataCommand::RegisterNode(Registration {
                 wal: "2@s3://wal/node-7".into(),
                 node_id: 7,
                 node_epoch: 100,
@@ -773,15 +773,15 @@ mod tests {
                     "kafka".to_owned(),
                     "127.0.0.1:9092".to_owned(),
                 )]),
-            },
-            MetadataCommand::RegisterNode {
+            }),
+            MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
                 node_id: 7,
                 node_epoch: 100,
                 http_address: "".into(),
                 slots: 1,
                 protocol_addresses: Default::default(),
-            },
+            }),
             MetadataCommand::PlaceStream {
                 proposer: Proposer::new(1, 10),
                 stream_id: 42,
@@ -908,6 +908,36 @@ mod tests {
     }
 
     #[test]
+    fn a_batch_written_by_0_1_3_decodes() {
+        let written = hex::decode("00020000000a010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c0a02000000140000000000000000000000010000000000000000000000").unwrap();
+
+        let commands = decode_batch(&written).unwrap();
+
+        assert_eq!(
+            commands,
+            [
+                MetadataCommand::RegisterNode(Registration {
+                    node_id: 1,
+                    node_epoch: 10,
+                    http_address: "http://pico-1.picomq.internal".into(),
+                    slots: 2,
+                    protocol_addresses: std::collections::BTreeMap::from([(
+                        "kafka".to_owned(),
+                        "kafka.picomq.internal:9092".to_owned(),
+                    )]),
+                    wal: "-1@s3://bucket/wal".into(),
+                }),
+                MetadataCommand::RegisterNode(Registration {
+                    node_id: 2,
+                    node_epoch: 20,
+                    slots: 1,
+                    ..Default::default()
+                }),
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_unknown_version_type_and_tag() {
         let mut bytes = encode_command(&all_commands()[0]).to_vec();
         bytes[0] = CODEC_VERSION + 1;
@@ -997,14 +1027,14 @@ mod tests {
             )
                 .prop_map(
                     |(node_id, node_epoch, http_address, slots, protocol_addresses, wal)| {
-                        MetadataCommand::RegisterNode {
+                        MetadataCommand::RegisterNode(Registration {
                             wal,
                             node_id,
                             node_epoch,
                             http_address,
                             slots,
                             protocol_addresses,
-                        }
+                        })
                     }
                 ),
             (any::<u64>(), any::<Option<i32>>()).prop_map(|(stream_id, node_id)| {

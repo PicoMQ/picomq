@@ -212,8 +212,7 @@ async fn clean_loop(cleaner: Arc<ObjectCleaner>, leader: Arc<AtomicBool>, tick: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::{MetadataCommand, MetadataResult, Proposer};
-    use crate::manager::Registration;
+    use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
     use crate::sink::{CommandSink, LocalSink};
     use crate::view::ViewPublisher;
     use s3stream::MemoryObjectStorage;
