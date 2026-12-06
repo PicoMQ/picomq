@@ -48,8 +48,7 @@ node_count = 3
 # instance_type = "m7i.large"
 
 # Block WAL. Each node gets an io2 Multi-Attach volume that every node of its zone attaches,
-# so they can take over each other's WAL. Needs launch_type EC2 and 2 to 16 nodes in every zone.
-# It survives node failures. During an availability zone outage that zone's partitions wait.
+# so they can take over each other's WAL. Needs launch_type EC2 and at most 16 nodes in a zone.
 # With zone_count = 1 the three nodes above share one zone. Adding a node to a zone replaces its instances.
 # wal             = "block"
 # wal_volume_size = 20

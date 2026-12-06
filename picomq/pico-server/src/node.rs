@@ -541,36 +541,13 @@ fn spawn_peer_joins(
     interval: Duration,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let mut reported = None;
-
         loop {
-            let view = views.load();
-            wal.join_peers(&peer_locations(&view.state, local)).await;
-
-            let live_peers = live_peer_count(&view.state, local);
-            if reported != Some(live_peers) {
-                reported = Some(live_peers);
-                report_live_peers(live_peers);
-            }
+            wal.join_peers(&peer_locations(&views.load().state, local))
+                .await;
 
             tokio::time::sleep(interval).await;
         }
     })
-}
-
-fn live_peer_count(state: &MetadataState, local: Proposer) -> usize {
-    state
-        .nodes()
-        .get(&local.node_id)
-        .map_or(0, |local| zone::live_peers(state, local).count())
-}
-
-fn report_live_peers(live_peers: usize) {
-    if live_peers == 0 {
-        tracing::warn!("no live zone peer: nothing can take this node's WAL over if it fails");
-    } else {
-        tracing::info!(live_peers, "zone peers can take this node's WAL over");
-    }
 }
 
 fn peer_locations(state: &MetadataState, local: Proposer) -> Vec<String> {

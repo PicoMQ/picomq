@@ -84,27 +84,3 @@ run "a_block_wal_zone_of_seventeen_nodes_is_rejected" {
 
   expect_failures = [aws_volume_attachment.wal]
 }
-
-run "a_block_wal_node_alone_in_its_zone_is_rejected" {
-  command = plan
-
-  module {
-    source = "./compute"
-  }
-
-  variables {
-    nodes = { for i in range(1, 4) : tostring(i) => {
-      id              = i
-      endpoint        = "http://pico-${i}.picomq.internal"
-      kafka_advertise = "kafka.picomq.internal:${9091 + i}"
-      subnet_id       = "subnet-${i}"
-      zone            = i == 2 ? "us-east-1b" : "us-east-1a"
-    } }
-    wal_volumes = { for i in range(1, 4) : tostring(i) => {
-      id   = format("vol-%017d", i)
-      zone = i == 2 ? "us-east-1b" : "us-east-1a"
-    } }
-  }
-
-  expect_failures = [aws_volume_attachment.wal]
-}

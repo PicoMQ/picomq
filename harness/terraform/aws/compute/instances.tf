@@ -43,11 +43,6 @@ resource "aws_volume_attachment" "wal" {
 
   lifecycle {
     precondition {
-      condition     = length(local.zone_owners[each.value.node]) >= 2
-      error_message = "A block WAL node needs another node in its zone to take its WAL over. Raise node_count or lower zone_count so that every zone has at least two nodes."
-    }
-
-    precondition {
       condition     = length(local.zone_owners[each.value.node]) <= length(local.attachment_names)
       error_message = "A block WAL shares each volume with every node of its zone, and a volume attaches to at most 16 instances."
     }
