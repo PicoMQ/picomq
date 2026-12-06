@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use common::{Harness, Writer, assert_exactly_once, produce, read_partitions, token, unique};
 use serde_json::Value;
 
-const PARTITIONS: i32 = 6;
+const PARTITIONS_PER_NODE: usize = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Action {
@@ -216,6 +216,15 @@ impl Cluster {
         (1..=self.admins.len()).collect()
     }
 
+    fn partition_owners(&self) -> Vec<i32> {
+        self.ids()
+            .into_iter()
+            .cycle()
+            .take(self.admins.len() * PARTITIONS_PER_NODE)
+            .map(|id| id as i32)
+            .collect()
+    }
+
     async fn get(&self, node: usize, path: &str) -> Option<Value> {
         let response = self
             .http
@@ -370,7 +379,10 @@ impl<'a> Workload<'a> {
     async fn start(cluster: &'a Cluster, name: &str) -> Self {
         cluster.wait_ready().await;
         let topic = unique(name);
-        cluster.harness.create_topic(&topic, PARTITIONS).await;
+        cluster
+            .harness
+            .create_topic_on(&topic, &cluster.partition_owners())
+            .await;
         let workload = Self {
             cluster,
             writer: Writer::start(&cluster.harness, &topic),
@@ -397,7 +409,8 @@ impl<'a> Workload<'a> {
         self.wait_more_acknowledged().await;
         let acked = self.writer.finish().await;
 
-        let read = read_partitions(&self.cluster.harness, &self.topic, PARTITIONS).await;
+        let partitions = self.cluster.partition_owners().len() as i32;
+        let read = read_partitions(&self.cluster.harness, &self.topic, partitions).await;
         assert_exactly_once(&acked, &read);
     }
 }
@@ -549,7 +562,10 @@ async fn a_cluster_accepts_writes_after_a_metadata_outage() {
     outage.undo();
 
     let topic = unique("chaos-outage");
-    cluster.harness.create_topic(&topic, PARTITIONS).await;
+    cluster
+        .harness
+        .create_topic_on(&topic, &cluster.partition_owners())
+        .await;
     let producer = cluster.harness.producer();
     for value in 0..20 {
         let payload = value.to_string();

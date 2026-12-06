@@ -153,6 +153,23 @@ impl Harness {
             .unwrap();
         results[0].as_ref().unwrap();
     }
+
+    pub async fn create_topic_on(&self, topic: &str, owners: &[i32]) {
+        let replicas: Vec<&[i32]> = owners.iter().map(std::slice::from_ref).collect();
+        let results = self
+            .admin()
+            .create_topics(
+                [&NewTopic::new(
+                    topic,
+                    owners.len() as i32,
+                    TopicReplication::Variable(&replicas),
+                )],
+                &AdminOptions::new(),
+            )
+            .await
+            .unwrap();
+        results[0].as_ref().unwrap();
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
