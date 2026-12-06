@@ -10,9 +10,6 @@ image = "ghcr.io/picomq/picomq:latest"
 
 node_count = 3
 
-# How many of the private subnets the nodes spread over, one after the other. Defaults to all of them.
-# zone_count = 1
-
 # Existing VPC. Omit vpc_id and private_subnet_ids to create a network with two private subnets.
 # vpc_id = "vpc-xxxxxxxx"
 # private_subnet_ids = [
@@ -47,12 +44,12 @@ node_count = 3
 # launch_type   = "EC2"
 # instance_type = "m7i.large"
 
-# Block WAL. Each node gets an io2 Multi-Attach volume that every node of its zone attaches,
-# so they can take over each other's WAL. Needs launch_type EC2 and at most 16 nodes in a zone.
-# With zone_count = 1 the three nodes above share one zone. Adding a node to a zone replaces its instances.
-# wal             = "block"
+# Disk WAL. Each node gets one volume of its own and acknowledges writes from it. Needs launch_type EC2.
+# gp3 is the default. io2 answers a write in about half the time and costs more.
+# wal             = "disk"
+# wal_volume_type = "gp3"
 # wal_volume_size = 20
-# wal_volume_iops = 1000
+# wal_volume_iops = 3000
 
 # Extra PICO_ settings for every node. On EC2 a change replaces the instances.
 # settings = {

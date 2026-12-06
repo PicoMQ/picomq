@@ -13,7 +13,3 @@ output "admin_endpoints" {
 output "log_group" {
   value = aws_cloudwatch_log_group.nodes.name
 }
-
-output "wal_attachments" {
-  value = local.zone_owners
-}

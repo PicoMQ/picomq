@@ -11,7 +11,7 @@ locals {
     ) : (
     data.aws_subnet.existing_private[*].availability_zone
   )
-  zone_count = coalesce(var.zone_count, length(local.subnet_zones))
+  zone_count = length(local.subnet_zones)
 
   kafka_host = "kafka.${var.domain}"
   hosts = [

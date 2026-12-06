@@ -2,7 +2,6 @@ locals {
   create_postgres = nonsensitive(var.postgres_url == null)
 
   created_subnet_count = 2
-  subnet_count         = var.vpc_id == null ? local.created_subnet_count : length(var.private_subnet_ids)
 
   ecr = try(
     regex("^(?P<registry>[0-9]+\\.dkr\\.ecr\\.(?P<region>[a-z0-9-]+)\\.amazonaws\\.com)/", var.image),
@@ -22,7 +21,6 @@ module "network" {
   allowed_cidrs        = var.allowed_cidrs
   domain               = var.domain
   node_count           = var.node_count
-  zone_count           = var.zone_count
   create_postgres      = local.create_postgres
   create_client        = var.create_client
 }
@@ -38,7 +36,8 @@ module "storage" {
   db_multi_az             = var.db_multi_az
   bucket                  = var.bucket
   bootstrap_token         = var.bootstrap_token
-  create_wal_volumes      = var.wal == "block"
+  create_wal_volumes      = var.wal == "disk"
+  wal_volume_type         = var.wal_volume_type
   wal_volume_size         = var.wal_volume_size
   wal_volume_iops         = var.wal_volume_iops
   force_destroy           = var.force_destroy

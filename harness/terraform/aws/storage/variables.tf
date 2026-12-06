@@ -36,6 +36,10 @@ variable "create_wal_volumes" {
   type = bool
 }
 
+variable "wal_volume_type" {
+  type = string
+}
+
 variable "wal_volume_size" {
   type = number
 }

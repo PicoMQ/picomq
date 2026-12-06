@@ -11,12 +11,7 @@ output "bootstrap_secret_arn" {
 }
 
 output "wal_volumes" {
-  value = {
-    for key, volume in aws_ebs_volume.wal : key => {
-      id   = volume.id
-      zone = volume.availability_zone
-    }
-  }
+  value = { for key, volume in aws_ebs_volume.wal : key => volume.id }
 }
 
 output "settings" {

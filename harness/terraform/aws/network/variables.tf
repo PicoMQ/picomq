@@ -34,10 +34,6 @@ variable "node_count" {
   type = number
 }
 
-variable "zone_count" {
-  type = number
-}
-
 variable "create_postgres" {
   type = bool
 }

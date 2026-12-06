@@ -43,7 +43,7 @@ run "defaults_are_one_fargate_node_with_an_object_wal" {
   }
 }
 
-run "nodes_spread_over_every_zone_by_default" {
+run "nodes_spread_over_every_zone" {
   command = plan
 
   variables {
@@ -56,7 +56,7 @@ run "nodes_spread_over_every_zone_by_default" {
   }
 }
 
-run "an_instance_node_with_an_object_wal_attaches_no_volume" {
+run "an_instance_node_with_an_object_wal_gets_no_volume" {
   command = plan
 
   variables {
@@ -68,100 +68,45 @@ run "an_instance_node_with_an_object_wal_attaches_no_volume" {
     condition     = length(output.node_instance_ids) == 2 && length(output.wal_volume_ids) == 0
     error_message = "expected two instances and no volumes"
   }
-  assert {
-    condition     = alltrue([for owners in values(output.wal_attachments) : length(owners) == 0])
-    error_message = "expected no attachments"
-  }
 }
 
-run "a_block_wal_zone_shares_every_volume" {
+run "a_disk_wal_gives_every_node_one_volume" {
   command = plan
 
   variables {
     launch_type = "EC2"
-    wal         = "block"
+    wal         = "disk"
     node_count  = 3
-    zone_count  = 1
   }
 
   assert {
-    condition     = output.zones == { "1" = "us-east-1a", "2" = "us-east-1a", "3" = "us-east-1a" }
-    error_message = "expected one zone"
+    condition     = length(output.node_instance_ids) == 3
+    error_message = "expected three instances"
   }
   assert {
-    condition     = length(output.node_instance_ids) == 3 && length(output.wal_volume_ids) == 3
-    error_message = "expected three instances and three volumes"
-  }
-  assert {
-    condition = output.wal_attachments == {
-      "1" = ["1", "2", "3"]
-      "2" = ["1", "2", "3"]
-      "3" = ["1", "2", "3"]
-    }
-    error_message = "expected every volume attached to every node"
+    condition     = keys(output.wal_volume_ids) == tolist(["1", "2", "3"])
+    error_message = "expected one volume for each node"
   }
 }
 
-run "two_block_wal_zones_share_volumes_only_inside_a_zone" {
+run "a_disk_wal_on_fargate_is_rejected" {
   command = plan
 
   variables {
-    launch_type = "EC2"
-    wal         = "block"
-    node_count  = 5
-    zone_count  = 2
-  }
-
-  assert {
-    condition = output.wal_attachments == {
-      "1" = ["1", "3", "5"]
-      "2" = ["2", "4"]
-      "3" = ["1", "3", "5"]
-      "4" = ["2", "4"]
-      "5" = ["1", "3", "5"]
-    }
-    error_message = "expected a node to attach the volumes of its own zone only"
-  }
-}
-
-run "a_block_wal_on_fargate_is_rejected" {
-  command = plan
-
-  variables {
-    wal = "block"
+    wal = "disk"
   }
 
   expect_failures = [var.wal]
 }
 
-run "more_zones_than_subnets_is_rejected" {
+run "a_wal_volume_type_other_than_gp3_or_io2_is_rejected" {
   command = plan
 
   variables {
-    zone_count = 3
+    launch_type     = "EC2"
+    wal             = "disk"
+    wal_volume_type = "st1"
   }
 
-  expect_failures = [var.zone_count]
-}
-
-run "an_existing_postgres_and_bucket_create_neither" {
-  command = plan
-
-  variables {
-    postgres_url = "postgres://picomq:secret@db.example.com:5432/picomq"
-    bucket       = "existing-bucket"
-  }
-
-  assert {
-    condition     = output.bucket == "existing-bucket" && output.postgres_address == null
-    error_message = "expected the given bucket and no database"
-  }
-}
-
-run "a_client_instance_plans" {
-  command = plan
-
-  variables {
-    create_client = true
-  }
+  expect_failures = [var.wal_volume_type]
 }

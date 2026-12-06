@@ -26,15 +26,15 @@ variables {
   force_destroy           = true
   ports                   = { http = 4437, admin = 9090, kafka = 9092 }
   node_security_group     = "sg-0123456789abcdef0"
-  node_target_group_arns  = { for i in range(1, 18) : tostring(i) => "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/node-${i}/0123456789abcdef" }
-  kafka_target_group_arns = { for i in range(1, 18) : tostring(i) => "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/kafka-${i}/0123456789abcdef" }
+  node_target_group_arns  = { for i in range(1, 4) : tostring(i) => "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/node-${i}/0123456789abcdef" }
+  kafka_target_group_arns = { for i in range(1, 4) : tostring(i) => "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/kafka-${i}/0123456789abcdef" }
   settings                = {}
   secrets                 = {}
   execution_policies      = {}
   task_policies           = {}
 }
 
-run "a_block_wal_zone_of_sixteen_nodes_is_accepted" {
+run "a_node_attaches_its_own_wal_volume_only" {
   command = plan
 
   module {
@@ -42,26 +42,27 @@ run "a_block_wal_zone_of_sixteen_nodes_is_accepted" {
   }
 
   variables {
-    nodes = { for i in range(1, 17) : tostring(i) => {
+    nodes = { for i in range(1, 4) : tostring(i) => {
       id              = i
       endpoint        = "http://pico-${i}.picomq.internal"
       kafka_advertise = "kafka.picomq.internal:${9091 + i}"
       subnet_id       = "subnet-1"
       zone            = "us-east-1a"
     } }
-    wal_volumes = { for i in range(1, 17) : tostring(i) => {
-      id   = format("vol-%017d", i)
-      zone = "us-east-1a"
-    } }
+    wal_volumes = { for i in range(1, 4) : tostring(i) => format("vol-%017d", i) }
   }
 
   assert {
-    condition     = output.wal_attachments["16"] == [for i in range(1, 17) : tostring(i)]
-    error_message = "expected node 16 to attach all sixteen volumes in node order"
+    condition     = keys(aws_volume_attachment.wal) == tolist(["1", "2", "3"])
+    error_message = "expected one attachment for each node"
+  }
+  assert {
+    condition     = alltrue([for key, attachment in aws_volume_attachment.wal : attachment.volume_id == format("vol-%017d", tonumber(key))])
+    error_message = "expected a node to attach the volume of its own id"
   }
 }
 
-run "a_block_wal_zone_of_seventeen_nodes_is_rejected" {
+run "a_node_without_a_wal_volume_attaches_none" {
   command = plan
 
   module {
@@ -69,18 +70,18 @@ run "a_block_wal_zone_of_seventeen_nodes_is_rejected" {
   }
 
   variables {
-    nodes = { for i in range(1, 18) : tostring(i) => {
+    nodes = { for i in range(1, 3) : tostring(i) => {
       id              = i
       endpoint        = "http://pico-${i}.picomq.internal"
       kafka_advertise = "kafka.picomq.internal:${9091 + i}"
       subnet_id       = "subnet-1"
       zone            = "us-east-1a"
     } }
-    wal_volumes = { for i in range(1, 18) : tostring(i) => {
-      id   = format("vol-%017d", i)
-      zone = "us-east-1a"
-    } }
+    wal_volumes = {}
   }
 
-  expect_failures = [aws_volume_attachment.wal]
+  assert {
+    condition     = length(aws_volume_attachment.wal) == 0
+    error_message = "expected no attachment"
+  }
 }

@@ -72,10 +72,7 @@ variable "kafka_target_group_arns" {
 }
 
 variable "wal_volumes" {
-  type = map(object({
-    id   = string
-    zone = string
-  }))
+  type = map(string)
 }
 
 variable "settings" {

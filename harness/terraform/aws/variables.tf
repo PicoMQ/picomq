@@ -61,19 +61,6 @@ variable "node_count" {
   }
 }
 
-variable "zone_count" {
-  type    = number
-  default = null
-
-  validation {
-    condition = var.zone_count == null || (
-      var.zone_count >= 1 &&
-      var.zone_count <= local.subnet_count
-    )
-    error_message = "zone_count must be at least 1 and at most the number of private subnets. A created network has two."
-  }
-}
-
 variable "launch_type" {
   type    = string
   default = "FARGATE"
@@ -114,13 +101,23 @@ variable "wal" {
   default = "object"
 
   validation {
-    condition     = contains(["object", "block"], var.wal)
-    error_message = "wal must be object or block."
+    condition     = contains(["object", "disk"], var.wal)
+    error_message = "wal must be object or disk."
   }
 
   validation {
     condition     = var.wal == "object" || var.launch_type == "EC2"
-    error_message = "A block WAL needs launch_type EC2. Fargate tasks cannot attach a shared volume as a device."
+    error_message = "A disk WAL needs launch_type EC2. Fargate tasks cannot attach a volume as a device."
+  }
+}
+
+variable "wal_volume_type" {
+  type    = string
+  default = "gp3"
+
+  validation {
+    condition     = contains(["gp3", "io2"], var.wal_volume_type)
+    error_message = "wal_volume_type must be gp3 or io2."
   }
 }
 
@@ -131,7 +128,7 @@ variable "wal_volume_size" {
 
 variable "wal_volume_iops" {
   type    = number
-  default = 1000
+  default = 3000
 }
 
 variable "postgres_url" {

@@ -47,11 +47,7 @@ output "node_security_group" {
 }
 
 output "wal_volume_ids" {
-  value = { for key, volume in module.storage.wal_volumes : key => volume.id }
-}
-
-output "wal_attachments" {
-  value = module.compute.wal_attachments
+  value = module.storage.wal_volumes
 }
 
 output "repository_url" {

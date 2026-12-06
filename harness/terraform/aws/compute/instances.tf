@@ -26,27 +26,20 @@ module "instances" {
         secrets     = var.secrets
         log_group   = aws_cloudwatch_log_group.nodes.name
         log_stream  = "node-${key}"
-        devices     = local.zone_devices[key]
+        devices     = local.devices[key]
       })
     }
   }
 }
 
 resource "aws_volume_attachment" "wal" {
-  for_each = local.attachments
+  for_each = var.wal_volumes
 
-  device_name = each.value.device_name
-  volume_id   = each.value.volume_id
-  instance_id = module.instances.ids[each.value.node]
+  device_name = "/dev/sdf"
+  volume_id   = each.value
+  instance_id = module.instances.ids[each.key]
 
   stop_instance_before_detaching = true
-
-  lifecycle {
-    precondition {
-      condition     = length(local.zone_owners[each.value.node]) <= length(local.attachment_names)
-      error_message = "A block WAL shares each volume with every node of its zone, and a volume attaches to at most 16 instances."
-    }
-  }
 }
 
 resource "aws_lb_target_group_attachment" "node" {
