@@ -1,43 +1,179 @@
 //! Fault injection against a running cluster. No acknowledged write may be
 //! lost or stored twice, and no healthy node may be fenced.
-//!
-//! `PICO_FAULTS` is the command that injects a fault, run as
-//! `$PICO_FAULTS <action> <target>` with a target of `node-<id>` or
-//! `metadata`, and as `$PICO_FAULTS supports <action>`. `PICO_ADMINS` lists
-//! the admin URL of every node in node id order.
 
 mod common;
 
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use common::{
-    Harness, assert_exactly_once, produce, read_partitions, token, unique, write_continuously,
-};
+use common::{Harness, Writer, assert_exactly_once, produce, read_partitions, token, unique};
 use serde_json::Value;
 
 const PARTITIONS: i32 = 6;
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Action {
+    Pause,
+    Resume,
+    Stop,
+    Start,
+    Kill,
+    PowerOff,
+    PowerOn,
+    CutMetadata,
+    RestoreMetadata,
+}
+
+impl Action {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pause => "pause",
+            Self::Resume => "resume",
+            Self::Stop => "stop",
+            Self::Start => "start",
+            Self::Kill => "kill",
+            Self::PowerOff => "power-off",
+            Self::PowerOn => "power-on",
+            Self::CutMetadata => "cut-metadata",
+            Self::RestoreMetadata => "restore-metadata",
+        }
+    }
+
+    fn inverse(self) -> Action {
+        match self {
+            Self::Pause => Self::Resume,
+            Self::Stop => Self::Start,
+            Self::PowerOff => Self::PowerOn,
+            Self::CutMetadata => Self::RestoreMetadata,
+            other => panic!("{} has no inverse", other.name()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    Nodes(Vec<usize>),
+    Metadata,
+}
+
+impl Target {
+    fn scope(&self) -> &'static str {
+        match self {
+            Self::Nodes(_) => "node",
+            Self::Metadata => "metadata",
+        }
+    }
+
+    fn names(&self) -> Vec<String> {
+        match self {
+            Self::Nodes(ids) => ids.iter().map(|id| format!("node-{id}")).collect(),
+            Self::Metadata => vec!["metadata".to_owned()],
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Faults {
+    command: String,
+}
+
+impl Faults {
+    fn supports(&self, action: Action, target: &Target) -> bool {
+        let status = Command::new(&self.command)
+            .args(["supports", action.name(), target.scope()])
+            .status()
+            .unwrap();
+
+        match status.code() {
+            Some(0) => true,
+            Some(1) => false,
+            code => panic!(
+                "supports {} {} exited {code:?}",
+                action.name(),
+                target.scope()
+            ),
+        }
+    }
+
+    fn run(&self, action: Action, target: &Target) {
+        let status = tokio::task::block_in_place(|| {
+            Command::new(&self.command)
+                .arg(action.name())
+                .args(target.names())
+                .status()
+                .unwrap()
+        });
+
+        assert!(status.success(), "{} {target:?} failed", action.name());
+    }
+
+    fn inject(&self, action: Action, target: Target) -> Fault {
+        self.run(action, &target);
+
+        Fault {
+            faults: self.clone(),
+            action,
+            target,
+            undone: false,
+        }
+    }
+}
+
+struct Fault {
+    faults: Faults,
+    action: Action,
+    target: Target,
+    undone: bool,
+}
+
+impl Fault {
+    fn undo(mut self) {
+        self.undone = true;
+        self.faults.run(self.action.inverse(), &self.target);
+    }
+}
+
+impl Drop for Fault {
+    fn drop(&mut self) {
+        if !self.undone {
+            let _ = Command::new(&self.faults.command)
+                .arg(self.action.inverse().name())
+                .args(self.target.names())
+                .status();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Row {
+    epoch: i64,
+    fenced: bool,
+    open_streams: u64,
+}
+
 struct Cluster {
-    faults: String,
+    faults: Faults,
     admins: Vec<String>,
     http: reqwest::Client,
     harness: Harness,
 }
 
-fn node(id: usize) -> String {
-    format!("node-{id}")
-}
-
-fn cluster_with(actions: &[&str], nodes: usize) -> Option<Cluster> {
-    let Some(cluster) = Cluster::from_env() else {
+fn cluster_for(faults: &[(Action, Target)], nodes: usize) -> Option<Cluster> {
+    let Ok(command) = std::env::var("PICO_FAULTS") else {
         eprintln!("set PICO_FAULTS to run the chaos tests");
         return None;
     };
-    if let Some(action) = actions.iter().find(|action| !cluster.supports(action)) {
-        eprintln!("skipped: this cluster cannot {action}");
+    let cluster = Cluster::new(Faults { command });
+
+    let unsupported = faults
+        .iter()
+        .find(|(action, target)| !cluster.faults.supports(*action, target));
+    if let Some((action, target)) = unsupported {
+        eprintln!(
+            "skipped: this cluster cannot {} a {}",
+            action.name(),
+            target.scope()
+        );
         return None;
     }
     if cluster.admins.len() < nodes {
@@ -48,45 +184,36 @@ fn cluster_with(actions: &[&str], nodes: usize) -> Option<Cluster> {
     Some(cluster)
 }
 
+fn nodes(ids: &[usize]) -> Target {
+    Target::Nodes(ids.to_vec())
+}
+
+fn node_timeout() -> Duration {
+    let seconds = std::env::var("PICO_NODE_TIMEOUT_SEC")
+        .map(|seconds| seconds.parse().unwrap())
+        .unwrap_or(30);
+
+    Duration::from_secs(seconds)
+}
+
 impl Cluster {
-    fn from_env() -> Option<Self> {
-        let faults = std::env::var("PICO_FAULTS").ok()?;
+    fn new(faults: Faults) -> Self {
         let admins = std::env::var("PICO_ADMINS")
-            .unwrap_or_else(|_| "http://127.0.0.1:9090,http://127.0.0.1:9091".into())
+            .expect("set PICO_ADMINS to the admin URL of every node, in node id order")
             .split(',')
             .map(str::to_owned)
             .collect();
 
-        Some(Self {
+        Self {
             faults,
             admins,
             http: reqwest::Client::new(),
             harness: Harness::new(),
-        })
+        }
     }
 
-    fn nodes(&self) -> std::ops::RangeInclusive<usize> {
-        1..=self.admins.len()
-    }
-
-    fn other_than(&self, id: usize) -> usize {
-        self.nodes().find(|node| *node != id).unwrap()
-    }
-
-    fn supports(&self, action: &str) -> bool {
-        Command::new(&self.faults)
-            .args(["supports", action])
-            .status()
-            .unwrap()
-            .success()
-    }
-
-    fn fault(&self, action: &str, target: &str) {
-        let status = Command::new(&self.faults)
-            .args([action, target])
-            .status()
-            .unwrap();
-        assert!(status.success(), "{action} {target} failed");
+    fn ids(&self) -> Vec<usize> {
+        (1..=self.admins.len()).collect()
     }
 
     async fn get(&self, node: usize, path: &str) -> Option<Value> {
@@ -101,45 +228,58 @@ impl Cluster {
         response.json().await.ok()
     }
 
-    async fn ready(&self, node: usize) -> bool {
+    async fn is_ready(&self, node: usize) -> bool {
         self.get(node, "/ready")
             .await
             .is_some_and(|ready| ready["ready"] == true)
     }
 
-    /// Node `id`'s row as `asker` sees it: (epoch, fenced).
-    async fn row(&self, asker: usize, id: usize) -> Option<(i64, bool)> {
+    async fn row_from(&self, asker: usize, id: usize) -> Option<Row> {
         let nodes = self.get(asker, "/admin/nodes").await?;
         nodes["items"].as_array()?.iter().find_map(|node| {
-            (node["nodeId"] == id).then(|| {
-                (
-                    node["nodeEpoch"].as_i64().unwrap_or_default(),
-                    node["fenced"] == true,
-                )
+            (node["nodeId"] == id).then(|| Row {
+                epoch: node["nodeEpoch"].as_i64().unwrap_or_default(),
+                fenced: node["fenced"] == true,
+                open_streams: node["openingCount"].as_u64().unwrap_or_default(),
             })
         })
     }
 
-    async fn seen(&self, id: usize) -> Option<(i64, bool)> {
-        for asker in self.nodes().filter(|asker| *asker != id) {
-            if let Some(row) = self.row(asker, id).await {
+    async fn row_from_another(&self, id: usize) -> Option<Row> {
+        for asker in self.ids().into_iter().filter(|asker| *asker != id) {
+            if let Some(row) = self.row_from(asker, id).await {
                 return Some(row);
             }
         }
         None
     }
 
-    async fn epoch(&self, id: usize) -> i64 {
-        self.row(id, id).await.unwrap().0
+    async fn row(&self, id: usize) -> Row {
+        self.row_from(id, id).await.unwrap()
     }
 
-    async fn all_ready(&self) {
+    async fn rows(&self, ids: &[usize]) -> Vec<Row> {
+        let mut rows = Vec::new();
+        for id in ids {
+            rows.push(self.row(*id).await);
+        }
+        rows
+    }
+
+    fn except(&self, ids: &[usize]) -> Vec<usize> {
+        self.ids()
+            .into_iter()
+            .filter(|id| !ids.contains(id))
+            .collect()
+    }
+
+    async fn wait_ready(&self) {
         eventually(
             "every node to be ready",
             Duration::from_secs(300),
             || async {
-                for node in self.nodes() {
-                    if !self.ready(node).await {
+                for node in self.ids() {
+                    if !self.is_ready(node).await {
                         return false;
                     }
                 }
@@ -149,33 +289,61 @@ impl Cluster {
         .await;
     }
 
-    async fn fenced(&self, id: usize, epoch: i64) {
+    async fn wait_fenced(&self, id: usize, before: Row) {
         eventually(
             &format!("node {id} to be fenced"),
             Duration::from_secs(120),
-            || async { self.seen(id).await == Some((epoch, true)) },
-        )
-        .await;
-    }
-
-    async fn restarted(&self, id: usize, epoch: i64) {
-        eventually(
-            &format!("node {id} to restart"),
-            Duration::from_secs(300),
             || async {
-                self.seen(id)
+                self.row_from_another(id)
                     .await
-                    .is_some_and(|(now, fenced)| now > epoch && !fenced)
+                    .is_some_and(|row| row.epoch == before.epoch && row.fenced)
             },
         )
         .await;
     }
 
-    /// The node holding the maintenance lease, which runs failover.
-    async fn leader(&self) -> usize {
+    async fn wait_taken_over(&self, id: usize, before: Row) {
+        assert!(before.open_streams > 0, "node {id} holds no open stream");
+
+        eventually(
+            &format!("the WAL of node {id} to be taken over"),
+            Duration::from_secs(180),
+            || async {
+                self.row_from_another(id).await.is_some_and(|row| {
+                    row.epoch == before.epoch && row.fenced && row.open_streams == 0
+                })
+            },
+        )
+        .await;
+    }
+
+    async fn wait_restarted(&self, id: usize, before: Row) {
+        eventually(
+            &format!("node {id} to restart"),
+            Duration::from_secs(300),
+            || async {
+                self.row_from_another(id)
+                    .await
+                    .is_some_and(|row| row.epoch > before.epoch && !row.fenced)
+            },
+        )
+        .await;
+    }
+
+    async fn assert_live_at_the_same_epoch(&self, ids: &[usize], before: &[Row]) {
+        let after = self.rows(ids).await;
+        let kept = before
+            .iter()
+            .zip(&after)
+            .all(|(before, after)| after.epoch == before.epoch && !after.fenced);
+
+        assert!(kept, "nodes {ids:?} went from {before:?} to {after:?}");
+    }
+
+    async fn lease_holder(&self) -> usize {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
-            for node in self.nodes() {
+            for node in self.ids() {
                 if let Some(cluster) = self.get(node, "/admin/cluster").await
                     && cluster["leaseHolder"] == true
                 {
@@ -190,24 +358,46 @@ impl Cluster {
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
     }
+}
 
-    async fn written_through(&self, name: &str, fault: impl AsyncFnOnce()) {
-        self.all_ready().await;
+struct Workload<'a> {
+    cluster: &'a Cluster,
+    topic: String,
+    writer: Writer,
+}
+
+impl<'a> Workload<'a> {
+    async fn start(cluster: &'a Cluster, name: &str) -> Self {
+        cluster.wait_ready().await;
         let topic = unique(name);
-        self.harness.create_topic(&topic, PARTITIONS).await;
-        let stop = Arc::new(AtomicBool::new(false));
-        let writer = write_continuously(&self.harness, &topic, stop.clone());
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        cluster.harness.create_topic(&topic, PARTITIONS).await;
+        let workload = Self {
+            cluster,
+            writer: Writer::start(&cluster.harness, &topic),
+            topic,
+        };
+        workload.wait_more_acknowledged().await;
 
-        fault().await;
+        workload
+    }
 
-        self.all_ready().await;
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        stop.store(true, Ordering::SeqCst);
-        let acked = writer.await.unwrap();
-        assert!(!acked.is_empty());
+    async fn wait_more_acknowledged(&self) {
+        let before = self.writer.acked_count();
 
-        let read = read_partitions(&self.harness, &topic, PARTITIONS, acked.len()).await;
+        eventually(
+            "more writes to be acknowledged",
+            Duration::from_secs(180),
+            || async { self.writer.acked_count() >= before + 50 },
+        )
+        .await;
+    }
+
+    async fn finish(self) {
+        self.cluster.wait_ready().await;
+        self.wait_more_acknowledged().await;
+        let acked = self.writer.finish().await;
+
+        let read = read_partitions(&self.cluster.harness, &self.topic, PARTITIONS).await;
         assert_exactly_once(&acked, &read);
     }
 }
@@ -224,183 +414,139 @@ where
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-#[ignore]
-async fn a_paused_node_loses_no_acknowledged_write() {
-    let Some(cluster) = cluster_with(&["pause", "resume"], 2) else {
+async fn a_wal_taken_over_loses_no_acknowledged_write(
+    name: &str,
+    action: Action,
+    victims: &[usize],
+) {
+    let needs_nodes = victims.len() + 1;
+    let Some(cluster) = cluster_for(&[(action, nodes(victims))], needs_nodes) else {
         return;
     };
-    cluster.all_ready().await;
-    let epoch = cluster.epoch(2).await;
-    let healthy = cluster.epoch(1).await;
+    let workload = Workload::start(&cluster, name).await;
+    let healthy = cluster.except(victims);
+    let healthy_before = cluster.rows(&healthy).await;
+    let victims_before = cluster.rows(victims).await;
 
+    let fault = cluster.faults.inject(action, nodes(victims));
+    for (id, before) in victims.iter().zip(&victims_before) {
+        cluster.wait_taken_over(*id, *before).await;
+    }
+    workload.wait_more_acknowledged().await;
+    fault.undo();
+    for (id, before) in victims.iter().zip(&victims_before) {
+        cluster.wait_restarted(*id, *before).await;
+    }
+
+    workload.finish().await;
     cluster
-        .written_through("chaos-paused", async || {
-            cluster.fault("pause", &node(2));
-            cluster.fenced(2, epoch).await;
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            cluster.fault("resume", &node(2));
-        })
+        .assert_live_at_the_same_epoch(&healthy, &healthy_before)
         .await;
-
-    assert_eq!(cluster.seen(1).await, Some((healthy, false)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn a_killed_node_loses_no_acknowledged_write() {
-    let Some(cluster) = cluster_with(&["kill"], 2) else {
-        return;
-    };
-    cluster.all_ready().await;
-    let epoch = cluster.epoch(2).await;
-
-    cluster
-        .written_through("chaos-killed", async || {
-            cluster.fault("kill", &node(2));
-            cluster.restarted(2, epoch).await;
-        })
-        .await;
+async fn a_paused_node_loses_no_acknowledged_write() {
+    a_wal_taken_over_loses_no_acknowledged_write("chaos-paused", Action::Pause, &[2]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn a_powered_off_node_loses_no_acknowledged_write() {
-    let Some(cluster) = cluster_with(&["power-off", "power-on"], 2) else {
-        return;
-    };
-    cluster.all_ready().await;
-    let epoch = cluster.epoch(2).await;
-
-    cluster
-        .written_through("chaos-powered-off", async || {
-            cluster.fault("power-off", &node(2));
-            cluster.fenced(2, epoch).await;
-            cluster.fault("power-on", &node(2));
-        })
-        .await;
+    a_wal_taken_over_loses_no_acknowledged_write("chaos-powered-off", Action::PowerOff, &[2]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn a_node_cut_off_from_metadata_loses_no_acknowledged_write() {
-    let Some(cluster) = cluster_with(&["cut-metadata", "restore-metadata"], 2) else {
-        return;
-    };
-    cluster.all_ready().await;
-    let epoch = cluster.epoch(2).await;
-
-    cluster
-        .written_through("chaos-cut-off", async || {
-            cluster.fault("cut-metadata", &node(2));
-            cluster.fenced(2, epoch).await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            cluster.fault("restore-metadata", &node(2));
-        })
-        .await;
+    a_wal_taken_over_loses_no_acknowledged_write("chaos-cut-off", Action::CutMetadata, &[2]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn two_paused_nodes_lose_no_acknowledged_write() {
-    let Some(cluster) = cluster_with(&["pause", "resume"], 3) else {
+    a_wal_taken_over_loses_no_acknowledged_write("chaos-two-paused", Action::Pause, &[2, 3]).await;
+}
+
+async fn killed_nodes_lose_no_acknowledged_write(name: &str, victims: Option<&[usize]>) {
+    let Some(cluster) = cluster_for(&[(Action::Kill, nodes(&[1]))], 2) else {
         return;
     };
-    cluster.all_ready().await;
-    let epochs = [cluster.epoch(2).await, cluster.epoch(3).await];
+    let victims = victims.map_or_else(|| cluster.ids(), <[usize]>::to_vec);
+    let workload = Workload::start(&cluster, name).await;
+    let before = cluster.rows(&victims).await;
 
-    cluster
-        .written_through("chaos-two-paused", async || {
-            cluster.fault("pause", &node(2));
-            cluster.fault("pause", &node(3));
-            cluster.fenced(2, epochs[0]).await;
-            cluster.fenced(3, epochs[1]).await;
-            tokio::time::sleep(Duration::from_secs(3)).await;
-            cluster.fault("resume", &node(2));
-            cluster.fault("resume", &node(3));
-        })
-        .await;
+    cluster.faults.run(Action::Kill, &nodes(&victims));
+    for (id, before) in victims.iter().zip(&before) {
+        cluster.wait_restarted(*id, *before).await;
+    }
+
+    workload.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_killed_node_loses_no_acknowledged_write() {
+    killed_nodes_lose_no_acknowledged_write("chaos-killed", Some(&[2])).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn a_cluster_killed_at_once_loses_no_acknowledged_write() {
-    let Some(cluster) = cluster_with(&["kill"], 2) else {
+    killed_nodes_lose_no_acknowledged_write("chaos-cluster-killed", None).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_paused_lease_holder_does_not_fence_the_other_nodes() {
+    let Some(cluster) = cluster_for(&[(Action::Pause, nodes(&[1]))], 2) else {
         return;
     };
-    cluster.all_ready().await;
-    let mut epochs = Vec::new();
-    for id in cluster.nodes() {
-        epochs.push(cluster.epoch(id).await);
-    }
+    cluster.wait_ready().await;
+    let lease_holder = cluster.lease_holder().await;
+    let paused_before = cluster.row(lease_holder).await;
+    let others = cluster.except(&[lease_holder]);
+    let others_before = cluster.rows(&others).await;
+
+    let paused = cluster.faults.inject(Action::Pause, nodes(&[lease_holder]));
+    cluster.wait_fenced(lease_holder, paused_before).await;
+    paused.undo();
+    cluster.wait_restarted(lease_holder, paused_before).await;
 
     cluster
-        .written_through("chaos-cluster-killed", async || {
-            for id in cluster.nodes() {
-                cluster.fault("kill", &node(id));
-            }
-            for (id, epoch) in cluster.nodes().zip(&epochs) {
-                cluster.restarted(id, *epoch).await;
-            }
-        })
+        .assert_live_at_the_same_epoch(&others, &others_before)
         .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn a_paused_leader_does_not_fence_the_node_that_replaced_it() {
-    let Some(cluster) = cluster_with(&["pause", "resume"], 2) else {
+async fn a_metadata_outage_fences_nobody() {
+    let Some(cluster) = cluster_for(&[(Action::Pause, Target::Metadata)], 2) else {
         return;
     };
-    cluster.all_ready().await;
-    let leader = cluster.leader().await;
-    let survivor = cluster.other_than(leader);
-    let survivor_epoch = cluster.epoch(survivor).await;
+    cluster.wait_ready().await;
+    let ids = cluster.ids();
+    let before = cluster.rows(&ids).await;
 
-    cluster.fault("pause", &node(leader));
-    eventually(
-        "the paused leader to be fenced",
-        Duration::from_secs(90),
-        || async { cluster.seen(leader).await.is_some_and(|(_, fenced)| fenced) },
-    )
-    .await;
-    cluster.fault("resume", &node(leader));
+    let outage = cluster.faults.inject(Action::Pause, Target::Metadata);
+    tokio::time::sleep(node_timeout() * 3 / 2).await;
+    outage.undo();
+    tokio::time::sleep(node_timeout()).await;
 
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    assert_eq!(
-        cluster.row(survivor, survivor).await,
-        Some((survivor_epoch, false)),
-        "the node that took over must stay live"
-    );
-    assert!(cluster.ready(survivor).await);
-    cluster.all_ready().await;
+    cluster.assert_live_at_the_same_epoch(&ids, &before).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn a_metadata_outage_fences_nobody() {
-    let Some(cluster) = cluster_with(&["pause", "resume"], 2) else {
+async fn a_cluster_accepts_writes_after_a_metadata_outage() {
+    let Some(cluster) = cluster_for(&[(Action::Pause, Target::Metadata)], 2) else {
         return;
     };
-    cluster.all_ready().await;
-    let mut before = Vec::new();
-    for id in cluster.nodes() {
-        before.push(cluster.row(1, id).await);
-    }
+    cluster.wait_ready().await;
 
-    cluster.fault("pause", "metadata");
-    tokio::time::sleep(Duration::from_secs(15)).await;
-    cluster.fault("resume", "metadata");
-
-    tokio::time::sleep(Duration::from_secs(10)).await;
-    let mut after = Vec::new();
-    for id in cluster.nodes() {
-        after.push(cluster.row(1, id).await);
-    }
-    assert_eq!(
-        after, before,
-        "no node is fenced or restarted by the outage"
-    );
+    let outage = cluster.faults.inject(Action::Pause, Target::Metadata);
+    tokio::time::sleep(node_timeout() / 2).await;
+    outage.undo();
 
     let topic = unique("chaos-outage");
     cluster.harness.create_topic(&topic, PARTITIONS).await;
@@ -413,21 +559,22 @@ async fn a_metadata_outage_fences_nobody() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn a_stopped_node_hands_off_at_once() {
-    let Some(cluster) = cluster_with(&["stop", "start"], 2) else {
+async fn a_stopped_node_is_fenced_at_once() {
+    let Some(cluster) = cluster_for(&[(Action::Stop, nodes(&[2]))], 2) else {
         return;
     };
-    cluster.all_ready().await;
-    let epoch = cluster.epoch(2).await;
+    cluster.wait_ready().await;
+    let before = cluster.row(2).await;
 
-    cluster.fault("stop", &node(2));
-    let stopped = Instant::now();
-    cluster.fenced(2, epoch).await;
+    let stopped = cluster.faults.inject(Action::Stop, nodes(&[2]));
+    let since = Instant::now();
+    cluster.wait_fenced(2, before).await;
+    let elapsed = since.elapsed();
+    stopped.undo();
+    cluster.wait_restarted(2, before).await;
+
     assert!(
-        stopped.elapsed() < Duration::from_secs(2),
+        elapsed < Duration::from_secs(2),
         "a clean stop fences at once, not after the node timeout"
     );
-
-    cluster.fault("start", &node(2));
-    cluster.all_ready().await;
 }

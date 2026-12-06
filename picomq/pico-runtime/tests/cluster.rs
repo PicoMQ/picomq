@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use common::{
-    Harness, assert_exactly_once, first_admin, produce, read_partitions, run, token, unique,
-    wait_ready, write_continuously,
+    Harness, Writer, assert_exactly_once, first_admin, produce, read_partitions, run, token,
+    unique, wait_ready,
 };
 use picomq_client::pico::ProducerRef;
 use picomq_client::producer::{Producer, ProducerConfig};
@@ -677,7 +677,7 @@ async fn an_http_producer_survives_a_killed_owner_exactly_once() {
         "the writer kept going through the failover"
     );
 
-    let read = read_partitions(&survivor, &topic, 4, acked.len()).await;
+    let read = read_partitions(&survivor, &topic, 4).await;
     assert_exactly_once(&acked, &read);
 
     run(&start);
@@ -743,7 +743,7 @@ async fn survive_a_killed_coordinator_and_owner(kill: String) {
     );
 
     let stop = Arc::new(AtomicBool::new(false));
-    let writer = write_continuously(&survivor, &topic, Arc::clone(&stop));
+    let writer = Writer::start(&survivor, &topic);
     let reader = consume_continuously(&survivor, &group, &topic, Arc::clone(&stop));
     tokio::time::sleep(Duration::from_secs(3)).await;
 
@@ -760,14 +760,14 @@ async fn survive_a_killed_coordinator_and_owner(kill: String) {
     .await;
     tokio::time::sleep(Duration::from_secs(5)).await;
     stop.store(true, Ordering::SeqCst);
-    let acked = writer.await.unwrap();
+    let acked = writer.finish().await;
     let (consumer, seen) = reader.await.unwrap();
     assert!(
         acked.len() > 100,
         "the writer kept going through the failover"
     );
 
-    let read = read_partitions(&survivor, &topic, 4, acked.len()).await;
+    let read = read_partitions(&survivor, &topic, 4).await;
     assert_exactly_once(&acked, &read);
 
     let seen: BTreeSet<String> = seen.into_iter().collect();
@@ -815,8 +815,7 @@ async fn a_kafka_producer_is_deduplicated_across_a_transfer() {
     let from = leaders(&h, &topic)[&0];
     let to = 3 - from;
 
-    let stop = Arc::new(AtomicBool::new(false));
-    let writer = write_continuously(&h, &topic, Arc::clone(&stop));
+    let writer = Writer::start(&h, &topic);
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     let accepted = h
@@ -833,11 +832,10 @@ async fn a_kafka_producer_is_deduplicated_across_a_transfer() {
     })
     .await;
     tokio::time::sleep(Duration::from_secs(2)).await;
-    stop.store(true, Ordering::SeqCst);
-    let acked = writer.await.unwrap();
+    let acked = writer.finish().await;
     assert!(acked.len() > 50, "the writer kept going through the move");
 
-    let read = read_partitions(&h, &topic, 2, acked.len()).await;
+    let read = read_partitions(&h, &topic, 2).await;
     assert_exactly_once(&acked, &read);
 }
 

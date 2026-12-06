@@ -33,7 +33,53 @@ exec docker run --name ${container} --rm --network host \
   "$${devices[@]}" \
   ${image}
 START
-chmod +x /usr/local/bin/picomq-start
+
+cat > /usr/local/bin/picomq-fault <<'FAULT'
+#!/bin/bash
+set -euo pipefail
+
+cut_metadata() {
+  local url authority host port addresses address
+  url=$(sed -n 's/^PICO_META_URL=//p' /run/picomq.env)
+  authority=$${url#*://}
+  authority=$${authority#*@}
+  authority=$${authority%%[/?]*}
+  host=$${authority%%:*}
+  port=5432
+  if [ "$host" != "$authority" ]; then
+    port=$${authority##*:}
+  fi
+  addresses=$(getent ahostsv4 "$host" | awk '{print $1}' | sort -u)
+  [ -n "$addresses" ]
+
+  restore_metadata
+  iptables -N picomq-fault
+  for address in $addresses; do
+    iptables -A picomq-fault -d "$address" -p tcp --dport "$port" -j DROP
+  done
+  iptables -I OUTPUT -j picomq-fault
+}
+
+restore_metadata() {
+  if iptables -S picomq-fault >/dev/null 2>&1; then
+    iptables -D OUTPUT -j picomq-fault
+    iptables -F picomq-fault
+    iptables -X picomq-fault
+  fi
+}
+
+case "$1" in
+  pause) docker pause ${container} ;;
+  resume) docker unpause ${container} ;;
+  stop) systemctl stop picomq ;;
+  start) systemctl start picomq ;;
+  kill) docker kill --signal KILL ${container} ;;
+  cut-metadata) cut_metadata ;;
+  restore-metadata) restore_metadata ;;
+  *) exit 2 ;;
+esac
+FAULT
+chmod +x /usr/local/bin/picomq-start /usr/local/bin/picomq-fault
 
 cat > /etc/systemd/system/picomq.service <<'UNIT'
 [Unit]

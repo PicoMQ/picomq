@@ -11,10 +11,6 @@ mock_provider "aws" {
     values = { cidr_block = "10.42.0.0/16" }
   }
   override_data {
-    target = module.network.data.aws_subnet.existing_private
-    values = { availability_zone = "us-east-1a" }
-  }
-  override_data {
     target = module.compute.module.instances.data.aws_ec2_instance_type.this
     values = { supported_architectures = ["x86_64"] }
   }
@@ -125,27 +121,6 @@ run "two_block_wal_zones_share_volumes_only_inside_a_zone" {
       "5" = ["1", "3", "5"]
     }
     error_message = "expected a node to attach the volumes of its own zone only"
-  }
-}
-
-run "subnets_of_one_availability_zone_are_one_block_wal_zone" {
-  command = plan
-
-  variables {
-    vpc_id             = "vpc-0123456789abcdef0"
-    private_subnet_ids = ["subnet-1", "subnet-2", "subnet-3"]
-    launch_type        = "EC2"
-    wal                = "block"
-    node_count         = 3
-  }
-
-  assert {
-    condition     = output.zones == { "1" = "us-east-1a", "2" = "us-east-1a", "3" = "us-east-1a" }
-    error_message = "expected the zone of each subnet"
-  }
-  assert {
-    condition     = output.wal_attachments["1"] == ["1", "2", "3"]
-    error_message = "expected the nodes of one availability zone to share volumes"
   }
 }
 

@@ -101,4 +101,8 @@ resource "aws_instance" "this" {
   tags = {
     Name = each.value.name
   }
+
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }

@@ -1,82 +1,99 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-action="${1:?usage: faults.sh <action> <target>}"
-target="${2:?usage: faults.sh <action> <target>}"
-
-if [ "$action" = supports ]; then
-  case "$target" in
-    pause | resume | stop | start | kill | power-off | power-on | cut-metadata | restore-metadata) exit 0 ;;
-    *) exit 1 ;;
-  esac
-fi
-
-ids=()
-for pair in ${PICO_NODE_INSTANCES//,/ }; do
-  case "$target" in
-    metadata | "node-${pair%%=*}") ids+=("${pair#*=}") ;;
-  esac
-done
-if [ ${#ids[@]} -eq 0 ]; then
-  echo "faults.sh: PICO_NODE_INSTANCES has no instance for $target" >&2
+usage() {
+  echo "usage: faults.sh <action> <node-N>... | faults.sh <action> metadata | faults.sh supports <action> <node|metadata>" >&2
   exit 2
-fi
+}
 
-on_hosts() {
-  local command id status
-  command=$(aws ssm send-command --instance-ids "${ids[@]}" --document-name AWS-RunShellScript \
-    --parameters "$(python3 -c 'import json, sys; print(json.dumps({"commands": [sys.argv[1]]}))' "$1")" \
+on_nodes() {
+  local command id status deadline
+  command=$(aws ssm send-command --instance-ids "${instances[@]}" --document-name AWS-RunShellScript \
+    --timeout-seconds 60 --parameters "commands=[\"/usr/local/bin/picomq-fault $1\"]" \
     --query Command.CommandId --output text)
+  deadline=$((SECONDS + 120))
 
-  for id in "${ids[@]}"; do
+  for id in "${instances[@]}"; do
     while :; do
-      status=$(aws ssm get-command-invocation --command-id "$command" --instance-id "$id" \
-        --query Status --output text 2>/dev/null || echo Pending)
+      if ! status=$(aws ssm get-command-invocation --command-id "$command" --instance-id "$id" \
+        --query Status --output text 2>&1); then
+        case "$status" in
+          *InvocationDoesNotExist*) status=Pending ;;
+          *) echo "faults.sh: $status" >&2; exit 1 ;;
+        esac
+      fi
+
       case "$status" in
-        Pending | InProgress | Delayed) sleep 1 ;;
         Success) break ;;
-        *) echo "faults.sh: $action $target ended $status on $id" >&2; exit 1 ;;
+        Pending | InProgress | Delayed)
+          if [ "$SECONDS" -ge "$deadline" ]; then
+            echo "faults.sh: $1 did not finish on $id" >&2
+            exit 1
+          fi
+          sleep 1
+          ;;
+        *)
+          aws ssm get-command-invocation --command-id "$command" --instance-id "$id" \
+            --query StandardErrorContent --output text >&2
+          echo "faults.sh: $1 ended $status on $id" >&2
+          exit 1
+          ;;
       esac
     done
   done
 }
 
-power_off() {
-  aws ec2 stop-instances --force --instance-ids "${ids[@]}" >/dev/null
-  aws ec2 wait instance-stopped --instance-ids "${ids[@]}"
+node_pause() { on_nodes pause; }
+node_resume() { on_nodes resume; }
+node_stop() { on_nodes stop; }
+node_start() { on_nodes start; }
+node_kill() { on_nodes kill; }
+node_cut_metadata() { on_nodes cut-metadata; }
+node_restore_metadata() { on_nodes restore-metadata; }
+
+node_power_off() {
+  aws ec2 stop-instances --force --instance-ids "${instances[@]}" >/dev/null
+  aws ec2 wait instance-stopped --instance-ids "${instances[@]}"
 }
 
-power_on() {
-  aws ec2 start-instances --instance-ids "${ids[@]}" >/dev/null
-  aws ec2 wait instance-running --instance-ids "${ids[@]}"
+node_power_on() {
+  aws ec2 start-instances --instance-ids "${instances[@]}" >/dev/null
+  aws ec2 wait instance-running --instance-ids "${instances[@]}"
 }
 
-cut_metadata() {
-  cat <<'SCRIPT'
-host=$(sed -n 's|^PICO_META_URL=postgres://[^@]*@\([^:/]*\).*|\1|p' /run/picomq.env)
-for address in $(getent ahostsv4 "$host" | awk '{print $1}' | sort -u); do
-  iptables -I OUTPUT -d "$address" -p tcp --dport 5432 -m comment --comment picomq-metadata -j DROP
+metadata_pause() { on_nodes cut-metadata; }
+metadata_resume() { on_nodes restore-metadata; }
+
+handler() {
+  echo "${1}_${2//-/_}"
+}
+
+if [ "${1:-}" = supports ]; then
+  [ $# -eq 3 ] || usage
+  declare -F "$(handler "$3" "$2")" >/dev/null || exit 1
+  exit 0
+fi
+
+[ $# -ge 2 ] || usage
+action="$1"
+shift
+
+scope="${1%%-*}"
+instances=()
+for target in "$@"; do
+  [ "${target%%-*}" = "$scope" ] || usage
+  for pair in ${PICO_NODE_INSTANCES//,/ }; do
+    case "$target" in
+      metadata | "node-${pair%%=*}") instances+=("${pair#*=}") ;;
+    esac
+  done
 done
-SCRIPT
-}
+if [ ${#instances[@]} -eq 0 ]; then
+  echo "faults.sh: PICO_NODE_INSTANCES names no instance for $*" >&2
+  exit 2
+fi
 
-restore_metadata() {
-  cat <<'SCRIPT'
-iptables -S OUTPUT | grep -- '--comment picomq-metadata' | sed 's/^-A/-D/' | while read -r rule; do
-  iptables $rule
-done
-SCRIPT
-}
+fault="$(handler "$scope" "$action")"
+declare -F "$fault" >/dev/null || usage
 
-case "$action $target" in
-  "pause metadata" | "cut-metadata "*) on_hosts "$(cut_metadata)" ;;
-  "resume metadata" | "restore-metadata "*) on_hosts "$(restore_metadata)" ;;
-  "pause "*) on_hosts 'docker pause picomq' ;;
-  "resume "*) on_hosts 'docker unpause picomq' ;;
-  "stop "*) on_hosts 'systemctl stop picomq' ;;
-  "start "*) on_hosts 'systemctl start picomq' ;;
-  "kill "*) on_hosts 'docker kill --signal KILL picomq' ;;
-  "power-off "*) power_off ;;
-  "power-on "*) power_on ;;
-  *) echo "faults.sh: unknown action $action" >&2; exit 2 ;;
-esac
+"$fault"

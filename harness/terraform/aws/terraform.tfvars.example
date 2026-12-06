@@ -11,7 +11,6 @@ image = "ghcr.io/picomq/picomq:latest"
 node_count = 3
 
 # How many of the private subnets the nodes spread over, one after the other. Defaults to all of them.
-# Subnets of one availability zone are one zone.
 # zone_count = 1
 
 # Existing VPC. Omit vpc_id and private_subnet_ids to create a network with two private subnets.

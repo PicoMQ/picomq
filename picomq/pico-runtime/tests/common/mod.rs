@@ -256,63 +256,86 @@ pub async fn wait_ready(admin: &str) {
     }
 }
 
-/// Writes `0..` to `topic` until stopped, returning every acknowledged value.
-pub fn write_continuously(
-    harness: &Harness,
-    topic: &str,
+/// Writes `0..` to a topic until finished, and keeps every acknowledged value.
+pub struct Writer {
     stop: Arc<AtomicBool>,
-) -> tokio::task::JoinHandle<Vec<String>> {
-    let producer: FutureProducer = harness
-        .kafka()
-        .set("enable.idempotence", "true")
-        .set("acks", "all")
-        .set("message.timeout.ms", "120000")
-        .create()
-        .unwrap();
-    let topic = topic.to_owned();
-
-    tokio::spawn(async move {
-        let acked = Arc::new(Mutex::new(Vec::new()));
-        let mut inflight = tokio::task::JoinSet::new();
-        let mut value = 0u64;
-
-        while !stop.load(Ordering::SeqCst) {
-            let (producer, topic, acked) = (producer.clone(), topic.clone(), acked.clone());
-            let payload = value.to_string();
-            inflight.spawn(async move {
-                let record = FutureRecord::to(&topic).key(&payload).payload(&payload);
-                if producer
-                    .send(record, Duration::from_secs(120))
-                    .await
-                    .is_ok()
-                {
-                    acked.lock().unwrap().push(payload);
-                }
-            });
-            value += 1;
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-
-        while inflight.join_next().await.is_some() {}
-        Arc::try_unwrap(acked).unwrap().into_inner().unwrap()
-    })
+    acked: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
 }
 
-/// Every value in the first `partitions` of `topic`, read from the beginning.
-pub async fn read_partitions(
-    harness: &Harness,
-    topic: &str,
-    partitions: i32,
-    expected: usize,
-) -> Vec<String> {
+impl Writer {
+    pub fn start(harness: &Harness, topic: &str) -> Self {
+        let producer: FutureProducer = harness
+            .kafka()
+            .set("enable.idempotence", "true")
+            .set("acks", "all")
+            .set("message.timeout.ms", "120000")
+            .create()
+            .unwrap();
+        let topic = topic.to_owned();
+        let stop = Arc::new(AtomicBool::new(false));
+        let acked = Arc::new(Mutex::new(Vec::new()));
+
+        let task = tokio::spawn({
+            let (stop, acked) = (stop.clone(), acked.clone());
+            async move {
+                let mut inflight = tokio::task::JoinSet::new();
+                let mut value = 0u64;
+
+                while !stop.load(Ordering::SeqCst) {
+                    let (producer, topic, acked) = (producer.clone(), topic.clone(), acked.clone());
+                    let payload = value.to_string();
+                    inflight.spawn(async move {
+                        let record = FutureRecord::to(&topic).key(&payload).payload(&payload);
+                        if producer
+                            .send(record, Duration::from_secs(120))
+                            .await
+                            .is_ok()
+                        {
+                            acked.lock().unwrap().push(payload);
+                        }
+                    });
+                    value += 1;
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+
+                while inflight.join_next().await.is_some() {}
+            }
+        });
+
+        Self { stop, acked, task }
+    }
+
+    pub fn acked_count(&self) -> usize {
+        self.acked.lock().unwrap().len()
+    }
+
+    pub async fn finish(self) -> Vec<String> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.task.await.unwrap();
+
+        std::mem::take(&mut *self.acked.lock().unwrap())
+    }
+}
+
+/// Every value in the first `partitions` of `topic`, from the beginning to
+/// the end each partition has when the read starts.
+pub async fn read_partitions(harness: &Harness, topic: &str, partitions: i32) -> Vec<String> {
     let consumer: StreamConsumer = harness
         .kafka()
         .set("group.id", unique("reader"))
         .set("enable.auto.commit", "false")
         .create()
         .unwrap();
+    let mut ends = BTreeMap::new();
     let mut assignment = TopicPartitionList::new();
     for partition in 0..partitions {
+        let (_, end) = consumer
+            .fetch_watermarks(topic, partition, Duration::from_secs(20))
+            .unwrap();
+        if end > 0 {
+            ends.insert(partition, end);
+        }
         assignment
             .add_partition_offset(topic, partition, Offset::Beginning)
             .unwrap();
@@ -320,13 +343,15 @@ pub async fn read_partitions(
     consumer.assign(&assignment).unwrap();
 
     let mut values = Vec::new();
-    while values.len() < expected {
-        match tokio::time::timeout(Duration::from_secs(20), consumer.recv()).await {
-            Ok(message) => {
-                let message = message.unwrap();
-                values.push(String::from_utf8(message.payload().unwrap().to_vec()).unwrap());
-            }
-            Err(_) => break,
+    while !ends.is_empty() {
+        let message = tokio::time::timeout(Duration::from_secs(60), consumer.recv())
+            .await
+            .expect("a partition ended before its high watermark")
+            .unwrap();
+        values.push(String::from_utf8(message.payload().unwrap().to_vec()).unwrap());
+
+        if ends[&message.partition()] <= message.offset() + 1 {
+            ends.remove(&message.partition());
         }
     }
     values

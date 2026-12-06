@@ -1,31 +1,48 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-action="${1:?usage: faults.sh <action> <target>}"
-target="${2:?usage: faults.sh <action> <target>}"
-
-if [ "$action" = supports ]; then
-  case "$target" in
-    pause | resume | stop | start | kill) exit 0 ;;
-    *) exit 1 ;;
-  esac
-fi
-
-compose() {
-  docker compose -f "$(dirname "${BASH_SOURCE[0]}")/compose.cluster.yml" "$@"
+usage() {
+  echo "usage: faults.sh <action> <node-N>... | faults.sh <action> metadata | faults.sh supports <action> <node|metadata>" >&2
+  exit 2
 }
 
-case "$target" in
-  node-*) service="pico${target#node-}" ;;
-  metadata) service=postgres ;;
-  *) echo "faults.sh: unknown target $target" >&2; exit 2 ;;
-esac
+read -r -a compose <<<"${PICO_COMPOSE:?set PICO_COMPOSE to the docker compose command of the cluster}"
 
-case "$action" in
-  pause) compose pause "$service" ;;
-  resume) compose unpause "$service" ;;
-  stop) compose stop "$service" ;;
-  start) compose start "$service" ;;
-  kill) compose kill --signal KILL "$service" && compose start "$service" ;;
-  *) echo "faults.sh: the compose cluster cannot $action" >&2; exit 2 ;;
-esac
+node_pause() { "${compose[@]}" pause "$@"; }
+node_resume() { "${compose[@]}" unpause "$@"; }
+node_stop() { "${compose[@]}" stop "$@"; }
+node_start() { "${compose[@]}" start "$@"; }
+
+node_kill() {
+  "${compose[@]}" kill --signal KILL "$@"
+  "${compose[@]}" start "$@"
+}
+
+metadata_pause() { "${compose[@]}" pause postgres; }
+metadata_resume() { "${compose[@]}" unpause postgres; }
+
+handler() {
+  echo "${1}_${2//-/_}"
+}
+
+if [ "${1:-}" = supports ]; then
+  [ $# -eq 3 ] || usage
+  declare -F "$(handler "$3" "$2")" >/dev/null || exit 1
+  exit 0
+fi
+
+[ $# -ge 2 ] || usage
+action="$1"
+shift
+
+scope="${1%%-*}"
+services=()
+for target in "$@"; do
+  [ "${target%%-*}" = "$scope" ] || usage
+  services+=("pico${target#node-}")
+done
+
+fault="$(handler "$scope" "$action")"
+declare -F "$fault" >/dev/null || usage
+
+"$fault" "${services[@]}"
