@@ -1,5 +1,7 @@
 //! Fault injection against a running cluster. No acknowledged write may be
-//! lost or stored twice, and no healthy node may be fenced.
+//! lost or stored twice, and no healthy node may be fenced. A fenced node's
+//! object WAL is taken over, which closes its streams. A disk WAL is private
+//! to its node, so its streams wait for the node to return.
 
 mod common;
 
@@ -145,10 +147,36 @@ impl Drop for Fault {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+enum Wal {
+    Object,
+    Disk,
+}
+
+impl Wal {
+    fn named(name: &Value) -> Self {
+        match name.as_str() {
+            Some("object") => Self::Object,
+            Some("disk") => Self::Disk,
+            other => panic!("unknown WAL kind {other:?}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct Row {
     epoch: i64,
     fenced: bool,
     open_streams: u64,
+    wal: Wal,
+}
+
+impl Row {
+    fn open_streams_while_fenced(&self) -> u64 {
+        match self.wal {
+            Wal::Object => 0,
+            Wal::Disk => self.open_streams,
+        }
+    }
 }
 
 struct Cluster {
@@ -250,6 +278,7 @@ impl Cluster {
                 epoch: node["nodeEpoch"].as_i64().unwrap_or_default(),
                 fenced: node["fenced"] == true,
                 open_streams: node["openingCount"].as_u64().unwrap_or_default(),
+                wal: Wal::named(&node["walKind"]),
             })
         })
     }
@@ -265,6 +294,18 @@ impl Cluster {
 
     async fn row(&self, id: usize) -> Row {
         self.row_from(id, id).await.unwrap()
+    }
+
+    async fn row_seen_by_another(&self, id: usize) -> Row {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(row) = self.row_from_another(id).await {
+                return row;
+            }
+
+            assert!(Instant::now() < deadline, "no node answered for node {id}");
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
     }
 
     async fn rows(&self, ids: &[usize]) -> Vec<Row> {
@@ -311,19 +352,29 @@ impl Cluster {
         .await;
     }
 
-    async fn wait_taken_over(&self, id: usize, before: Row) {
+    async fn wait_fenced_holding(&self, id: usize, before: Row, open_streams: u64) {
         assert!(before.open_streams > 0, "node {id} holds no open stream");
 
         eventually(
-            &format!("the WAL of node {id} to be taken over"),
+            &format!("node {id} to be fenced holding {open_streams} open streams"),
             Duration::from_secs(180),
             || async {
                 self.row_from_another(id).await.is_some_and(|row| {
-                    row.epoch == before.epoch && row.fenced && row.open_streams == 0
+                    row.epoch == before.epoch && row.fenced && row.open_streams == open_streams
                 })
             },
         )
         .await;
+    }
+
+    async fn assert_fenced_holding(&self, id: usize, before: Row, open_streams: u64) {
+        let row = self.row_seen_by_another(id).await;
+
+        assert_eq!(
+            (row.epoch, row.fenced, row.open_streams),
+            (before.epoch, true, open_streams),
+            "node {id}"
+        );
     }
 
     async fn wait_restarted(&self, id: usize, before: Row) {
@@ -427,11 +478,7 @@ where
     }
 }
 
-async fn a_wal_taken_over_loses_no_acknowledged_write(
-    name: &str,
-    action: Action,
-    victims: &[usize],
-) {
+async fn a_fenced_node_loses_no_acknowledged_write(name: &str, action: Action, victims: &[usize]) {
     let needs_nodes = victims.len() + 1;
     let Some(cluster) = cluster_for(&[(action, nodes(victims))], needs_nodes) else {
         return;
@@ -443,9 +490,14 @@ async fn a_wal_taken_over_loses_no_acknowledged_write(
 
     let fault = cluster.faults.inject(action, nodes(victims));
     for (id, before) in victims.iter().zip(&victims_before) {
-        cluster.wait_taken_over(*id, *before).await;
+        let held = before.open_streams_while_fenced();
+        cluster.wait_fenced_holding(*id, *before, held).await;
     }
     workload.wait_more_acknowledged().await;
+    for (id, before) in victims.iter().zip(&victims_before) {
+        let held = before.open_streams_while_fenced();
+        cluster.assert_fenced_holding(*id, *before, held).await;
+    }
     fault.undo();
     for (id, before) in victims.iter().zip(&victims_before) {
         cluster.wait_restarted(*id, *before).await;
@@ -460,25 +512,25 @@ async fn a_wal_taken_over_loses_no_acknowledged_write(
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn a_paused_node_loses_no_acknowledged_write() {
-    a_wal_taken_over_loses_no_acknowledged_write("chaos-paused", Action::Pause, &[2]).await;
+    a_fenced_node_loses_no_acknowledged_write("chaos-paused", Action::Pause, &[2]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn a_powered_off_node_loses_no_acknowledged_write() {
-    a_wal_taken_over_loses_no_acknowledged_write("chaos-powered-off", Action::PowerOff, &[2]).await;
+    a_fenced_node_loses_no_acknowledged_write("chaos-powered-off", Action::PowerOff, &[2]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn a_node_cut_off_from_metadata_loses_no_acknowledged_write() {
-    a_wal_taken_over_loses_no_acknowledged_write("chaos-cut-off", Action::CutMetadata, &[2]).await;
+    a_fenced_node_loses_no_acknowledged_write("chaos-cut-off", Action::CutMetadata, &[2]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
 async fn two_paused_nodes_lose_no_acknowledged_write() {
-    a_wal_taken_over_loses_no_acknowledged_write("chaos-two-paused", Action::Pause, &[2, 3]).await;
+    a_fenced_node_loses_no_acknowledged_write("chaos-two-paused", Action::Pause, &[2, 3]).await;
 }
 
 async fn killed_nodes_lose_no_acknowledged_write(name: &str, victims: Option<&[usize]>) {
