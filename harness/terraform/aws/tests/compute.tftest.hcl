@@ -48,7 +48,7 @@ run "a_node_attaches_its_wal_volume" {
       kafka_advertise = "kafka.picomq.internal:${9091 + i}"
       subnet_id       = "subnet-1"
     } }
-    wal_volumes = { for i in range(1, 4) : tostring(i) => format("vol-%017d", i) }
+    wal_volume_ids = { for i in range(1, 4) : tostring(i) => format("vol-%017d", i) }
   }
 
   assert {
@@ -79,7 +79,7 @@ run "a_node_without_a_wal_volume_attaches_none" {
       kafka_advertise = "kafka.picomq.internal:${9091 + i}"
       subnet_id       = "subnet-1"
     } }
-    wal_volumes = {}
+    wal_volume_ids = {}
   }
 
   assert {

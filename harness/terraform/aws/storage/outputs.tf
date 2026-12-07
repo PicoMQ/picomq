@@ -3,14 +3,14 @@ output "bucket" {
 }
 
 output "postgres_address" {
-  value = one(aws_db_instance.meta[*].address)
+  value = one(aws_db_instance.postgres[*].address)
 }
 
 output "bootstrap_secret_arn" {
   value = aws_secretsmanager_secret.bootstrap.arn
 }
 
-output "wal_volumes" {
+output "wal_volume_ids" {
   value = { for key, volume in aws_ebs_volume.wal : key => volume.id }
 }
 

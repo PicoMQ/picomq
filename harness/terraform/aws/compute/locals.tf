@@ -7,7 +7,7 @@ locals {
 
   wal_path = "/dev/wal"
   wal_devices = {
-    for key, id in var.wal_volumes :
+    for key, id in var.wal_volume_ids :
     key => "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${replace(id, "-", "")}"
   }
 
@@ -24,7 +24,7 @@ locals {
         PICO_SHUTDOWN_DRAIN_SEC = "5"
         PICO_AUTH               = "required"
       },
-      contains(keys(var.wal_volumes), key) ? { PICO_WAL = "0@disk://${local.wal_path}" } : {},
+      contains(keys(var.wal_volume_ids), key) ? { PICO_WAL = "0@disk://${local.wal_path}" } : {},
       var.settings,
     )
   }

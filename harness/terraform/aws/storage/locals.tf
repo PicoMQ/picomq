@@ -5,7 +5,7 @@ locals {
   bucket_arn = "arn:aws:s3:::${local.bucket}"
 
   postgres_url = var.create_postgres ? join("", [
-    "postgres://${aws_db_instance.meta[0].username}:${random_password.postgres[0].result}",
-    "@${aws_db_instance.meta[0].address}:5432/${aws_db_instance.meta[0].db_name}",
+    "postgres://${aws_db_instance.postgres[0].username}:${random_password.postgres[0].result}",
+    "@${aws_db_instance.postgres[0].address}:5432/${aws_db_instance.postgres[0].db_name}",
   ]) : var.postgres_url
 }

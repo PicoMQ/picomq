@@ -1,8 +1,8 @@
-resource "aws_lb" "this" {
+resource "aws_lb" "http" {
   name               = var.project
   internal           = true
   load_balancer_type = "application"
-  security_groups    = [aws_security_group.alb.id]
+  security_groups    = [aws_security_group.http.id]
   subnets            = local.private_subnet_ids
 
   idle_timeout = 120
@@ -13,7 +13,7 @@ resource "aws_lb" "this" {
 }
 
 resource "aws_lb_listener" "http" {
-  load_balancer_arn = aws_lb.this.arn
+  load_balancer_arn = aws_lb.http.arn
   port              = 80
   protocol          = "HTTP"
 

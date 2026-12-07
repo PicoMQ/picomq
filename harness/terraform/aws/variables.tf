@@ -137,12 +137,12 @@ variable "postgres_url" {
   sensitive = true
 }
 
-variable "db_instance_class" {
+variable "postgres_instance_class" {
   type    = string
   default = "db.t4g.micro"
 }
 
-variable "db_multi_az" {
+variable "postgres_multi_az" {
   type    = bool
   default = true
 }
