@@ -725,6 +725,7 @@ async fn stale_transfer_completes_when_source_restarts() {
         http_address: "http://127.0.0.1:4001".into(),
         protocol_addresses: Default::default(),
         slots: 1,
+        ..Default::default()
     }))
     .await
     .unwrap();
@@ -3105,6 +3106,8 @@ async fn a_former_owners_late_stream_seq_is_rejected() {
     node2.close().await;
 }
 
+const LEASE: Duration = Duration::from_millis(300);
+
 struct DiskNodes {
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
@@ -3116,8 +3119,12 @@ impl DiskNodes {
     fn new() -> Self {
         let (sink, views) = LocalSink::new();
 
+        Self::over(Arc::new(sink), views)
+    }
+
+    fn over(sink: Arc<dyn CommandSink>, views: Arc<ViewPublisher>) -> Self {
         Self {
-            sink: Arc::new(sink),
+            sink,
             views,
             storage: Arc::new(MemoryObjectStorage::new(0)),
             disks: Disks::default(),
@@ -3135,6 +3142,7 @@ impl DiskNodes {
             http_address: format!("http://127.0.0.1:{}", 4000 + node_id),
             heartbeat_interval: Duration::from_millis(100),
             node_timeout: Duration::from_millis(500),
+            lease: LEASE,
             engine: s3stream::Config {
                 wal_upload_interval_ms: 3_600_000,
                 ..Default::default()
@@ -3307,4 +3315,189 @@ async fn a_node_with_no_open_streams_formats_a_disk_that_replaced_its_own() {
     assert!(restarted.is_ok());
 
     restarted.unwrap().close().await;
+}
+
+async fn append_one(node: &PicoNode, name: &str, partition: u32, value: &[u8]) {
+    node.topics()
+        .append(name, partition, append(&[value], "text/plain"))
+        .await
+        .unwrap();
+}
+
+struct ReleasedNode {
+    nodes: DiskNodes,
+    _lease: tokio::sync::watch::Sender<bool>,
+    failover: tokio::task::JoinHandle<()>,
+    survivor: PicoNode,
+    partition: u32,
+    early: ServiceError,
+    released: picomq_server::Released,
+}
+
+impl ReleasedNode {
+    async fn with_an_uploaded_record_and_a_tail_on_its_disk(name: &str) -> Self {
+        let nodes = DiskNodes::new();
+        let survivor = nodes.start(1).await.unwrap();
+        let lost = nodes.start(2).await.unwrap();
+        let (lease, leadership) = tokio::sync::watch::channel(true);
+        let failover = survivor.spawn_failover(leadership, Duration::from_millis(50));
+        create_partitioned(&survivor, name).await;
+        let topic = survivor.topics().get(name).await.unwrap().unwrap();
+        let partition = placements(&lost, &topic)
+            .iter()
+            .position(|(owner, _)| *owner == 2)
+            .expect("a partition placed on node 2") as u32;
+        let stream_id = stream_ids(&lost, &topic)[partition as usize];
+
+        append_one(&lost, name, partition, b"uploaded").await;
+        lost.service()
+            .release_for_transfer(stream_id)
+            .await
+            .unwrap();
+        append_one(&lost, name, partition, b"tail").await;
+        fence_itself(&lost).await;
+        nodes.crash(2);
+
+        let early = survivor.release(2).await.unwrap_err();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let released = loop {
+            match survivor.release(2).await {
+                Ok(released) => break released,
+                Err(refused) => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "never released: {refused}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        wait_for_view(&survivor.views(), "the released stream to move", |view| {
+            view.state.streams()[&stream_id].node_id == 1
+        })
+        .await;
+
+        Self {
+            nodes,
+            _lease: lease,
+            failover,
+            survivor,
+            partition,
+            early,
+            released,
+        }
+    }
+
+    async fn close(self) {
+        self.failover.abort();
+        self.survivor.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_release_is_refused_until_the_lease_has_run_out() {
+    let released = ReleasedNode::with_an_uploaded_record_and_a_tail_on_its_disk("/early").await;
+
+    assert_eq!(released.early.kind, ErrorKind::Conflict);
+    assert!(
+        released.early.message.contains("may still acknowledge"),
+        "{}",
+        released.early.message
+    );
+
+    released.close().await;
+}
+
+#[tokio::test]
+async fn a_released_nodes_stream_continues_elsewhere_from_what_was_uploaded() {
+    let released = ReleasedNode::with_an_uploaded_record_and_a_tail_on_its_disk("/released").await;
+    let (survivor, partition) = (&released.survivor, released.partition);
+
+    let kept = read_from(survivor, "/released", partition).await;
+    append_one(survivor, "/released", partition, b"after").await;
+    let continued = read_from(survivor, "/released", partition).await;
+
+    assert_eq!(released.released.closed_streams, 1);
+    assert_eq!(kept, ["uploaded"]);
+    assert_eq!(continued, ["uploaded", "after"]);
+
+    released.close().await;
+}
+
+#[tokio::test]
+async fn a_released_node_that_returns_drops_what_was_only_on_its_disk() {
+    let released = ReleasedNode::with_an_uploaded_record_and_a_tail_on_its_disk("/returned").await;
+    let (survivor, partition) = (&released.survivor, released.partition);
+    append_one(survivor, "/returned", partition, b"after").await;
+
+    let returned = released.nodes.start(2).await.unwrap();
+    let read = read_from(survivor, "/returned", partition).await;
+
+    assert_eq!(read, ["uploaded", "after"]);
+
+    returned.close().await;
+    released.close().await;
+}
+
+#[tokio::test]
+async fn a_disk_wal_node_cut_off_from_metadata_pauses_writes_until_a_heartbeat_lands() {
+    let (sink, views) = LocalSink::new();
+    let outage = Arc::new(Outage {
+        sink,
+        down: Default::default(),
+    });
+    let nodes = DiskNodes::over(outage.clone(), views);
+    let node = nodes.start(1).await.unwrap();
+    create_partitioned(&node, "/leased").await;
+    append_one(&node, "/leased", 0, b"before").await;
+
+    outage.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(LEASE * 2).await;
+    let paused = node
+        .topics()
+        .append("/leased", 0, append(&[b"paused"], "text/plain"))
+        .await
+        .unwrap_err();
+    outage.down.store(false, Ordering::SeqCst);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while node
+        .topics()
+        .append("/leased", 0, append(&[b"resumed"], "text/plain"))
+        .await
+        .is_err()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "never resumed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(paused.kind, ErrorKind::Unavailable);
+    assert!(paused.message.contains("lease"), "{}", paused.message);
+    assert_eq!(read_from(&node, "/leased", 0).await, ["before", "resumed"]);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_node_with_an_object_wal_keeps_acknowledging_through_a_metadata_outage() {
+    let (sink, views) = LocalSink::new();
+    let outage = Arc::new(Outage {
+        sink,
+        down: Default::default(),
+    });
+    let node = start_node(1, outage.clone(), views).await;
+    node.topics()
+        .create(create("/unleased", "text/plain"))
+        .await
+        .unwrap();
+    append_one(&node, "/unleased", 0, b"before").await;
+
+    outage.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(LEASE * 2).await;
+    let during = node
+        .topics()
+        .append("/unleased", 0, append(&[b"during"], "text/plain"))
+        .await;
+    outage.down.store(false, Ordering::SeqCst);
+
+    assert!(during.is_ok(), "{:?}", during.err());
+
+    node.close().await;
 }

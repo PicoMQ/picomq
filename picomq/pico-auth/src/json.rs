@@ -28,6 +28,7 @@ pub fn operation_name(op: Operation) -> &'static str {
         Operation::NodeRead => "node_read",
         Operation::TransferStream => "transfer_stream",
         Operation::UpdateNodeSlots => "update_node_slots",
+        Operation::ReleaseNode => "release_node",
     }
 }
 

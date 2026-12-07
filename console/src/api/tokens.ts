@@ -27,6 +27,7 @@ export const OPERATIONS = [
   'node_read',
   'transfer_stream',
   'update_node_slots',
+  'release_node',
 ] as const
 
 export type Operation = (typeof OPERATIONS)[number]

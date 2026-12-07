@@ -95,6 +95,12 @@ pub struct ServeArgs {
     #[arg(long, env = "PICO_NODE_TIMEOUT_SEC", default_value_t = 30)]
     node_timeout_sec: u64,
 
+    /// Seconds a node with a disk WAL keeps acknowledging writes without a
+    /// successful heartbeat. After that it pauses writes until one lands,
+    /// and only then can the node be released. Defaults to the node timeout
+    #[arg(long, env = "PICO_LEASE_SEC")]
+    lease_sec: Option<u64>,
+
     /// Consumer groups this node holds in memory at once. Groups without
     /// members are unloaded first.
     #[arg(long, env = "PICO_MAX_GROUPS", default_value_t = 10_000)]
@@ -260,6 +266,7 @@ impl ServeArgs {
             sse_max_duration: Duration::from_secs(self.sse_max_duration_sec),
             heartbeat_interval: Duration::from_secs(self.heartbeat_interval_sec),
             node_timeout: Duration::from_secs(self.node_timeout_sec),
+            lease: self.lease_sec.map(Duration::from_secs),
             max_groups: self.max_groups,
             max_chunk_size: self.max_chunk_size,
             max_request_size: self.max_request_size,

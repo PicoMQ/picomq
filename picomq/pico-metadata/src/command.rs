@@ -10,6 +10,8 @@
 //! versioned protocol change. Commands carry their own timestamps (`now_ms`).
 //! Must not read the clock.
 
+use std::time::Duration;
+
 use s3stream::{CommitStreamSetObjectRequest, CompactStreamObjectRequest, StreamMetadata};
 
 /// The registered node that proposes a command. Apply rejects a proposer
@@ -39,6 +41,9 @@ pub struct Registration {
     pub slots: u32,
     pub protocol_addresses: std::collections::BTreeMap<String, String>,
     pub wal: String,
+    /// How long the node keeps acknowledging writes without a successful
+    /// heartbeat. Zero when its acknowledgements need no lease.
+    pub lease: Duration,
 }
 
 /// A command in the replicated metadata log.
@@ -47,7 +52,8 @@ pub enum MetadataCommand {
     /// Registers a node and assigns its epoch: the requested epoch, or one
     /// past the stored epoch when that is not higher. The new epoch fences
     /// every earlier incarnation. An empty `http_address`,
-    /// `protocol_addresses` or `wal` keeps the stored value. A `wal`
+    /// `protocol_addresses` or `wal` keeps the stored value. The `lease` always
+    /// replaces the stored one. A `wal`
     /// other than the stored one is rejected while the node holds open
     /// streams, whose unrecovered records are in the stored one.
     RegisterNode(Registration),

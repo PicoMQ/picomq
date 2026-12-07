@@ -30,13 +30,14 @@ use crate::log::Log;
 use crate::overview::Overview;
 use crate::ownership::MetadataOwnershipService;
 use crate::page::Page;
+use crate::release::{Release, Released};
 use crate::service::S3StreamService;
 use crate::streams::Streams;
 use crate::takeover::{self, Takeover};
 use crate::topics::Topics;
 use crate::transfer::TransferWatcher;
 use crate::waiter::StreamWaiterRegistry;
-use crate::wal::Wal;
+use crate::wal::{Wal, WalKind};
 
 const DELETED_CLEANUP_TICK: Duration = Duration::from_secs(1);
 
@@ -59,6 +60,9 @@ pub struct NodeConfig {
     /// How long a node may go without a heartbeat before the cluster fences
     /// it.
     pub node_timeout: Duration,
+    /// How long this node keeps acknowledging writes from a disk WAL
+    /// without a successful heartbeat.
+    pub lease: Duration,
     pub max_groups: usize,
     pub engine: Config,
 }
@@ -85,6 +89,7 @@ impl Default for NodeConfig {
             cluster_id: "picomq".to_owned(),
             heartbeat_interval: Duration::from_secs(5),
             node_timeout: Duration::from_secs(30),
+            lease: Duration::from_secs(30),
             max_groups: crate::group::DEFAULT_MAX_GROUPS,
             engine: Config::default(),
         }
@@ -105,6 +110,8 @@ pub struct PicoNode {
     transfer_watcher: tokio::task::JoinHandle<()>,
     deleted_cleanup: tokio::task::JoinHandle<()>,
     liveness: tokio::task::JoinHandle<()>,
+    release: Arc<Release>,
+    release_watch: tokio::task::JoinHandle<()>,
     fenced: watch::Sender<bool>,
 }
 
@@ -129,6 +136,10 @@ impl PicoNode {
                 slots: config.slots,
                 protocol_addresses: config.protocol_addresses.clone(),
                 wal: wal.location(),
+                lease: match WalKind::of(&wal.location()) {
+                    WalKind::Disk => config.lease,
+                    WalKind::Object => Duration::ZERO,
+                },
             },
         )
         .await?;
@@ -143,6 +154,13 @@ impl PicoNode {
                 return Err(error);
             }
         };
+
+        let release = Arc::new(Release::new(
+            handle.proposer(),
+            views.clone(),
+            engine.clone(),
+        ));
+        let release_watch = release.spawn_watch(config.heartbeat_interval);
 
         let kv_client = handle.kv_client();
         let streams = Arc::new(Streams::new(
@@ -197,6 +215,8 @@ impl PicoNode {
             transfer_watcher,
             deleted_cleanup,
             liveness,
+            release,
+            release_watch,
             fenced,
         })
     }
@@ -423,6 +443,13 @@ impl PicoNode {
         tokio::spawn(takeover.run(leadership, tick))
     }
 
+    /// Ends a fenced disk WAL node's ownership once its lease has run out:
+    /// its open streams close at what object storage holds, and what was
+    /// only on its disk is given up.
+    pub async fn release(&self, node_id: i32) -> Result<Released, ServiceError> {
+        self.release.release(node_id).await
+    }
+
     pub fn fenced(&self) -> watch::Receiver<bool> {
         self.fenced.subscribe()
     }
@@ -449,6 +476,7 @@ impl PicoNode {
         self.transfer_watcher.abort();
         self.deleted_cleanup.abort();
         self.liveness.abort();
+        self.release_watch.abort();
         self.service.shutdown().await;
         self.engine.shutdown().await;
 

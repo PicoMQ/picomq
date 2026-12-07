@@ -212,6 +212,7 @@ fn operation_tag(op: Operation) -> u8 {
         Operation::DeleteGroup => 17,
         Operation::Consume => 18,
         Operation::DescribeGroup => 19,
+        Operation::ReleaseNode => 20,
     }
 }
 
@@ -235,6 +236,7 @@ fn operation_from_tag(tag: u8) -> Result<Operation, AuthError> {
         17 => Operation::DeleteGroup,
         18 => Operation::Consume,
         19 => Operation::DescribeGroup,
+        20 => Operation::ReleaseNode,
         _ => return Err(AuthError::Malformed),
     })
 }

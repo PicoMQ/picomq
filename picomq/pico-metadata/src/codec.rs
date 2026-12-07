@@ -2,6 +2,8 @@
 //! order. All integers are little-endian. Strings and blobs are
 //! u32-length-prefixed.
 
+use std::time::Duration;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use s3stream::{
     CommitStreamSetObjectRequest, CompactOperations, CompactStreamObjectRequest, ObjectStreamRange,
@@ -13,7 +15,9 @@ use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 /// Current command and result wire version. A layout change bumps it and
 /// keeps reading every earlier version, because a metadata log holds the
 /// commands of the releases that wrote it.
-pub const CODEC_VERSION: u8 = 0;
+pub const CODEC_VERSION: u8 = 1;
+
+const LEASE_VERSION: u8 = 1;
 
 /// Decode failures (corrupt entry, unknown version/type).
 #[derive(Debug, thiserror::Error)]
@@ -40,8 +44,8 @@ pub fn encode_command(command: &MetadataCommand) -> Bytes {
 /// and trailing bytes.
 pub fn decode_command(bytes: &[u8]) -> Result<MetadataCommand, CodecError> {
     let mut buf = bytes;
-    check_version(&mut buf)?;
-    let command = get_command_body(&mut buf)?;
+    let version = get_version(&mut buf)?;
+    let command = get_command_body(&mut buf, version)?;
     ensure_drained(buf)?;
     Ok(command)
 }
@@ -61,11 +65,11 @@ pub fn encode_batch(commands: &[MetadataCommand]) -> Bytes {
 /// Decode a command batch (a full log entry payload).
 pub fn decode_batch(bytes: &[u8]) -> Result<Vec<MetadataCommand>, CodecError> {
     let mut buf = bytes;
-    check_version(&mut buf)?;
+    let version = get_version(&mut buf)?;
     let count = get_u32(&mut buf)? as usize;
     let mut commands = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        commands.push(get_command_body(&mut buf)?);
+        commands.push(get_command_body(&mut buf, version)?);
     }
     ensure_drained(buf)?;
     Ok(commands)
@@ -113,7 +117,7 @@ pub fn encode_result(result: &MetadataResult) -> Bytes {
 /// Decode a result.
 pub fn decode_result(bytes: &[u8]) -> Result<MetadataResult, CodecError> {
     let mut buf = bytes;
-    check_version(&mut buf)?;
+    get_version(&mut buf)?;
     let tag = get_u8(&mut buf)?;
     let result = match tag {
         0 => MetadataResult::Unit,
@@ -173,6 +177,7 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
             slots,
             protocol_addresses,
             wal,
+            lease,
         }) => {
             buf.put_i32_le(*node_id);
             buf.put_i64_le(*node_epoch);
@@ -180,6 +185,7 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
             buf.put_u32_le(*slots);
             put_str_map(buf, protocol_addresses);
             put_str(buf, wal);
+            buf.put_u64_le(millis(*lease));
         }
         MetadataCommand::SetNodeSlots { node_id, slots, .. } => {
             buf.put_i32_le(*node_id);
@@ -303,7 +309,7 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
     }
 }
 
-fn get_command_body(buf: &mut &[u8]) -> Result<MetadataCommand, CodecError> {
+fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, CodecError> {
     let type_code = get_u8(buf)?;
     if type_code == 10 {
         return Ok(MetadataCommand::RegisterNode(Registration {
@@ -313,6 +319,11 @@ fn get_command_body(buf: &mut &[u8]) -> Result<MetadataCommand, CodecError> {
             slots: get_u32(buf)?,
             protocol_addresses: get_str_map(buf)?,
             wal: get_str(buf)?,
+            lease: if version >= LEASE_VERSION {
+                Duration::from_millis(get_u64(buf)?)
+            } else {
+                Duration::ZERO
+            },
         }));
     }
 
@@ -579,12 +590,16 @@ fn get_compact_request(buf: &mut &[u8]) -> Result<CompactStreamObjectRequest, Co
 
 // Primitive helpers: every read is bounds-checked, truncation is an error.
 
-fn check_version(buf: &mut &[u8]) -> Result<(), CodecError> {
+fn get_version(buf: &mut &[u8]) -> Result<u8, CodecError> {
     let version = get_u8(buf)?;
-    if version != CODEC_VERSION {
+    if version > CODEC_VERSION {
         return Err(CodecError::UnsupportedVersion(version));
     }
-    Ok(())
+    Ok(version)
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn ensure_drained(buf: &[u8]) -> Result<(), CodecError> {
@@ -773,6 +788,7 @@ mod tests {
                     "kafka".to_owned(),
                     "127.0.0.1:9092".to_owned(),
                 )]),
+                lease: Duration::from_secs(30),
             }),
             MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
@@ -781,6 +797,7 @@ mod tests {
                 http_address: "".into(),
                 slots: 1,
                 protocol_addresses: Default::default(),
+                ..Default::default()
             }),
             MetadataCommand::PlaceStream {
                 proposer: Proposer::new(1, 10),
@@ -908,7 +925,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_written_by_0_1_3_decodes() {
+    fn a_batch_written_by_0_1_3_decodes_with_no_lease() {
         let written = hex::decode("00020000000a010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c0a02000000140000000000000000000000010000000000000000000000").unwrap();
 
         let commands = decode_batch(&written).unwrap();
@@ -926,6 +943,7 @@ mod tests {
                         "kafka.picomq.internal:9092".to_owned(),
                     )]),
                     wal: "-1@s3://bucket/wal".into(),
+                    ..Default::default()
                 }),
                 MetadataCommand::RegisterNode(Registration {
                     node_id: 2,
@@ -935,6 +953,12 @@ mod tests {
                 }),
             ]
         );
+    }
+
+    #[test]
+    fn a_command_is_written_at_the_current_version() {
+        assert_eq!(encode_command(&all_commands()[0])[0], CODEC_VERSION);
+        assert_eq!(encode_batch(&all_commands())[0], CODEC_VERSION);
     }
 
     #[test]
@@ -1023,10 +1047,11 @@ mod tests {
                 "[a-z/]{0,32}",
                 1u32..8,
                 proptest::collection::btree_map("[a-z]{1,8}", "[a-z:]{0,16}", 0..3),
-                "[a-z0-9@:/]{0,24}"
+                "[a-z0-9@:/]{0,24}",
+                any::<u32>()
             )
                 .prop_map(
-                    |(node_id, node_epoch, http_address, slots, protocol_addresses, wal)| {
+                    |(node_id, node_epoch, http_address, slots, protocol_addresses, wal, lease)| {
                         MetadataCommand::RegisterNode(Registration {
                             wal,
                             node_id,
@@ -1034,6 +1059,7 @@ mod tests {
                             http_address,
                             slots,
                             protocol_addresses,
+                            lease: Duration::from_millis(u64::from(lease)),
                         })
                     }
                 ),

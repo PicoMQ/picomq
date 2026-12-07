@@ -269,6 +269,7 @@ impl S3StreamService {
     }
 
     pub async fn begin_append(&self, log: &Log) -> Result<Append<'_>, ServiceError> {
+        self.check_lease()?;
         let key = log.key();
         let gate = self.gate_of(&key);
         let op = gate.op.clone().lock_owned().await;
@@ -305,6 +306,7 @@ impl S3StreamService {
         log: &Log,
         payload: Bytes,
     ) -> Result<SubmittedBatchAppend, ServiceError> {
+        self.check_lease()?;
         let headers = parse_batches(&payload)?;
         let producer = headers[0].producer;
         let record_count = headers
@@ -411,6 +413,7 @@ impl S3StreamService {
         }
         self.forget_sessions(submitted.stream_id, &submitted.expired)
             .await;
+        self.check_lease()?;
 
         Ok(AppendBatchResult {
             base_offset: submitted.base_offset,
@@ -715,6 +718,19 @@ impl S3StreamService {
         self.stop_live_reads();
         self.streams.shutdown().await;
         self.producers.lock().unwrap().clear();
+    }
+
+    fn check_lease(&self) -> Result<(), ServiceError> {
+        if self.streams.node().holds_lease() {
+            return Ok(());
+        }
+
+        Err(ServiceError::with_message(
+            ErrorKind::Unavailable,
+            None,
+            false,
+            "this node has not reached the cluster for longer than its lease, so it acknowledges no write",
+        ))
     }
 
     fn gate_of(&self, key: &str) -> Arc<Gate> {
@@ -1086,6 +1102,7 @@ impl Append<'_> {
             tracing::warn!(%error, log = %key, "producer checkpoint not written, replay covers it");
         }
         service.forget_sessions(stream_id, &expired).await;
+        service.check_lease()?;
 
         Ok(Committed {
             next_offset,

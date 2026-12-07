@@ -20,6 +20,7 @@ pub(crate) fn routes() -> Router<AdminState> {
         .route("/metrics", get(metrics))
         .route("/admin/nodes", get(nodes))
         .route("/admin/nodes/{id}", get(node).post(update_node))
+        .route("/admin/nodes/{id}/release", post(release_node))
         .route("/admin/nodes/{id}/metrics", get(node_metrics))
         .route("/admin/nodes/{id}/offsets", post(offsets::owned_offsets))
 }
@@ -183,6 +184,38 @@ async fn update_node(
     }
 }
 
+/// Ends a fenced disk WAL node's ownership. What was only on its disk is
+/// given up.
+async fn release_node(
+    State(state): State<AdminState>,
+    Path(id): Path<i32>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = gate(
+        state.authorizer.as_deref(),
+        &headers,
+        Operation::ReleaseNode,
+        None,
+    )
+    .await
+    {
+        return *response;
+    }
+
+    match state.node.release(id).await {
+        Ok(released) => (
+            StatusCode::OK,
+            Json(json!({
+                "nodeId": released.node_id,
+                "nodeEpoch": released.node_epoch,
+                "closedStreams": released.closed_streams,
+            })),
+        )
+            .into_response(),
+        Err(error) => service_error(error),
+    }
+}
+
 fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
     json!({
         "nodeId": node.node_id,
@@ -198,5 +231,10 @@ fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
         "placedCount": state.placed_count(node.node_id),
         "fenced": node.fenced,
         "walKind": WalKind::of(&node.wal).name(),
+        "leaseMs": if node.lease.is_zero() {
+            Value::Null
+        } else {
+            json!(u64::try_from(node.lease.as_millis()).unwrap_or(u64::MAX))
+        },
     })
 }

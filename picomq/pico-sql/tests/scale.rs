@@ -43,6 +43,7 @@ async fn run_gate(total: u64) {
         http_address: String::new(),
         slots: 1,
         protocol_addresses: Default::default(),
+        ..Default::default()
     }))
     .await
     .unwrap();

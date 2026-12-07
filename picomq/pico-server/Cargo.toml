@@ -12,6 +12,7 @@ testing = []
 
 [dependencies]
 s3stream = { workspace = true }
+s3stream-wal = { workspace = true }
 picomq-metadata = { workspace = true }
 picomq-common = { workspace = true }
 picomq-auth = { workspace = true }
@@ -32,7 +33,6 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 picomq-server = { path = ".", features = ["testing"] }
-s3stream-wal = { workspace = true }
 picomq-sql = { workspace = true }
 tempfile = { workspace = true }
 

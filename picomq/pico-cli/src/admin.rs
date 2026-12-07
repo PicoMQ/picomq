@@ -70,6 +70,15 @@ pub enum AdminCommand {
         #[arg(long)]
         slots: u32,
     },
+    /// End a fenced disk WAL node's ownership, so its partitions continue
+    /// on other nodes. Writes that node acknowledged and had not uploaded
+    /// are lost. Refused until the node's lease has run out.
+    Release {
+        node: i32,
+        /// Confirms that the writes still only on that node's disk may be lost.
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
@@ -120,7 +129,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             }
             for node in &nodes {
                 println!(
-                    "node={} epoch={} address={} slots={} open={} closed={} fenced={} wal_kind={}{}",
+                    "node={} epoch={} address={} slots={} open={} closed={} fenced={} wal_kind={} lease_ms={}{}",
                     node["nodeId"],
                     node["nodeEpoch"],
                     node["advertisedAddress"].as_str().unwrap_or("-"),
@@ -129,6 +138,9 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                     node["placedCount"],
                     node["fenced"],
                     node["walKind"].as_str().unwrap_or("-"),
+                    node["leaseMs"]
+                        .as_u64()
+                        .map_or("-".to_owned(), |lease| lease.to_string()),
                     if node["local"] == Value::Bool(true) {
                         " (this node)"
                     } else {
@@ -215,6 +227,24 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                 )
                 .await?;
             note(format!("node={} slots={}", body["nodeId"], body["slots"]));
+            if args.json {
+                return print_json(&body);
+            }
+        }
+        AdminCommand::Release { node, yes } => {
+            if !yes {
+                return Err(format!(
+                    "releasing node {node} gives up the writes it acknowledged and had not uploaded. Pass --yes to go ahead"
+                ));
+            }
+
+            let body = api
+                .post(&format!("/admin/nodes/{node}/release"), &Value::Null)
+                .await?;
+            note(format!(
+                "node={} epoch={} closed_streams={}",
+                body["nodeId"], body["nodeEpoch"], body["closedStreams"]
+            ));
             if args.json {
                 return print_json(&body);
             }

@@ -322,6 +322,7 @@ mod tests {
                             std::collections::BTreeMap::from([("kafka".to_owned(), address)])
                         })
                         .unwrap_or_default(),
+                    ..Default::default()
                 }),
             )
             .unwrap();

@@ -862,6 +862,7 @@ async fn transfers_list_the_partitions_and_group_logs_in_flight() {
             slots: 1,
             protocol_addresses: BTreeMap::new(),
             wal: String::new(),
+            ..Default::default()
         }))
         .await
         .unwrap();

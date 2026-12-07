@@ -4,7 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -15,6 +15,7 @@ use s3stream::{
 
 use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 use crate::error::MetadataError;
+use crate::lease::Lease;
 use crate::sink::{CommandSink, Proposed};
 use crate::view::ViewPublisher;
 
@@ -30,6 +31,7 @@ pub struct MetadataNodeHandle {
     node_epoch: i64,
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
+    lease: Arc<Lease>,
 }
 
 impl MetadataNodeHandle {
@@ -40,6 +42,7 @@ impl MetadataNodeHandle {
         registration: Registration,
     ) -> Result<Self, MetadataError> {
         let node_id = registration.node_id;
+        let lease = Lease::new(registration.lease, Instant::now());
         let proposed = sink
             .propose(MetadataCommand::RegisterNode(registration))
             .await?;
@@ -50,6 +53,7 @@ impl MetadataNodeHandle {
                 node_epoch: epoch as i64,
                 sink,
                 views,
+                lease: Arc::new(lease),
             }),
             other => Err(MetadataError::Unexpected {
                 message: format!("unexpected register result {other:?}"),
@@ -143,13 +147,25 @@ impl MetadataNodeHandle {
         Ok(())
     }
 
+    /// A heartbeat that lands renews the lease from the moment it was sent.
     pub async fn heartbeat(&self) -> Result<(), MetadataError> {
+        let sent = Instant::now();
         self.sink
             .propose(MetadataCommand::Heartbeat {
                 proposer: self.proposer(),
             })
             .await?;
+        self.lease.renew(sent);
+
         Ok(())
+    }
+
+    pub fn holds_lease(&self) -> bool {
+        self.lease.held(Instant::now())
+    }
+
+    pub fn lease(&self) -> Duration {
+        self.lease.duration()
     }
 
     /// A node that moved on is not fenced, and that is success.

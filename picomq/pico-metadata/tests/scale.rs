@@ -27,6 +27,7 @@ fn build(total: u64, open_every: u64) -> MetadataState {
                 http_address: String::new(),
                 slots: 1,
                 protocol_addresses: Default::default(),
+                ..Default::default()
             }),
         )
         .unwrap();

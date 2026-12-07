@@ -140,6 +140,7 @@ fn register_node(
         slots,
         protocol_addresses,
         wal,
+        lease,
     } = registration.clone();
     let stored = state.nodes.get(&node_id).cloned();
     let stored = stored.as_ref();
@@ -163,6 +164,7 @@ fn register_node(
                 stored.map(|node| &node.protocol_addresses),
             ),
             wal,
+            lease,
             heartbeats: stored.map_or(0, |node| node.heartbeats),
             fenced: false,
         },
@@ -1207,6 +1209,7 @@ mod tests {
                 http_address: String::new(),
                 slots,
                 protocol_addresses: Default::default(),
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -1351,6 +1354,7 @@ mod tests {
                 http_address: String::new(),
                 slots: 1,
                 protocol_addresses: Default::default(),
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -1387,6 +1391,7 @@ mod tests {
                 http_address: "http://n1:9090".into(),
                 slots: 1,
                 protocol_addresses: addrs(&[("kafka", "n1:9092")]),
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -1411,6 +1416,7 @@ mod tests {
                 http_address: String::new(),
                 slots: 2,
                 protocol_addresses: Default::default(),
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -1431,6 +1437,7 @@ mod tests {
                 http_address: String::new(),
                 slots: 2,
                 protocol_addresses: addrs(&[("kafka", "n1:19092")]),
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -2528,6 +2535,7 @@ mod tests {
                         slots: 1,
                         protocol_addresses: Default::default(),
                         wal: String::new(),
+                        ..Default::default()
                     })
                 }),
                 node.clone().prop_map(|(n, e)| MetadataCommand::Heartbeat {
@@ -2855,6 +2863,7 @@ mod tests {
                 http_address: String::new(),
                 slots: 1,
                 protocol_addresses: Default::default(),
+                ..Default::default()
             }),
         )
         .unwrap();
@@ -2912,6 +2921,29 @@ mod tests {
         registered(&mut state, WAL_TWO).unwrap();
 
         assert_eq!(state.nodes[&NODE_1].wal, WAL_TWO);
+    }
+
+    #[test]
+    fn a_registration_replaces_the_stored_lease() {
+        let mut state = MetadataState::new();
+        let leased = Registration {
+            node_id: NODE_1,
+            node_epoch: EPOCH_1,
+            slots: 1,
+            lease: std::time::Duration::from_secs(30),
+            ..Default::default()
+        };
+        let unleased = Registration {
+            lease: std::time::Duration::ZERO,
+            ..leased.clone()
+        };
+
+        apply(&mut state, &MetadataCommand::RegisterNode(leased)).unwrap();
+        let announced = state.nodes[&NODE_1].lease;
+        apply(&mut state, &MetadataCommand::RegisterNode(unleased)).unwrap();
+
+        assert_eq!(announced, std::time::Duration::from_secs(30));
+        assert_eq!(state.nodes[&NODE_1].lease, std::time::Duration::ZERO);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! A node's access to write-ahead logs: its own, opened at its registered
-//! epoch, and a fenced node's object WAL, opened to recover it.
+//! epoch, and a fenced node's, opened to recover it. A disk WAL is private
+//! to its node, so what another node recovers from it is nothing.
 
 mod disk;
 mod object;
@@ -10,6 +11,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use picomq_metadata::Proposer;
 use s3stream::{Error as StreamError, FailoverRequest, IdUri, WriteAheadLogTrait};
+use s3stream_wal::memory::MemoryWriteAheadLog;
 
 pub use disk::DiskWal;
 pub use object::ObjectWal;
@@ -59,9 +61,9 @@ pub(crate) async fn take_over(
 ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
     match WalKind::of(&request.wal_config) {
         WalKind::Object => local.take_over(request).await,
-        WalKind::Disk => Err(StreamError::Unexpected(format!(
-            "the disk WAL of node {} is recovered only by that node",
-            request.node_id
+        WalKind::Disk => Ok(Arc::new(MemoryWriteAheadLog::new(
+            request.node_id,
+            request.node_epoch,
         ))),
     }
 }
@@ -124,17 +126,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_disk_wal_is_not_taken_over() {
+    async fn a_disk_wal_is_taken_over_as_an_empty_log_of_its_node() {
+        use futures::StreamExt;
+
         let disks = Disks::default();
         let local = DiskWal::new(CLUSTER, &location(1), disks.host(1));
-        let request = takeover_request(Proposer::new(2, 1), &location(2));
+        let request = takeover_request(Proposer::new(2, 7), &location(2));
 
-        let refused = take_over(&local, &request).await.err().unwrap();
+        let taken = take_over(&local, &request).await.unwrap();
+        let started = taken.start().await;
+        let recovered = taken.recover().count().await;
 
-        assert!(
-            refused.to_string().contains("only by that node"),
-            "{refused}"
-        );
+        assert!(started.is_ok());
+        assert_eq!(recovered, 0);
+        assert_eq!((taken.metadata().node_id, taken.metadata().epoch), (2, 7));
     }
 
     #[tokio::test]

@@ -24,6 +24,7 @@ pub enum Operation {
     NodeRead,
     TransferStream,
     UpdateNodeSlots,
+    ReleaseNode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +35,7 @@ pub enum Resource {
 }
 
 impl Operation {
-    pub const ALL: [Operation; 18] = [
+    pub const ALL: [Operation; 19] = [
         Operation::Read,
         Operation::Head,
         Operation::List,
@@ -53,6 +54,7 @@ impl Operation {
         Operation::NodeRead,
         Operation::TransferStream,
         Operation::UpdateNodeSlots,
+        Operation::ReleaseNode,
     ];
 
     pub fn resource(self) -> Option<Resource> {
@@ -67,9 +69,11 @@ impl Operation {
             | Self::Delete => Some(Resource::Stream),
             Self::IssueToken | Self::RevokeToken | Self::ListTokens => Some(Resource::Token),
             Self::Consume | Self::DescribeGroup | Self::DeleteGroup => Some(Resource::Group),
-            Self::ClusterRead | Self::NodeRead | Self::TransferStream | Self::UpdateNodeSlots => {
-                None
-            }
+            Self::ClusterRead
+            | Self::NodeRead
+            | Self::TransferStream
+            | Self::UpdateNodeSlots
+            | Self::ReleaseNode => None,
         }
     }
 
@@ -86,6 +90,7 @@ impl Operation {
                 | Self::DeleteGroup
                 | Self::TransferStream
                 | Self::UpdateNodeSlots
+                | Self::ReleaseNode
         )
     }
 

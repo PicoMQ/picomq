@@ -8,6 +8,7 @@ pub mod apply;
 pub mod codec;
 pub mod command;
 pub mod error;
+pub mod lease;
 pub mod lifecycle;
 pub mod manager;
 pub mod query;
@@ -19,6 +20,7 @@ pub mod view;
 pub use apply::apply;
 pub use command::{MetadataCommand, MetadataResult, Proposer, Registration};
 pub use error::MetadataError;
+pub use lease::Lease;
 pub use lifecycle::{MetadataLifecycle, ObjectCleaner};
 pub use manager::{
     MetadataKvClient, MetadataNodeHandle, MetadataObjectManager, MetadataStreamManager,

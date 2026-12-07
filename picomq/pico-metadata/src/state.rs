@@ -2,6 +2,7 @@
 //! indexes that make every query O(what it touches).
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use bytes::Bytes;
 use imbl::OrdMap;
@@ -52,6 +53,9 @@ pub struct NodeRow {
     /// protocol name (e.g. `"kafka"`).
     pub protocol_addresses: BTreeMap<String, String>,
     pub wal: String,
+    /// What the node announced: how long it keeps acknowledging writes
+    /// without a successful heartbeat. Zero when it needs no lease.
+    pub lease: Duration,
     pub heartbeats: u64,
     pub fenced: bool,
 }
