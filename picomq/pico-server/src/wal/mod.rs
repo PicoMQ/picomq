@@ -5,6 +5,7 @@ mod disk;
 mod object;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use picomq_metadata::Proposer;
@@ -31,6 +32,13 @@ impl WalKind {
         match self {
             Self::Object => "object",
             Self::Disk => "disk",
+        }
+    }
+
+    pub fn upload_interval(self) -> Duration {
+        match self {
+            Self::Object => Duration::ZERO,
+            Self::Disk => Duration::from_secs(10),
         }
     }
 }
@@ -97,6 +105,12 @@ mod tests {
         assert_eq!(WalKind::of("2@s3://bucket/wal"), WalKind::Object);
         assert_eq!(WalKind::of("-3@file://./objects"), WalKind::Object);
         assert_eq!(WalKind::of(""), WalKind::Object);
+    }
+
+    #[test]
+    fn only_a_disk_wal_is_uploaded_on_a_timer() {
+        assert_eq!(WalKind::Disk.upload_interval(), Duration::from_secs(10));
+        assert_eq!(WalKind::Object.upload_interval(), Duration::ZERO);
     }
 
     #[test]

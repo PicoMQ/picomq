@@ -132,6 +132,8 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         node_epoch: u64::try_from(config.node_epoch).unwrap_or_default(),
         data_buckets: vec![storage_uri],
         wal_config: config.wal_uri(),
+        wal_upload_interval_ms: u64::try_from(config.wal_upload_interval().as_millis())
+            .unwrap_or(u64::MAX),
         ..config.engine.clone()
     };
     let forward = forward(config.tls_ca_certificate.as_deref())?;
