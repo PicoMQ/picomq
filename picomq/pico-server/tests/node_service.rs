@@ -3077,3 +3077,85 @@ async fn a_former_owners_late_stream_seq_is_rejected() {
     node1.close().await;
     node2.close().await;
 }
+
+async fn node_with_a_slow_wal() -> Arc<PicoNode> {
+    let (sink, views) = LocalSink::new();
+    let engine = s3stream::Config {
+        wal_config: "0@s3://wal?batchInterval=2000".into(),
+        ..Default::default()
+    };
+
+    Arc::new(start_engine(1, Arc::new(sink), views, engine).await)
+}
+
+#[tokio::test]
+async fn an_http_retry_is_acknowledged_only_once_the_first_copy_is_durable() {
+    use picomq_server::types::Producer;
+
+    let node = node_with_a_slow_wal().await;
+    let send = || AppendCommand {
+        producer: Some(Producer::new("p", 0, 0).unwrap()),
+        ..append(&[b"one"], "text/plain")
+    };
+    node.topics()
+        .create(create("/retried", "text/plain"))
+        .await
+        .unwrap();
+    node.topics()
+        .append("/retried", 0, append(&[b"zero"], "text/plain"))
+        .await
+        .unwrap();
+
+    let first = tokio::spawn({
+        let (node, command) = (node.clone(), send());
+        async move { node.topics().append("/retried", 0, command).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let retry = node.topics().append("/retried", 0, send()).await.unwrap();
+    let first_was_durable = first.is_finished();
+    first.await.unwrap().unwrap();
+
+    assert!(!retry.applied);
+    assert!(
+        first_was_durable,
+        "the retry was acknowledged while the first copy was still being written"
+    );
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_kafka_retry_is_acknowledged_only_once_the_first_copy_is_durable() {
+    let node = node_with_a_slow_wal().await;
+    let batch = || kafka_batch(Some((42, 0, 0)), &[b"one"]);
+    node.topics()
+        .create(create("/topics/retried", "application/octet-stream"))
+        .await
+        .unwrap();
+    produce(
+        &node.topics(),
+        "/topics/retried",
+        kafka_batch(None, &[b"zero"]),
+    )
+    .await
+    .unwrap();
+
+    let first = tokio::spawn({
+        let (topics, payload) = (node.topics(), batch());
+        async move { produce(&topics, "/topics/retried", payload).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let retry = produce(&node.topics(), "/topics/retried", batch())
+        .await
+        .unwrap();
+    let first_was_durable = first.is_finished();
+    first.await.unwrap().unwrap();
+
+    assert!(retry.duplicate);
+    assert!(
+        first_was_durable,
+        "the retry was acknowledged while the first copy was still being written"
+    );
+
+    node.close().await;
+}
