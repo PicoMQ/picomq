@@ -23,14 +23,14 @@ async fn start_node(
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
 ) -> PicoNode {
-    start_engine(node_id, sink, views, s3stream::Config::default()).await
+    start_with(node_id, sink, views, NodeConfig::default()).await
 }
 
-async fn start_engine(
+async fn start_with(
     node_id: i32,
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
-    engine: s3stream::Config,
+    base: NodeConfig,
 ) -> PicoNode {
     let object_storage: Arc<dyn ObjectStorageTrait> =
         Arc::new(MemoryObjectStorage::new((node_id * 2) as i16));
@@ -41,8 +41,7 @@ async fn start_engine(
         node_epoch: 1,
         http_address: format!("http://127.0.0.1:{}", 4000 + node_id),
         heartbeat_interval: Duration::from_millis(100),
-        engine,
-        ..Default::default()
+        ..base
     };
     let wal = ObjectWal::new(&config.cluster_id, &config.engine.wal_config, wal_storage);
     PicoNode::start(config, sink, views, object_storage, Arc::new(wal))
@@ -719,11 +718,9 @@ async fn stale_transfer_completes_when_source_restarts() {
     .await;
 
     sink.propose(MetadataCommand::RegisterNode(Registration {
-        wal: String::new(),
         node_id: 1,
         node_epoch: 1,
         http_address: "http://127.0.0.1:4001".into(),
-        protocol_addresses: Default::default(),
         slots: 1,
         ..Default::default()
     }))
@@ -1651,11 +1648,14 @@ async fn a_fenced_node_notices() {
 #[tokio::test]
 async fn delete_records_waits_for_the_upload() {
     let (sink, views) = LocalSink::new();
-    let engine = s3stream::Config {
-        wal_upload_interval_ms: 100,
+    let config = NodeConfig {
+        engine: s3stream::Config {
+            wal_upload_interval_ms: 100,
+            ..Default::default()
+        },
         ..Default::default()
     };
-    let node = start_engine(1, Arc::new(sink), views, engine).await;
+    let node = start_with(1, Arc::new(sink), views, config).await;
     let topics = node.topics();
 
     topics
@@ -2360,11 +2360,14 @@ fn timed_batch(timestamp_ms: i64, values: &[&[u8]]) -> Vec<u8> {
 #[tokio::test]
 async fn timestamp_lookups_skip_records_trimmed_inside_a_batch() {
     let (sink, views) = LocalSink::new();
-    let engine = s3stream::Config {
-        wal_upload_interval_ms: 100,
+    let config = NodeConfig {
+        engine: s3stream::Config {
+            wal_upload_interval_ms: 100,
+            ..Default::default()
+        },
         ..Default::default()
     };
-    let node = start_engine(1, Arc::new(sink), views, engine).await;
+    let node = start_with(1, Arc::new(sink), views, config).await;
     let topics = node.topics();
     topics
         .create(create("/topics/timed", "application/octet-stream"))
@@ -2491,11 +2494,14 @@ async fn the_max_timestamp_is_found_before_a_later_older_batch() {
 
 async fn uploading_node() -> PicoNode {
     let (sink, views) = LocalSink::new();
-    let engine = s3stream::Config {
-        wal_upload_interval_ms: 100,
+    let config = NodeConfig {
+        engine: s3stream::Config {
+            wal_upload_interval_ms: 100,
+            ..Default::default()
+        },
         ..Default::default()
     };
-    start_engine(1, Arc::new(sink), views, engine).await
+    start_with(1, Arc::new(sink), views, config).await
 }
 
 async fn append_object(node: &PicoNode, name: &str, value: &[u8], objects: usize) -> u64 {
@@ -3319,14 +3325,7 @@ async fn a_node_on_a_replaced_disk_starts_once_it_was_released() {
     nodes.disks.replace(2);
     let before = nodes.start(2).await.err().unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while let Err(refused) = survivor.release(2).await {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "never released: {refused}"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    release_when_due(&survivor, 2).await;
     let after = nodes.start(2).await;
 
     assert!(before.to_string().contains("not formatted"), "{before}");
@@ -3349,6 +3348,20 @@ async fn a_node_with_no_open_streams_formats_a_disk_that_replaced_its_own() {
     assert!(restarted.is_ok());
 
     restarted.unwrap().close().await;
+}
+
+async fn release_when_due(node: &PicoNode, node_id: i32) -> picomq_server::Released {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match node.release(node_id).await {
+            Ok(released) => return released,
+            Err(refused) => assert!(
+                tokio::time::Instant::now() < deadline,
+                "never released: {refused}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 async fn append_one(node: &PicoNode, name: &str, partition: u32, value: &[u8]) {
@@ -3393,17 +3406,7 @@ impl ReleasedNode {
         nodes.crash(2);
 
         let early = survivor.release(2).await.unwrap_err();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        let released = loop {
-            match survivor.release(2).await {
-                Ok(released) => break released,
-                Err(refused) => assert!(
-                    tokio::time::Instant::now() < deadline,
-                    "never released: {refused}"
-                ),
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        };
+        let released = release_when_due(&survivor, 2).await;
         wait_for_view(&survivor.views(), "the released stream to move", |view| {
             view.state.streams()[&stream_id].node_id == 1
         })
@@ -3520,7 +3523,11 @@ async fn a_node_with_an_object_wal_keeps_acknowledging_through_a_metadata_outage
         sink,
         down: Default::default(),
     });
-    let node = start_node(1, outage.clone(), views).await;
+    let config = NodeConfig {
+        node_timeout: NODE_TIMEOUT,
+        ..Default::default()
+    };
+    let node = start_with(1, outage.clone(), views, config).await;
     node.topics()
         .create(create("/object-wal", "text/plain"))
         .await

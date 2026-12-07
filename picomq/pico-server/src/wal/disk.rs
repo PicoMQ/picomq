@@ -39,8 +39,8 @@ impl Wal for DiskWal {
         self.location.clone()
     }
 
-    async fn formatted(&self, node_id: i32) -> Result<bool, StreamError> {
-        Ok(self.service(Proposer::new(node_id, 0))?.formatted().await?)
+    async fn formatted(&self, node: Proposer) -> Result<bool, StreamError> {
+        Ok(self.service(node)?.formatted().await?)
     }
 
     async fn format(&self, node: Proposer) -> Result<(), StreamError> {
@@ -99,12 +99,12 @@ mod tests {
     async fn a_disk_is_formatted_only_after_a_format() {
         let disks = Disks::default();
         let wal = wal(&disks);
-        let before = wal.formatted(1).await.unwrap();
+        let before = wal.formatted(node(1)).await.unwrap();
 
         wal.format(node(1)).await.unwrap();
 
         assert!(!before);
-        assert!(wal.formatted(1).await.unwrap());
+        assert!(wal.formatted(node(1)).await.unwrap());
     }
 
     #[tokio::test]

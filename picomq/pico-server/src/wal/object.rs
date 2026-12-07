@@ -73,6 +73,14 @@ impl Wal for ObjectWal {
         self.location.clone()
     }
 
+    async fn formatted(&self, _node: Proposer) -> Result<bool, StreamError> {
+        Ok(true)
+    }
+
+    async fn format(&self, _node: Proposer) -> Result<(), StreamError> {
+        Ok(())
+    }
+
     async fn open(&self, node: Proposer) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
         let (node_id, epoch) = node_and_epoch(node);
         let mut config = self.config(&self.location, node_id, epoch, OpenMode::ReadWrite)?;

@@ -102,14 +102,15 @@ impl Faults {
         }
     }
 
+    fn command(&self, action: Action, target: &Target) -> Command {
+        let mut command = Command::new(&self.command);
+        command.arg(action.name()).args(target.names());
+
+        command
+    }
+
     fn run(&self, action: Action, target: &Target) {
-        let status = tokio::task::block_in_place(|| {
-            Command::new(&self.command)
-                .arg(action.name())
-                .args(target.names())
-                .status()
-                .unwrap()
-        });
+        let status = tokio::task::block_in_place(|| self.command(action, target).status().unwrap());
 
         assert!(status.success(), "{} {target:?} failed", action.name());
     }
@@ -143,21 +144,21 @@ impl Fault {
 impl Drop for Fault {
     fn drop(&mut self) {
         if !self.undone {
-            let _ = Command::new(&self.faults.command)
-                .arg(self.action.inverse().name())
-                .args(self.target.names())
+            let _ = self
+                .faults
+                .command(self.action.inverse(), &self.target)
                 .status();
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-enum Wal {
+enum WalKind {
     Object,
     Disk,
 }
 
-impl Wal {
+impl WalKind {
     fn named(name: &Value) -> Self {
         match name.as_str() {
             Some("object") => Self::Object,
@@ -172,13 +173,13 @@ struct Row {
     epoch: i64,
     fenced: bool,
     open_streams: u64,
-    wal: Wal,
+    wal: WalKind,
 }
 
 impl Row {
     fn open_streams_after(&self, action: Action) -> u64 {
         match self.wal {
-            Wal::Disk if !action.stops_cleanly() => self.open_streams,
+            WalKind::Disk if !action.stops_cleanly() => self.open_streams,
             _ => 0,
         }
     }
@@ -283,7 +284,7 @@ impl Cluster {
                 epoch: node["nodeEpoch"].as_i64().unwrap_or_default(),
                 fenced: node["fenced"] == true,
                 open_streams: node["openingCount"].as_u64().unwrap_or_default(),
-                wal: Wal::named(&node["walKind"]),
+                wal: WalKind::named(&node["walKind"]),
             })
         })
     }
@@ -596,7 +597,7 @@ async fn a_released_node_loses_no_write_acknowledged_after_the_release(name: &st
         return;
     };
     cluster.wait_ready().await;
-    if cluster.row(victim).await.wal != Wal::Disk {
+    if cluster.row(victim).await.wal != WalKind::Disk {
         eprintln!("skipped: only a node with a disk WAL is released");
         return;
     }

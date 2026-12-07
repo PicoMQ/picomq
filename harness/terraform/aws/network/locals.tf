@@ -1,13 +1,14 @@
 locals {
-  create_network     = var.vpc_id == null
-  create_s3_endpoint = local.create_network || var.create_s3_endpoint
+  create_network       = var.vpc_id == null
+  create_s3_endpoint   = local.create_network || var.create_s3_endpoint
+  created_subnet_count = 2
 
   vpc_id             = local.create_network ? aws_vpc.this[0].id : var.vpc_id
   private_subnet_ids = local.create_network ? aws_subnet.private[*].id : var.private_subnet_ids
   allowed_cidrs      = distinct(concat([data.aws_vpc.selected.cidr_block], var.allowed_cidrs))
 
   subnet_zones = local.create_network ? (
-    slice(data.aws_availability_zones.available[0].names, 0, var.created_subnet_count)
+    slice(data.aws_availability_zones.available[0].names, 0, local.created_subnet_count)
     ) : (
     data.aws_subnet.existing_private[*].availability_zone
   )

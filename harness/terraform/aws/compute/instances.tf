@@ -58,3 +58,13 @@ resource "aws_lb_target_group_attachment" "kafka" {
   target_id        = module.instances.private_ips[each.key]
   port             = var.ports.kafka
 }
+
+data "aws_iam_policy_document" "instance_logs" {
+  statement {
+    actions = [
+      "logs:CreateLogStream",
+      "logs:PutLogEvents",
+    ]
+    resources = ["${aws_cloudwatch_log_group.nodes.arn}:*"]
+  }
+}

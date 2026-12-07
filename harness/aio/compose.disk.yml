@@ -1,20 +1,18 @@
 # A disk WAL on both nodes of the two-node cluster. Layer it on the cluster file:
 #   docker compose -f compose.cluster.yml -f compose.disk.yml up
-#
-# Each node keeps its WAL in a file on a volume of its own. The node creates
-# the file at the capacity in its location on the first start. A raw block
-# device works the same way: pass it with `devices:` and name its path.
+
+x-disk-wal: &disk-wal "0@disk:///wal/log?capacity=1073741824"
 
 services:
   pico1:
     environment:
-      PICO_WAL: "0@disk:///wal/log?capacity=1073741824"
+      PICO_WAL: *disk-wal
     volumes:
       - pico1-wal:/wal
 
   pico2:
     environment:
-      PICO_WAL: "0@disk:///wal/log?capacity=1073741824"
+      PICO_WAL: *disk-wal
     volumes:
       - pico2-wal:/wal
 

@@ -37,7 +37,7 @@ impl FailoverFactory for Factory {
         &self,
         request: &FailoverRequest,
     ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
-        wal::take_over(self.wal.as_ref(), request).await
+        self.wal.take_over(request).await
     }
 }
 

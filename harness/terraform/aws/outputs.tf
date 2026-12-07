@@ -67,5 +67,5 @@ output "log_group" {
 }
 
 output "client_instance_id" {
-  value = module.clients.client_instance_id
+  value = module.client.instance_id
 }

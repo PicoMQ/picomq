@@ -181,7 +181,7 @@ upgrade_append() {
 upgrade_check() {
   local stream
   for stream in "${UPGRADE_STREAMS[@]}"; do
-    if ! diff <(pico_from "$PICO_IMAGE" read "$stream" | cut -f2) <(cat "${@}"); then
+    if ! cat "$@" | diff <(pico_from "$PICO_IMAGE" read "$stream" | cut -f2) -; then
       echo "$stream does not hold what was acknowledged" >&2
       return 1
     fi
@@ -198,8 +198,18 @@ sys.exit(0 if len(live) == 2 else "nodes after the upgrade: %s" % nodes)'
 
 run_upgrade() {
   export PICO_TOKEN="${PICO_AUTH_BOOTSTRAP_TOKEN:-ZGV2L3Jvb3Q.BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY}"
-  local stream written
+  local written status
   written="$(mktemp -d)" || return 1
+
+  upgrade_into "$written"
+  status=$?
+
+  rm -rf "${written:?}"
+  return "$status"
+}
+
+upgrade_into() {
+  local written="$1" stream wide
 
   wait_ready "$ADMIN1" && wait_ready "$ADMIN2" || return 1
 
@@ -219,17 +229,15 @@ run_upgrade() {
   compose upgrade up --detach --force-recreate --no-deps pico1 pico2 || return 1
   wait_ready "$ADMIN1" && wait_ready "$ADMIN2" || return 1
 
+  wide="$(pico_from "$PICO_IMAGE" describe /upgrade/wide)" || return 1
+
   upgrade_nodes_registered &&
     upgrade_check "$written/before" &&
-    pico_from "$PICO_IMAGE" describe /upgrade/wide | grep -q "^partitions=4$" &&
-    pico_from "$PICO_IMAGE" describe /upgrade/wide | grep -q "^retention.ms=86400000$" &&
+    grep -q "^partitions=4$" <<<"$wide" &&
+    grep -q "^retention.ms=86400000$" <<<"$wide" &&
     upgrade_append "$PICO_IMAGE" 1 100 after &&
     numbered 1 100 after >"$written/after" &&
     upgrade_check "$written/before" "$written/after"
-  local status=$?
-
-  rm -rf "${written:?}"
-  return "$status"
 }
 
 run_tls() {
@@ -308,7 +316,7 @@ run() {
       rm -rf "${PICO_CERTS:?}"
     fi
   fi
-  unset PICO_CERTS PICO_CA_CERTIFICATE PICO_ADMIN
+  unset PICO_CERTS PICO_CA_CERTIFICATE PICO_ADMIN PICO_ADMINS PICO_KAFKA PICO_KAFKA_2 PICO_FAULTS PICO_COMPOSE PICO_TOKEN
   return "$status"
 }
 

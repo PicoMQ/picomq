@@ -39,7 +39,9 @@ scope="${1%%-*}"
 services=()
 for target in "$@"; do
   [ "${target%%-*}" = "$scope" ] || usage
-  services+=("pico${target#node-}")
+  if [ "$scope" = node ]; then
+    services+=("pico${target#node-}")
+  fi
 done
 
 fault="$(handler "$scope" "$action")"

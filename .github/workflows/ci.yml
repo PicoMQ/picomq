@@ -11,6 +11,25 @@ env:
   RUSTFLAGS: -Dwarnings
 
 jobs:
+  harness:
+    name: harness / terraform fmt / validate / test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: harness/terraform/aws
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.17.0"
+          terraform_wrapper: false
+
+      - run: terraform fmt -check -recursive
+      - run: terraform init -backend=false -input=false
+      - run: terraform validate
+      - run: terraform test
+
   console:
     name: console / check / lint / test / build
     runs-on: ubuntu-latest

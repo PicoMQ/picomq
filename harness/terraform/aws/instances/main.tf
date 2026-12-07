@@ -17,7 +17,7 @@ data "aws_ec2_instance_type" "this" {
 data "aws_ssm_parameter" "ami" {
   count = local.create ? 1 : 0
 
-  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.12-${data.aws_ec2_instance_type.this[0].supported_architectures[0]}"
+  name = "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.12-${contains(data.aws_ec2_instance_type.this[0].supported_architectures, "arm64") ? "arm64" : "x86_64"}"
 }
 
 data "aws_iam_policy_document" "assume" {

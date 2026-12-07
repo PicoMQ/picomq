@@ -273,7 +273,7 @@ impl S3StreamService {
     }
 
     pub async fn begin_append(&self, log: &Log) -> Result<Append<'_>, ServiceError> {
-        self.check_contact()?;
+        self.check_silence()?;
         let key = log.key();
         let gate = self.gate_of(&key);
         let op = gate.op.clone().lock_owned().await;
@@ -310,7 +310,7 @@ impl S3StreamService {
         log: &Log,
         payload: Bytes,
     ) -> Result<SubmittedBatchAppend, ServiceError> {
-        self.check_contact()?;
+        self.check_silence()?;
         let headers = parse_batches(&payload)?;
         let producer = headers[0].producer;
         let record_count = headers
@@ -420,7 +420,7 @@ impl S3StreamService {
         }
         self.forget_sessions(submitted.stream_id, &submitted.expired)
             .await;
-        self.check_contact()?;
+        self.check_silence()?;
 
         Ok(AppendBatchResult {
             base_offset: submitted.base_offset,
@@ -727,7 +727,7 @@ impl S3StreamService {
         self.producers.lock().unwrap().clear();
     }
 
-    fn check_contact(&self) -> Result<(), ServiceError> {
+    fn check_silence(&self) -> Result<(), ServiceError> {
         let silent = self
             .silence_limit
             .is_some_and(|limit| self.streams.node().silent_for() >= limit);
@@ -1116,7 +1116,7 @@ impl Append<'_> {
             tracing::warn!(%error, log = %key, "producer checkpoint not written, replay covers it");
         }
         service.forget_sessions(stream_id, &expired).await;
-        service.check_contact()?;
+        service.check_silence()?;
 
         Ok(Committed {
             next_offset,

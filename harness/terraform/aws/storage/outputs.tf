@@ -30,14 +30,8 @@ output "secrets" {
 
 output "policies" {
   value = {
-    write = {
-      s3 = data.aws_iam_policy_document.bucket.json
-    }
-    secrets = {
-      secrets = data.aws_iam_policy_document.secrets.json
-    }
-    bootstrap = {
-      bootstrap = data.aws_iam_policy_document.bootstrap.json
-    }
+    s3        = data.aws_iam_policy_document.bucket.json
+    secrets   = data.aws_iam_policy_document.secrets.json
+    bootstrap = data.aws_iam_policy_document.bootstrap.json
   }
 }

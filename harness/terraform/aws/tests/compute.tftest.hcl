@@ -56,8 +56,12 @@ run "a_node_attaches_its_wal_volume" {
     error_message = "expected one attachment for each node"
   }
   assert {
-    condition     = alltrue([for key, attachment in aws_volume_attachment.wal : attachment.volume_id == format("vol-%017d", tonumber(key))])
-    error_message = "expected a node to attach the volume of its own id"
+    condition     = local.wal_devices["2"] == "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_vol00000000000000002"
+    error_message = "expected a node to find its volume by the volume id"
+  }
+  assert {
+    condition     = alltrue([for key in ["1", "2", "3"] : local.environment[key].PICO_WAL == "0@disk:///dev/wal"])
+    error_message = "expected every node with a volume to keep its WAL on it"
   }
 }
 
@@ -81,5 +85,9 @@ run "a_node_without_a_wal_volume_attaches_none" {
   assert {
     condition     = length(aws_volume_attachment.wal) == 0
     error_message = "expected no attachment"
+  }
+  assert {
+    condition     = !contains(keys(local.environment["1"]), "PICO_WAL")
+    error_message = "expected a node without a volume to keep its WAL in the bucket"
   }
 }

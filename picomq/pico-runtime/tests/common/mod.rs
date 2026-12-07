@@ -393,7 +393,10 @@ pub async fn read_partitions(harness: &Harness, topic: &str, partitions: i32) ->
             .unwrap();
         values.push(String::from_utf8(message.payload().unwrap().to_vec()).unwrap());
 
-        if ends[&message.partition()] <= message.offset() + 1 {
+        if ends
+            .get(&message.partition())
+            .is_some_and(|end| *end <= message.offset() + 1)
+        {
             ends.remove(&message.partition());
         }
     }

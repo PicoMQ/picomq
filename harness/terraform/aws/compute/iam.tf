@@ -65,13 +65,3 @@ resource "aws_iam_role_policy" "task" {
   role   = aws_iam_role.task[0].id
   policy = each.value
 }
-
-data "aws_iam_policy_document" "instance_logs" {
-  statement {
-    actions = [
-      "logs:CreateLogStream",
-      "logs:PutLogEvents",
-    ]
-    resources = ["${aws_cloudwatch_log_group.nodes.arn}:*"]
-  }
-}

@@ -70,7 +70,7 @@ pub enum AdminCommand {
         #[arg(long)]
         slots: u32,
     },
-    /// End a fenced disk WAL node's ownership, so its partitions continue
+    /// End a fenced disk WAL node's ownership, so its streams continue
     /// on other nodes. Writes that node acknowledged and had not uploaded
     /// are lost. Refused until the node was fenced for its node timeout.
     Release {

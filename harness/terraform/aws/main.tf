@@ -1,8 +1,6 @@
 locals {
   create_postgres = nonsensitive(var.postgres_url == null)
 
-  created_subnet_count = 2
-
   ecr = try(
     regex("^(?P<registry>[0-9]+\\.dkr\\.ecr\\.(?P<region>[a-z0-9-]+)\\.amazonaws\\.com)/", var.image),
     null,
@@ -12,17 +10,16 @@ locals {
 module "network" {
   source = "./network"
 
-  project              = var.project
-  region               = var.region
-  vpc_id               = var.vpc_id
-  private_subnet_ids   = var.private_subnet_ids
-  created_subnet_count = local.created_subnet_count
-  create_s3_endpoint   = var.create_s3_endpoint
-  allowed_cidrs        = var.allowed_cidrs
-  domain               = var.domain
-  node_count           = var.node_count
-  create_postgres      = local.create_postgres
-  create_client        = var.create_client
+  project            = var.project
+  region             = var.region
+  vpc_id             = var.vpc_id
+  private_subnet_ids = var.private_subnet_ids
+  create_s3_endpoint = var.create_s3_endpoint
+  allowed_cidrs      = var.allowed_cidrs
+  domain             = var.domain
+  node_count         = var.node_count
+  create_postgres    = local.create_postgres
+  create_client      = var.create_client
 }
 
 module "storage" {
@@ -68,23 +65,23 @@ module "compute" {
   wal_volumes             = module.storage.wal_volumes
   settings                = merge(module.storage.settings, var.settings)
   secrets                 = module.storage.secrets
-  execution_policies      = module.storage.policies.secrets
-  task_policies           = module.storage.policies.write
+  execution_policies      = { secrets = module.storage.policies.secrets }
+  task_policies           = { s3 = module.storage.policies.s3 }
 }
 
-module "clients" {
-  source = "./clients"
+module "client" {
+  source = "./client"
 
-  project               = var.project
-  region                = var.region
-  create_client         = var.create_client
-  client_instance_type  = var.client_instance_type
-  image                 = var.image
-  ecr                   = local.ecr
-  endpoint              = module.network.nodes["1"].endpoint
-  admin_endpoint        = lookup(module.compute.admin_endpoints, "1", null)
-  bootstrap_secret_arn  = module.storage.bootstrap_secret_arn
-  private_subnet_ids    = module.network.private_subnet_ids
-  client_security_group = module.network.client_security_group
-  client_policies       = module.storage.policies.bootstrap
+  project              = var.project
+  region               = var.region
+  create               = var.create_client
+  instance_type        = var.client_instance_type
+  image                = var.image
+  ecr                  = local.ecr
+  endpoint             = module.network.nodes["1"].endpoint
+  admin_endpoint       = lookup(module.compute.admin_endpoints, "1", null)
+  bootstrap_secret_arn = module.storage.bootstrap_secret_arn
+  private_subnet_ids   = module.network.private_subnet_ids
+  security_group       = module.network.client_security_group
+  policies             = { bootstrap = module.storage.policies.bootstrap }
 }

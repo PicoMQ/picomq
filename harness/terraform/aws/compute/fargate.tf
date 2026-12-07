@@ -1,3 +1,18 @@
+resource "aws_ecs_cluster" "this" {
+  count = var.fargate ? 1 : 0
+
+  name = var.project
+
+  setting {
+    name  = "containerInsights"
+    value = "enabled"
+  }
+
+  tags = {
+    Name = var.project
+  }
+}
+
 resource "aws_ecs_task_definition" "node" {
   for_each = local.fargate_nodes
 
