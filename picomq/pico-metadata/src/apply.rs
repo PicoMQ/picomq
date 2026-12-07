@@ -3041,7 +3041,7 @@ mod tests {
 
         let again = release(&mut state, releaser, NODE_1, EPOCH_1);
 
-        assert_eq!(again, Ok(MetadataResult::Id(0)));
+        assert_eq!(again, Ok(MetadataResult::Count(0)));
     }
 
     #[test]
