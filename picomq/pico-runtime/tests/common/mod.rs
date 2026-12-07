@@ -3,7 +3,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -224,21 +224,32 @@ pub async fn produce(
 }
 
 pub fn assert_exactly_once(acked: &[String], read: &[String]) {
+    let lost = missing(acked, read);
+
+    assert!(lost.is_empty(), "acknowledged writes lost: {lost:?}");
+    assert_none_twice(read);
+}
+
+pub fn missing<'a>(acked: &'a [String], read: &[String]) -> Vec<&'a String> {
+    let read: BTreeSet<&str> = read.iter().map(String::as_str).collect();
+
+    acked
+        .iter()
+        .filter(|value| !read.contains(value.as_str()))
+        .collect()
+}
+
+pub fn assert_none_twice(read: &[String]) {
     let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
     for value in read {
         *counts.entry(value.as_str()).or_default() += 1;
     }
 
-    let lost: Vec<&String> = acked
-        .iter()
-        .filter(|value| !counts.contains_key(value.as_str()))
-        .collect();
     let doubled: Vec<&&str> = counts
         .iter()
         .filter(|(_, count)| **count > 1)
         .map(|(value, _)| value)
         .collect();
-    assert!(lost.is_empty(), "acknowledged writes lost: {lost:?}");
     assert!(doubled.is_empty(), "writes stored twice: {doubled:?}");
 }
 
@@ -281,13 +292,31 @@ pub struct Writer {
 
 impl Writer {
     pub fn start(harness: &Harness, topic: &str) -> Self {
-        let producer: FutureProducer = harness
+        let producer = harness
             .kafka()
             .set("enable.idempotence", "true")
             .set("acks", "all")
             .set("message.timeout.ms", "120000")
             .create()
             .unwrap();
+
+        Self::producing(producer, topic)
+    }
+
+    pub fn start_without_retries(harness: &Harness, topic: &str) -> Self {
+        let producer = harness
+            .kafka()
+            .set("enable.idempotence", "false")
+            .set("acks", "all")
+            .set("retries", "0")
+            .set("message.timeout.ms", "10000")
+            .create()
+            .unwrap();
+
+        Self::producing(producer, topic)
+    }
+
+    fn producing(producer: FutureProducer, topic: &str) -> Self {
         let topic = topic.to_owned();
         let stop = Arc::new(AtomicBool::new(false));
         let acked = Arc::new(Mutex::new(Vec::new()));

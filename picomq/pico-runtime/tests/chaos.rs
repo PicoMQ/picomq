@@ -6,7 +6,10 @@ mod common;
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{Harness, Writer, assert_exactly_once, produce, read_partitions, token, unique};
+use common::{
+    Harness, Writer, assert_exactly_once, assert_none_twice, missing, produce, read_partitions,
+    token, unique,
+};
 use serde_json::Value;
 
 const PARTITIONS_PER_NODE: usize = 2;
@@ -402,6 +405,39 @@ impl Cluster {
         assert!(kept, "nodes {ids:?} went from {before:?} to {after:?}");
     }
 
+    async fn release(&self, asker: usize, id: usize) -> (u16, Value) {
+        let response = self
+            .http
+            .post(format!(
+                "{}/admin/nodes/{id}/release",
+                self.admins[asker - 1]
+            ))
+            .bearer_auth(token())
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+
+        (status, response.json().await.unwrap_or(Value::Null))
+    }
+
+    async fn wait_released(&self, asker: usize, id: usize) -> u64 {
+        let deadline = Instant::now() + node_timeout() * 6;
+        loop {
+            let (status, released) = self.release(asker, id).await;
+            if status == 200 {
+                return released["streams"].as_u64().unwrap();
+            }
+
+            assert!(
+                Instant::now() < deadline,
+                "node {id} was never released: {status} {released}"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
+
     async fn lease_holder(&self) -> usize {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
@@ -430,6 +466,18 @@ struct Workload<'a> {
 
 impl<'a> Workload<'a> {
     async fn start(cluster: &'a Cluster, name: &str) -> Self {
+        Self::writing(cluster, name, Writer::start).await
+    }
+
+    async fn start_without_retries(cluster: &'a Cluster, name: &str) -> Self {
+        Self::writing(cluster, name, Writer::start_without_retries).await
+    }
+
+    async fn writing(
+        cluster: &'a Cluster,
+        name: &str,
+        writer: fn(&Harness, &str) -> Writer,
+    ) -> Self {
         cluster.wait_ready().await;
         let topic = unique(name);
         cluster
@@ -438,7 +486,7 @@ impl<'a> Workload<'a> {
             .await;
         let workload = Self {
             cluster,
-            writer: Writer::start(&cluster.harness, &topic),
+            writer: writer(&cluster.harness, &topic),
             topic,
         };
         workload.wait_more_acknowledged().await;
@@ -458,13 +506,20 @@ impl<'a> Workload<'a> {
     }
 
     async fn finish(self) {
+        let (acked, read) = self.acknowledged_and_read().await;
+
+        assert_exactly_once(&acked, &read);
+    }
+
+    async fn acknowledged_and_read(self) -> (Vec<String>, Vec<String>) {
         self.cluster.wait_ready().await;
         self.wait_more_acknowledged().await;
         let acked = self.writer.finish().await;
 
         let partitions = self.cluster.partition_owners().len() as i32;
         let read = read_partitions(&self.cluster.harness, &self.topic, partitions).await;
-        assert_exactly_once(&acked, &read);
+
+        (acked, read)
     }
 }
 
@@ -533,6 +588,64 @@ async fn a_node_cut_off_from_metadata_loses_no_acknowledged_write() {
 #[ignore]
 async fn two_paused_nodes_lose_no_acknowledged_write() {
     a_fenced_node_loses_no_acknowledged_write("chaos-two-paused", Action::Pause, &[2, 3]).await;
+}
+
+async fn a_released_node_loses_no_write_acknowledged_after_the_release(name: &str, action: Action) {
+    let victim = 2;
+    let Some(cluster) = cluster_for(&[(action, nodes(&[victim]))], 2) else {
+        return;
+    };
+    cluster.wait_ready().await;
+    if cluster.row(victim).await.wal != Wal::Disk {
+        eprintln!("skipped: only a node with a disk WAL is released");
+        return;
+    }
+    let workload = Workload::start_without_retries(&cluster, name).await;
+    let healthy = cluster.except(&[victim]);
+    let healthy_before = cluster.rows(&healthy).await;
+    let before = cluster.row(victim).await;
+
+    let fault = cluster.faults.inject(action, nodes(&[victim]));
+    cluster
+        .wait_fenced_holding(victim, before, before.open_streams)
+        .await;
+    let (early, _) = cluster.release(healthy[0], victim).await;
+    let released = cluster.wait_released(healthy[0], victim).await;
+    let acknowledged_before = workload.writer.acked_count();
+    cluster.assert_fenced_holding(victim, before, 0).await;
+    workload.wait_more_acknowledged().await;
+    fault.undo();
+    cluster.wait_restarted(victim, before).await;
+
+    let (acked, read) = workload.acknowledged_and_read().await;
+    let lost_after = missing(&acked[acknowledged_before..], &read);
+    assert_eq!(early, 409, "a release before the node timeout is refused");
+    assert_eq!(released, before.open_streams);
+    assert!(
+        lost_after.is_empty(),
+        "writes acknowledged after the release were lost: {lost_after:?}"
+    );
+    assert_none_twice(&read);
+    cluster
+        .assert_live_at_the_same_epoch(&healthy, &healthy_before)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_paused_node_that_is_released_loses_no_write_acknowledged_after_it() {
+    a_released_node_loses_no_write_acknowledged_after_the_release("chaos-released", Action::Pause)
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn a_cut_off_node_that_is_released_loses_no_write_acknowledged_after_it() {
+    a_released_node_loses_no_write_acknowledged_after_the_release(
+        "chaos-cut-off-released",
+        Action::CutMetadata,
+    )
+    .await;
 }
 
 async fn killed_nodes_lose_no_acknowledged_write(name: &str, victims: Option<&[usize]>) {
