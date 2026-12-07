@@ -15,7 +15,7 @@ pub mod page;
 pub mod partition;
 pub mod producers;
 pub mod record;
-pub mod release;
+mod release;
 pub mod retention;
 pub mod service;
 pub mod streams;

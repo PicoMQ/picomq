@@ -3,7 +3,7 @@
 //! Writes become proposed commands; reads run on the latest published view.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -15,7 +15,6 @@ use s3stream::{
 
 use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 use crate::error::MetadataError;
-use crate::lease::Lease;
 use crate::sink::{CommandSink, Proposed};
 use crate::view::ViewPublisher;
 
@@ -31,7 +30,7 @@ pub struct MetadataNodeHandle {
     node_epoch: i64,
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
-    lease: Arc<Lease>,
+    heartbeat_sent: Arc<Mutex<Instant>>,
 }
 
 impl MetadataNodeHandle {
@@ -42,7 +41,7 @@ impl MetadataNodeHandle {
         registration: Registration,
     ) -> Result<Self, MetadataError> {
         let node_id = registration.node_id;
-        let lease = Lease::new(registration.lease, Instant::now());
+        let sent = Instant::now();
         let proposed = sink
             .propose(MetadataCommand::RegisterNode(registration))
             .await?;
@@ -53,7 +52,7 @@ impl MetadataNodeHandle {
                 node_epoch: epoch as i64,
                 sink,
                 views,
-                lease: Arc::new(lease),
+                heartbeat_sent: Arc::new(Mutex::new(sent)),
             }),
             other => Err(MetadataError::Unexpected {
                 message: format!("unexpected register result {other:?}"),
@@ -147,7 +146,6 @@ impl MetadataNodeHandle {
         Ok(())
     }
 
-    /// A heartbeat that lands renews the lease from the moment it was sent.
     pub async fn heartbeat(&self) -> Result<(), MetadataError> {
         let sent = Instant::now();
         self.sink
@@ -155,17 +153,37 @@ impl MetadataNodeHandle {
                 proposer: self.proposer(),
             })
             .await?;
-        self.lease.renew(sent);
 
+        let mut last = self.heartbeat_sent.lock().expect("heartbeat time poisoned");
+        if sent > *last {
+            *last = sent;
+        }
         Ok(())
     }
 
-    pub fn holds_lease(&self) -> bool {
-        self.lease.held(Instant::now())
+    pub fn silent_for(&self) -> Duration {
+        self.heartbeat_sent
+            .lock()
+            .expect("heartbeat time poisoned")
+            .elapsed()
     }
 
-    pub fn lease(&self) -> Duration {
-        self.lease.duration()
+    pub async fn release_node(&self, node_id: i32, node_epoch: i64) -> Result<u64, MetadataError> {
+        let proposed = self
+            .sink
+            .propose(MetadataCommand::ReleaseNode {
+                proposer: self.proposer(),
+                node_id,
+                node_epoch,
+            })
+            .await?;
+
+        match proposed.result {
+            MetadataResult::Id(streams) => Ok(streams),
+            other => Err(MetadataError::Unexpected {
+                message: format!("unexpected release result {other:?}"),
+            }),
+        }
     }
 
     /// A node that moved on is not fenced, and that is success.
@@ -623,6 +641,36 @@ mod tests {
         async fn sync(&self) -> Result<(), MetadataError> {
             self.sink.sync().await
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_heartbeat_that_lands_ends_the_silence() {
+        let pause = Duration::from_millis(200);
+        let (sink, views) = LocalSink::new();
+        let flaky = Arc::new(Flaky {
+            sink,
+            outage: AtomicUsize::new(0),
+        });
+        let registration = Registration {
+            node_id: 1,
+            node_epoch: 1,
+            slots: 1,
+            ..Default::default()
+        };
+        let node = MetadataNodeHandle::register(flaky.clone(), views, registration)
+            .await
+            .unwrap();
+        tokio::time::sleep(pause).await;
+
+        flaky.outage.store(1, Ordering::SeqCst);
+        let failed = node.heartbeat().await;
+        let after_failing = node.silent_for();
+        let landed = node.heartbeat().await;
+
+        assert!(failed.is_err());
+        assert!(after_failing >= pause);
+        assert!(landed.is_ok());
+        assert!(node.silent_for() < pause);
     }
 
     #[tokio::test]

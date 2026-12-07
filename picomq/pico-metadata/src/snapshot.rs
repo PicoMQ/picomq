@@ -6,6 +6,7 @@ use s3stream::{
     StreamState,
 };
 
+use crate::codec::millis;
 use crate::state::{
     MetadataState, NodeRow, PendingTransfer, StreamObjectRow, StreamRow, StreamSetObjectRow,
 };
@@ -15,7 +16,7 @@ use crate::state::{
 /// the release before it wrote.
 pub const SNAPSHOT_VERSION: u8 = 1;
 
-const LEASE_VERSION: u8 = 1;
+const TIMEOUT_VERSION: u8 = 1;
 
 /// Snapshot decode failures (corrupt archive, unknown version).
 #[derive(Debug, thiserror::Error)]
@@ -54,7 +55,7 @@ pub fn encode(state: &MetadataState) -> Bytes {
         buf.put_u32_le(node.slots);
         put_str_map(&mut buf, &node.protocol_addresses);
         put_str(&mut buf, &node.wal);
-        buf.put_u64_le(u64::try_from(node.lease.as_millis()).unwrap_or(u64::MAX));
+        buf.put_u64_le(millis(node.timeout));
         buf.put_u64_le(node.heartbeats);
         buf.put_u8(u8::from(node.fenced));
     }
@@ -157,7 +158,7 @@ pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
         let slots = get_u32(&mut buf)?;
         let protocol_addresses = get_str_map(&mut buf)?;
         let wal = get_str(&mut buf)?;
-        let lease = if version >= LEASE_VERSION {
+        let timeout = if version >= TIMEOUT_VERSION {
             Duration::from_millis(get_u64(&mut buf)?)
         } else {
             Duration::ZERO
@@ -177,7 +178,7 @@ pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
                 slots,
                 protocol_addresses,
                 wal,
-                lease,
+                timeout,
                 heartbeats,
                 fenced,
             },
@@ -411,7 +412,7 @@ mod tests {
                             )])
                         })
                         .unwrap_or_default(),
-                    lease: Duration::from_secs(node_id as u64 * 10),
+                    timeout: Duration::from_secs(node_id as u64 * 10),
                 }),
             )
             .unwrap();
@@ -567,11 +568,11 @@ mod tests {
         assert_eq!(encode(&rich_state()), encode(&rich_state()));
     }
 
-    const WRITTEN_BY_0_1_3: &str = "0001000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000001010000000200000000000000010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c000000000000000000020000001400000000000000000000000100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000";
+    const VERSION_0: &str = "0001000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000001010000000200000000000000010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c000000000000000000020000001400000000000000000000000100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000";
 
     #[test]
-    fn a_snapshot_written_by_0_1_3_decodes_with_no_lease() {
-        let written = hex::decode(WRITTEN_BY_0_1_3).unwrap();
+    fn a_version_0_snapshot_decodes_with_no_timeout() {
+        let written = hex::decode(VERSION_0).unwrap();
 
         let state = decode(&written).unwrap();
 
@@ -589,7 +590,7 @@ mod tests {
                         "kafka.picomq.internal:9092".to_owned(),
                     )]),
                     wal: "-1@s3://bucket/wal".into(),
-                    lease: Duration::ZERO,
+                    timeout: Duration::ZERO,
                     heartbeats: 0,
                     fenced: false,
                 },
@@ -600,7 +601,7 @@ mod tests {
                     slots: 1,
                     protocol_addresses: Default::default(),
                     wal: String::new(),
-                    lease: Duration::ZERO,
+                    timeout: Duration::ZERO,
                     heartbeats: 0,
                     fenced: true,
                 },
@@ -609,19 +610,19 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_written_by_0_1_3_keeps_its_open_streams() {
-        let written = hex::decode(WRITTEN_BY_0_1_3).unwrap();
+    fn a_version_0_snapshot_keeps_its_open_streams() {
+        let written = hex::decode(VERSION_0).unwrap();
 
         let state = decode(&written).unwrap();
 
         let stream = &state.streams()[&0];
         assert_eq!((stream.node_id, stream.state), (1, StreamState::Opened));
-        assert!(state.holds_open_streams(1));
+        assert_eq!(state.opening_count(1), 1);
     }
 
     #[test]
-    fn a_snapshot_read_from_0_1_3_is_written_at_the_current_version() {
-        let written = hex::decode(WRITTEN_BY_0_1_3).unwrap();
+    fn a_version_0_snapshot_is_written_back_at_the_current_version() {
+        let written = hex::decode(VERSION_0).unwrap();
         let state = decode(&written).unwrap();
 
         let rewritten = encode(&state);

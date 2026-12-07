@@ -17,7 +17,7 @@ import { Pending } from '../components/notice'
 import { View } from '../components/view'
 import * as format from '../format'
 import { withQuery } from '../location'
-import { status, wal } from './nodes'
+import { status } from './nodes'
 
 import './node.css'
 
@@ -126,8 +126,8 @@ export default function NodeView() {
           { label: 'Closed logs', value: format.count(shown.placedCount) },
           { label: 'Slots', value: format.count(shown.slots) },
           { label: 'Epoch', value: shown.nodeEpoch },
-          { label: 'WAL', value: wal(shown) },
-          { label: 'Lease', value: shown.leaseMs === null ? 'none' : format.duration(shown.leaseMs) },
+          { label: 'WAL', value: shown.walKind === 'disk' ? 'disk' : 'object storage' },
+          { label: 'Node timeout', value: format.duration(shown.timeoutMs) },
           { label: 'Address', value: shown.advertisedAddress ?? 'none', wide: true },
         ]}
       />
@@ -145,7 +145,7 @@ export default function NodeView() {
       >
         This ends node {shown.nodeId}'s ownership of its {format.count(shown.openingCount)} open logs. They continue on
         other nodes from what object storage holds. Writes this node acknowledged and had not uploaded are lost. It is
-        refused until the node's lease has run out.
+        refused until the node was fenced for its node timeout.
       </Confirm>
     </View>
   )

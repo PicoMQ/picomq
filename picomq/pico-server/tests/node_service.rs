@@ -3106,7 +3106,7 @@ async fn a_former_owners_late_stream_seq_is_rejected() {
     node2.close().await;
 }
 
-const LEASE: Duration = Duration::from_millis(300);
+const NODE_TIMEOUT: Duration = Duration::from_millis(500);
 
 struct DiskNodes {
     sink: Arc<dyn CommandSink>,
@@ -3141,8 +3141,7 @@ impl DiskNodes {
             node_epoch: 1,
             http_address: format!("http://127.0.0.1:{}", 4000 + node_id),
             heartbeat_interval: Duration::from_millis(100),
-            node_timeout: Duration::from_millis(500),
-            lease: LEASE,
+            node_timeout: NODE_TIMEOUT,
             engine: s3stream::Config {
                 wal_upload_interval_ms: 3_600_000,
                 ..Default::default()
@@ -3294,13 +3293,48 @@ async fn a_node_with_open_streams_does_not_start_on_a_disk_that_is_not_formatted
     create_partitioned(&node1, "/replaced").await;
     appended_on(&crashed, "/replaced").await;
 
+    let registered = node1.node(2).unwrap().epoch;
+
     nodes.crash(2);
     nodes.disks.replace(2);
     let refused = nodes.start(2).await.err().unwrap();
 
     assert!(refused.to_string().contains("not formatted"), "{refused}");
+    assert_eq!(node1.node(2).unwrap().epoch, registered);
 
     node1.close().await;
+}
+
+#[tokio::test]
+async fn a_node_on_a_replaced_disk_starts_once_it_was_released() {
+    let nodes = DiskNodes::new();
+    let survivor = nodes.start(1).await.unwrap();
+    let lost = nodes.start(2).await.unwrap();
+    let (_lease, leadership) = tokio::sync::watch::channel(true);
+    let failover = survivor.spawn_failover(leadership, Duration::from_millis(50));
+    create_partitioned(&survivor, "/replaced-disk").await;
+    appended_on(&lost, "/replaced-disk").await;
+    fence_itself(&lost).await;
+    nodes.crash(2);
+    nodes.disks.replace(2);
+    let before = nodes.start(2).await.err().unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while let Err(refused) = survivor.release(2).await {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never released: {refused}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let after = nodes.start(2).await;
+
+    assert!(before.to_string().contains("not formatted"), "{before}");
+    assert!(after.is_ok());
+
+    failover.abort();
+    after.unwrap().close().await;
+    survivor.close().await;
 }
 
 #[tokio::test]
@@ -3393,7 +3427,7 @@ impl ReleasedNode {
 }
 
 #[tokio::test]
-async fn a_release_is_refused_until_the_lease_has_run_out() {
+async fn a_release_is_refused_until_the_node_was_fenced_for_its_node_timeout() {
     let released = ReleasedNode::with_an_uploaded_record_and_a_tail_on_its_disk("/early").await;
 
     assert_eq!(released.early.kind, ErrorKind::Conflict);
@@ -3415,7 +3449,7 @@ async fn a_released_nodes_stream_continues_elsewhere_from_what_was_uploaded() {
     append_one(survivor, "/released", partition, b"after").await;
     let continued = read_from(survivor, "/released", partition).await;
 
-    assert_eq!(released.released.closed_streams, 1);
+    assert_eq!(released.released.streams, 1);
     assert_eq!(kept, ["uploaded"]);
     assert_eq!(continued, ["uploaded", "after"]);
 
@@ -3446,21 +3480,21 @@ async fn a_disk_wal_node_cut_off_from_metadata_pauses_writes_until_a_heartbeat_l
     });
     let nodes = DiskNodes::over(outage.clone(), views);
     let node = nodes.start(1).await.unwrap();
-    create_partitioned(&node, "/leased").await;
-    append_one(&node, "/leased", 0, b"before").await;
+    create_partitioned(&node, "/cut-off").await;
+    append_one(&node, "/cut-off", 0, b"before").await;
 
     outage.down.store(true, Ordering::SeqCst);
-    tokio::time::sleep(LEASE * 2).await;
+    tokio::time::sleep(NODE_TIMEOUT * 2).await;
     let paused = node
         .topics()
-        .append("/leased", 0, append(&[b"paused"], "text/plain"))
+        .append("/cut-off", 0, append(&[b"paused"], "text/plain"))
         .await
         .unwrap_err();
     outage.down.store(false, Ordering::SeqCst);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while node
         .topics()
-        .append("/leased", 0, append(&[b"resumed"], "text/plain"))
+        .append("/cut-off", 0, append(&[b"resumed"], "text/plain"))
         .await
         .is_err()
     {
@@ -3469,8 +3503,12 @@ async fn a_disk_wal_node_cut_off_from_metadata_pauses_writes_until_a_heartbeat_l
     }
 
     assert_eq!(paused.kind, ErrorKind::Unavailable);
-    assert!(paused.message.contains("lease"), "{}", paused.message);
-    assert_eq!(read_from(&node, "/leased", 0).await, ["before", "resumed"]);
+    assert!(
+        paused.message.contains("node timeout"),
+        "{}",
+        paused.message
+    );
+    assert_eq!(read_from(&node, "/cut-off", 0).await, ["before", "resumed"]);
 
     node.close().await;
 }
@@ -3484,16 +3522,16 @@ async fn a_node_with_an_object_wal_keeps_acknowledging_through_a_metadata_outage
     });
     let node = start_node(1, outage.clone(), views).await;
     node.topics()
-        .create(create("/unleased", "text/plain"))
+        .create(create("/object-wal", "text/plain"))
         .await
         .unwrap();
-    append_one(&node, "/unleased", 0, b"before").await;
+    append_one(&node, "/object-wal", 0, b"before").await;
 
     outage.down.store(true, Ordering::SeqCst);
-    tokio::time::sleep(LEASE * 2).await;
+    tokio::time::sleep(NODE_TIMEOUT * 2).await;
     let during = node
         .topics()
-        .append("/unleased", 0, append(&[b"during"], "text/plain"))
+        .append("/object-wal", 0, append(&[b"during"], "text/plain"))
         .await;
     outage.down.store(false, Ordering::SeqCst);
 

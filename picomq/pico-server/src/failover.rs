@@ -1,6 +1,5 @@
 //! Node failover, run by the lease holder: fence nodes that stopped
-//! heartbeating, then move their streams to live nodes once a WAL takeover
-//! has closed them.
+//! heartbeating, then move their closed streams to live nodes.
 
 use std::sync::Arc;
 use std::time::Duration;

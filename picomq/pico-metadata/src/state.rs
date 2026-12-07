@@ -53,9 +53,7 @@ pub struct NodeRow {
     /// protocol name (e.g. `"kafka"`).
     pub protocol_addresses: BTreeMap<String, String>,
     pub wal: String,
-    /// What the node announced: how long it keeps acknowledging writes
-    /// without a successful heartbeat. Zero when it needs no lease.
-    pub lease: Duration,
+    pub timeout: Duration,
     pub heartbeats: u64,
     pub fenced: bool,
 }

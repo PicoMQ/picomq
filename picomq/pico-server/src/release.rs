@@ -1,38 +1,30 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use picomq_metadata::{MetadataState, NodeRow, Proposer, ViewPublisher};
-use s3stream::{Client as _, S3StreamEngine};
+use picomq_metadata::{MetadataNodeHandle, MetadataState, NodeRow, Proposer, ViewPublisher};
 
 use crate::elapsed::Elapsed;
 use crate::error::{ErrorKind, ServiceError};
-use crate::wal::{self, WalKind};
+use crate::wal::WalKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Released {
-    pub node_id: i32,
-    pub node_epoch: i64,
-    pub closed_streams: usize,
+    pub node: Proposer,
+    pub streams: u64,
 }
 
 pub(crate) struct Release {
-    local: Proposer,
+    handle: MetadataNodeHandle,
     views: Arc<ViewPublisher>,
-    engine: Arc<S3StreamEngine>,
     started: Instant,
-    fenced: Mutex<Elapsed<(i32, i64)>>,
+    fenced: Mutex<Elapsed<Proposer>>,
 }
 
 impl Release {
-    pub(crate) fn new(
-        local: Proposer,
-        views: Arc<ViewPublisher>,
-        engine: Arc<S3StreamEngine>,
-    ) -> Self {
+    pub(crate) fn new(handle: MetadataNodeHandle, views: Arc<ViewPublisher>) -> Self {
         Self {
-            local,
+            handle,
             views,
-            engine,
             started: Instant::now(),
             fenced: Mutex::new(Elapsed::new()),
         }
@@ -55,22 +47,22 @@ impl Release {
         let clock = self.clock();
         let mut fenced = self.fenced.lock().expect("fenced nodes poisoned");
 
-        fenced.retain(|(node_id, epoch)| {
+        fenced.retain(|node| {
             state
                 .nodes()
-                .get(node_id)
-                .is_some_and(|row| row.fenced && row.epoch == *epoch)
+                .get(&node.node_id)
+                .is_some_and(|row| row.fenced && row.epoch == node.node_epoch)
         });
         for row in state.nodes().values().filter(|row| row.fenced) {
-            fenced.elapsed((row.node_id, row.epoch), clock);
+            fenced.elapsed(Proposer::new(row.node_id, row.epoch), clock);
         }
     }
 
-    fn fenced_for(&self, row: &NodeRow) -> Duration {
+    fn fenced_for(&self, node: Proposer) -> Duration {
         let clock = self.clock();
         let mut fenced = self.fenced.lock().expect("fenced nodes poisoned");
 
-        Duration::from_millis(fenced.elapsed((row.node_id, row.epoch), clock))
+        Duration::from_millis(fenced.elapsed(node, clock))
     }
 
     fn clock(&self) -> u64 {
@@ -80,38 +72,41 @@ impl Release {
     pub(crate) async fn release(&self, node_id: i32) -> Result<Released, ServiceError> {
         let view = self.views.load();
         let Some(row) = view.state.nodes().get(&node_id) else {
-            return Err(ServiceError::with_message(
+            return Err(refused(
                 ErrorKind::NotFound,
-                None,
-                false,
                 format!("node {node_id} is not registered"),
             ));
         };
-        check(row, self.local, self.fenced_for(row))?;
+        let node = Proposer::new(row.node_id, row.epoch);
+        check(row, self.handle.proposer(), self.fenced_for(node))?;
 
-        let closed_streams = view.state.opening_count(node_id);
-        let fenced = Proposer::new(row.node_id, row.epoch);
-        self.engine
-            .failover(wal::takeover_request(fenced, &row.wal))
-            .await?;
+        let streams = match self.handle.release_node(node_id, row.epoch).await {
+            Ok(streams) => streams,
+            Err(error) if error.is_redundant() => {
+                return Err(refused(
+                    ErrorKind::Conflict,
+                    format!("node {node_id} returned before it was released"),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         tracing::warn!(
             node_id,
             epoch = row.epoch,
-            closed_streams,
-            "node released, what was only on its disk is given up"
+            streams,
+            "node released, what was only in its WAL is given up"
         );
-        Ok(Released {
-            node_id,
-            node_epoch: row.epoch,
-            closed_streams,
-        })
+        Ok(Released { node, streams })
     }
+}
+
+fn refused(kind: ErrorKind, message: String) -> ServiceError {
+    ServiceError::with_message(kind, None, false, message)
 }
 
 fn check(row: &NodeRow, local: Proposer, fenced_for: Duration) -> Result<(), ServiceError> {
     let node_id = row.node_id;
-    let refused = |kind, message: String| ServiceError::with_message(kind, None, false, message);
 
     if node_id == local.node_id {
         return Err(refused(
@@ -133,21 +128,21 @@ fn check(row: &NodeRow, local: Proposer, fenced_for: Duration) -> Result<(), Ser
             ),
         ));
     }
-    if row.lease.is_zero() {
+    if row.timeout.is_zero() {
         return Err(refused(
             ErrorKind::Conflict,
             format!(
-                "node {node_id} announced no lease, so nothing says when it stopped acknowledging"
+                "node {node_id} announced no node timeout, so nothing says when it stopped acknowledging"
             ),
         ));
     }
-    if fenced_for < row.lease {
-        let wait = (row.lease - fenced_for).as_secs() + 1;
+    if fenced_for < row.timeout {
+        let wait = (row.timeout - fenced_for).as_secs() + 1;
         return Err(refused(
             ErrorKind::Conflict,
             format!(
-                "node {node_id} may still acknowledge writes: its lease is {} s and this node has seen it fenced for {} s. Release it in {wait} s",
-                row.lease.as_secs(),
+                "node {node_id} may still acknowledge writes: its node timeout is {} s and this node has seen it fenced for {} s. Release it in {wait} s",
+                row.timeout.as_secs(),
                 fenced_for.as_secs()
             ),
         ));
@@ -164,19 +159,19 @@ mod tests {
 
     use super::*;
 
-    const LEASE: Duration = Duration::from_secs(30);
+    const TIMEOUT: Duration = Duration::from_secs(30);
     const LOCAL: Proposer = Proposer {
         node_id: 1,
         node_epoch: 1,
     };
 
-    fn row(wal: &str, lease: Duration, fenced: bool) -> NodeRow {
+    fn row(wal: &str, timeout: Duration, fenced: bool) -> NodeRow {
         let mut state = MetadataState::new();
         let local = register(&mut state, registration(LOCAL.node_id, OBJECT_WAL));
         let node = register(
             &mut state,
             Registration {
-                lease,
+                timeout,
                 ..registration(2, wal)
             },
         );
@@ -194,17 +189,17 @@ mod tests {
     }
 
     #[test]
-    fn a_fenced_disk_wal_node_is_released_once_its_lease_has_run_out() {
-        let fenced = row(&location(2), LEASE, true);
+    fn a_fenced_disk_wal_node_is_released_once_fenced_for_its_node_timeout() {
+        let fenced = row(&location(2), TIMEOUT, true);
 
-        assert!(check(&fenced, LOCAL, LEASE).is_ok());
+        assert!(check(&fenced, LOCAL, TIMEOUT).is_ok());
     }
 
     #[test]
-    fn a_node_is_not_released_before_its_lease_has_run_out() {
-        let fenced = row(&location(2), LEASE, true);
+    fn a_node_is_not_released_before_it_was_fenced_for_its_node_timeout() {
+        let fenced = row(&location(2), TIMEOUT, true);
 
-        let (kind, message) = refusal(&fenced, LEASE - Duration::from_secs(10));
+        let (kind, message) = refusal(&fenced, TIMEOUT - Duration::from_secs(10));
 
         assert_eq!(kind, ErrorKind::Conflict);
         assert!(message.contains("Release it in 11 s"), "{message}");
@@ -212,9 +207,9 @@ mod tests {
 
     #[test]
     fn a_live_node_is_not_released() {
-        let live = row(&location(2), LEASE, false);
+        let live = row(&location(2), TIMEOUT, false);
 
-        let (kind, message) = refusal(&live, LEASE);
+        let (kind, message) = refusal(&live, TIMEOUT);
 
         assert_eq!(kind, ErrorKind::Conflict);
         assert!(message.contains("is live"), "{message}");
@@ -222,30 +217,30 @@ mod tests {
 
     #[test]
     fn a_node_with_an_object_wal_is_not_released() {
-        let fenced = row(OBJECT_WAL, Duration::ZERO, true);
+        let fenced = row(OBJECT_WAL, TIMEOUT, true);
 
-        let (kind, message) = refusal(&fenced, LEASE);
+        let (kind, message) = refusal(&fenced, TIMEOUT);
 
         assert_eq!(kind, ErrorKind::BadRequest);
         assert!(message.contains("object storage"), "{message}");
     }
 
     #[test]
-    fn a_node_that_announced_no_lease_is_not_released() {
+    fn a_node_that_announced_no_node_timeout_is_not_released() {
         let fenced = row(&location(2), Duration::ZERO, true);
 
-        let (kind, message) = refusal(&fenced, LEASE);
+        let (kind, message) = refusal(&fenced, TIMEOUT);
 
         assert_eq!(kind, ErrorKind::Conflict);
-        assert!(message.contains("announced no lease"), "{message}");
+        assert!(message.contains("announced no node timeout"), "{message}");
     }
 
     #[test]
     fn a_node_does_not_release_itself() {
-        let fenced = row(&location(2), LEASE, true);
+        let fenced = row(&location(2), TIMEOUT, true);
         let itself = Proposer::new(2, fenced.epoch);
 
-        let refused = check(&fenced, itself, LEASE).unwrap_err();
+        let refused = check(&fenced, itself, TIMEOUT).unwrap_err();
 
         assert_eq!(refused.kind, ErrorKind::BadRequest);
     }

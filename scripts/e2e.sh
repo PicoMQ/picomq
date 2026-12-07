@@ -14,7 +14,7 @@
 #             ownership redirects, groups across nodes, Rust, TypeScript and Go cluster suites
 #             console e2e with sign in and partition moves
 #             Kafka partitions across nodes, admin APIs, failover of a killed node
-#   chaos     two nodes under faults: paused and killed nodes, a paused lease holder,
+#   chaos     two nodes under faults: paused and killed nodes, a paused leader,
 #             a paused Postgres, a whole cluster killed and a clean stop lose
 #             no acknowledged write and fence no healthy node
 #   ds        two nodes, Durable Streams HTTP + Kafka, auth off

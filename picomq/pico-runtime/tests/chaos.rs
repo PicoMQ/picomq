@@ -1,8 +1,5 @@
 //! Fault injection against a running cluster. No acknowledged write may be
-//! lost or stored twice, and no healthy node may be fenced. A fenced node's
-//! object WAL is taken over, which closes its streams. A disk WAL is private
-//! to its node, so its streams wait for the node to return. A node that stops
-//! cleanly closes its streams first, whatever its WAL.
+//! lost or stored twice, and no healthy node may be fenced.
 
 mod common;
 

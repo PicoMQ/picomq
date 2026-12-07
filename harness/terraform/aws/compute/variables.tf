@@ -51,7 +51,6 @@ variable "nodes" {
     endpoint        = string
     kafka_advertise = string
     subnet_id       = string
-    zone            = string
   }))
 }
 

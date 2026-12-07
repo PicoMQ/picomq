@@ -78,7 +78,7 @@ fn due(state: &MetadataState, local: Proposer) -> Vec<&NodeRow> {
         .values()
         .filter(|row| row.fenced && row.node_id != local.node_id)
         .filter(|row| WalKind::of(&row.wal) == WalKind::Object)
-        .filter(|row| state.holds_open_streams(row.node_id))
+        .filter(|row| state.opening_count(row.node_id) > 0)
         .collect()
 }
 

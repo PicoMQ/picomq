@@ -15,11 +15,11 @@ secret=$(/usr/local/bin/picomq-secret ${secret})
 echo "${name}=$secret" >> /run/picomq.env
 %{ endfor ~}
 
-devices=()
-%{ for path, device in devices ~}
-until [ -b ${device} ]; do sleep 1; done
-devices+=(--device "$(readlink -f ${device}):${path}")
-%{ endfor ~}
+wal=()
+%{ if wal_device != null ~}
+until [ -b ${wal_device} ]; do sleep 1; done
+wal=(--device "$(readlink -f ${wal_device}):${wal_path}")
+%{ endif ~}
 
 /usr/local/bin/picomq-pull
 docker rm --force ${container} 2>/dev/null || true
@@ -30,7 +30,7 @@ exec docker run --name ${container} --rm --network host \
   --log-opt awslogs-region=${region} \
   --log-opt awslogs-group=${log_group} \
   --log-opt awslogs-stream=${log_stream} \
-  "$${devices[@]}" \
+  "$${wal[@]}" \
   ${image}
 START
 

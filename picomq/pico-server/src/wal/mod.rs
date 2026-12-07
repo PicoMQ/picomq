@@ -1,6 +1,5 @@
 //! A node's access to write-ahead logs: its own, opened at its registered
-//! epoch, and a fenced node's, opened to recover it. A disk WAL is private
-//! to its node, so what another node recovers from it is nothing.
+//! epoch, and a fenced node's object WAL, opened to recover it.
 
 mod disk;
 mod object;
@@ -11,7 +10,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use picomq_metadata::Proposer;
 use s3stream::{Error as StreamError, FailoverRequest, IdUri, WriteAheadLogTrait};
-use s3stream_wal::memory::MemoryWriteAheadLog;
 
 pub use disk::DiskWal;
 pub use object::ObjectWal;
@@ -30,13 +28,6 @@ impl WalKind {
         }
     }
 
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Object => "object",
-            Self::Disk => "disk",
-        }
-    }
-
     pub fn upload_interval(self) -> Duration {
         match self {
             Self::Object => Duration::ZERO,
@@ -45,7 +36,7 @@ impl WalKind {
     }
 }
 
-pub fn takeover_request(fenced: Proposer, location: &str) -> FailoverRequest {
+pub(crate) fn takeover_request(fenced: Proposer, location: &str) -> FailoverRequest {
     let (node_id, node_epoch) = node_and_epoch(fenced);
 
     FailoverRequest {
@@ -61,9 +52,9 @@ pub(crate) async fn take_over(
 ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
     match WalKind::of(&request.wal_config) {
         WalKind::Object => local.take_over(request).await,
-        WalKind::Disk => Ok(Arc::new(MemoryWriteAheadLog::new(
-            request.node_id,
-            request.node_epoch,
+        WalKind::Disk => Err(StreamError::Unexpected(format!(
+            "the disk WAL of node {} is recovered only by that node",
+            request.node_id
         ))),
     }
 }
@@ -76,6 +67,10 @@ fn node_and_epoch(node: Proposer) -> (u32, u64) {
 pub trait Wal: Send + Sync {
     /// Where the WAL lives, recorded on the node's registration.
     fn location(&self) -> String;
+
+    async fn formatted(&self, _node_id: i32) -> Result<bool, StreamError> {
+        Ok(true)
+    }
 
     async fn format(&self, _node: Proposer) -> Result<(), StreamError> {
         Ok(())
@@ -126,20 +121,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_disk_wal_is_taken_over_as_an_empty_log_of_its_node() {
-        use futures::StreamExt;
-
+    async fn a_disk_wal_is_not_taken_over() {
         let disks = Disks::default();
         let local = DiskWal::new(CLUSTER, &location(1), disks.host(1));
-        let request = takeover_request(Proposer::new(2, 7), &location(2));
+        let request = takeover_request(Proposer::new(2, 1), &location(2));
 
-        let taken = take_over(&local, &request).await.unwrap();
-        let started = taken.start().await;
-        let recovered = taken.recover().count().await;
+        let refused = take_over(&local, &request).await.err().unwrap();
 
-        assert!(started.is_ok());
-        assert_eq!(recovered, 0);
-        assert_eq!((taken.metadata().node_id, taken.metadata().epoch), (2, 7));
+        assert!(
+            refused.to_string().contains("only by that node"),
+            "{refused}"
+        );
     }
 
     #[tokio::test]

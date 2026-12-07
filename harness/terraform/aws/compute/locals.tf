@@ -5,7 +5,11 @@ locals {
   container = "picomq"
   routing   = length(var.nodes) == 1 ? "local" : "redirect"
 
-  wal_device = "/dev/wal"
+  wal_path = "/dev/wal"
+  wal_devices = {
+    for key, id in var.wal_volumes :
+    key => "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${replace(id, "-", "")}"
+  }
 
   environment = {
     for key, node in var.nodes : key => merge(
@@ -20,15 +24,8 @@ locals {
         PICO_SHUTDOWN_DRAIN_SEC = "5"
         PICO_AUTH               = "required"
       },
-      contains(keys(var.wal_volumes), key) ? { PICO_WAL = "0@disk://${local.wal_device}" } : {},
+      contains(keys(var.wal_volumes), key) ? { PICO_WAL = "0@disk://${local.wal_path}" } : {},
       var.settings,
     )
-  }
-
-  devices = {
-    for key, node in local.instance_nodes : key => {
-      for owner, id in var.wal_volumes :
-      local.wal_device => "/dev/disk/by-id/nvme-Amazon_Elastic_Block_Store_${replace(id, "-", "")}" if owner == key
-    }
   }
 }

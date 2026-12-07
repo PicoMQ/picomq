@@ -17,7 +17,7 @@ use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 /// commands of the releases that wrote it.
 pub const CODEC_VERSION: u8 = 1;
 
-const LEASE_VERSION: u8 = 1;
+const TIMEOUT_VERSION: u8 = 1;
 
 /// Decode failures (corrupt entry, unknown version/type).
 #[derive(Debug, thiserror::Error)]
@@ -177,7 +177,7 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
             slots,
             protocol_addresses,
             wal,
-            lease,
+            timeout,
         }) => {
             buf.put_i32_le(*node_id);
             buf.put_i64_le(*node_epoch);
@@ -185,7 +185,7 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
             buf.put_u32_le(*slots);
             put_str_map(buf, protocol_addresses);
             put_str(buf, wal);
-            buf.put_u64_le(millis(*lease));
+            buf.put_u64_le(millis(*timeout));
         }
         MetadataCommand::SetNodeSlots { node_id, slots, .. } => {
             buf.put_i32_le(*node_id);
@@ -201,6 +201,14 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
             buf.put_i32_le(*node_id);
             buf.put_i64_le(*node_epoch);
             buf.put_u64_le(*heartbeats);
+        }
+        MetadataCommand::ReleaseNode {
+            node_id,
+            node_epoch,
+            ..
+        } => {
+            buf.put_i32_le(*node_id);
+            buf.put_i64_le(*node_epoch);
         }
         MetadataCommand::OpenStream {
             stream_id, epoch, ..
@@ -319,7 +327,7 @@ fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, Cod
             slots: get_u32(buf)?,
             protocol_addresses: get_str_map(buf)?,
             wal: get_str(buf)?,
-            lease: if version >= LEASE_VERSION {
+            timeout: if version >= TIMEOUT_VERSION {
                 Duration::from_millis(get_u64(buf)?)
             } else {
                 Duration::ZERO
@@ -452,6 +460,11 @@ fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, Cod
             node_id: get_i32(buf)?,
             node_epoch: get_i64(buf)?,
             heartbeats: get_u64(buf)?,
+        },
+        25 => MetadataCommand::ReleaseNode {
+            proposer: get_proposer(buf)?,
+            node_id: get_i32(buf)?,
+            node_epoch: get_i64(buf)?,
         },
         24 => MetadataCommand::SetNodeSlots {
             proposer: get_proposer(buf)?,
@@ -598,7 +611,7 @@ fn get_version(buf: &mut &[u8]) -> Result<u8, CodecError> {
     Ok(version)
 }
 
-fn millis(duration: Duration) -> u64 {
+pub(crate) fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
@@ -788,7 +801,7 @@ mod tests {
                     "kafka".to_owned(),
                     "127.0.0.1:9092".to_owned(),
                 )]),
-                lease: Duration::from_secs(30),
+                timeout: Duration::from_secs(30),
             }),
             MetadataCommand::RegisterNode(Registration {
                 wal: String::new(),
@@ -817,6 +830,11 @@ mod tests {
                 node_id: 8,
                 node_epoch: 200,
                 heartbeats: 7,
+            },
+            MetadataCommand::ReleaseNode {
+                proposer: Proposer::new(1, 10),
+                node_id: 8,
+                node_epoch: 200,
             },
             MetadataCommand::SetNodeSlots {
                 proposer: Proposer::new(1, 10),
@@ -925,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn a_batch_written_by_0_1_3_decodes_with_no_lease() {
+    fn a_version_0_batch_decodes_with_no_timeout() {
         let written = hex::decode("00020000000a010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c0a02000000140000000000000000000000010000000000000000000000").unwrap();
 
         let commands = decode_batch(&written).unwrap();
@@ -971,7 +989,7 @@ mod tests {
         ));
 
         // Unknown codes must be rejected, never misparsed.
-        for type_code in [0u8, 25, 200] {
+        for type_code in [0u8, 26, 200] {
             let bytes = [CODEC_VERSION, type_code];
             assert!(matches!(
                 decode_command(&bytes),
@@ -1051,7 +1069,15 @@ mod tests {
                 any::<u32>()
             )
                 .prop_map(
-                    |(node_id, node_epoch, http_address, slots, protocol_addresses, wal, lease)| {
+                    |(
+                        node_id,
+                        node_epoch,
+                        http_address,
+                        slots,
+                        protocol_addresses,
+                        wal,
+                        timeout,
+                    )| {
                         MetadataCommand::RegisterNode(Registration {
                             wal,
                             node_id,
@@ -1059,7 +1085,7 @@ mod tests {
                             http_address,
                             slots,
                             protocol_addresses,
-                            lease: Duration::from_millis(u64::from(lease)),
+                            timeout: Duration::from_millis(u64::from(timeout)),
                         })
                     }
                 ),

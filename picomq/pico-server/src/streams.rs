@@ -118,6 +118,7 @@ impl Streams {
         let stream = match held {
             Some(stream) => stream,
             None => {
+                let _open = self.open_lock.lock().await;
                 self.check_running()?;
                 let options = OpenStreamOptions {
                     epoch: self.next_epoch(stream_id),

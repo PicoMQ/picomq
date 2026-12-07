@@ -60,9 +60,6 @@ pub struct NodeConfig {
     /// How long a node may go without a heartbeat before the cluster fences
     /// it.
     pub node_timeout: Duration,
-    /// How long this node keeps acknowledging writes from a disk WAL
-    /// without a successful heartbeat.
-    pub lease: Duration,
     pub max_groups: usize,
     pub engine: Config,
 }
@@ -89,7 +86,6 @@ impl Default for NodeConfig {
             cluster_id: "picomq".to_owned(),
             heartbeat_interval: Duration::from_secs(5),
             node_timeout: Duration::from_secs(30),
-            lease: Duration::from_secs(30),
             max_groups: crate::group::DEFAULT_MAX_GROUPS,
             engine: Config::default(),
         }
@@ -126,6 +122,23 @@ impl PicoNode {
         object_storage: Arc<dyn ObjectStorageTrait>,
         wal: Arc<dyn Wal>,
     ) -> Result<Self, ServiceError> {
+        sink.sync().await?;
+        let recorded = views.load().state.opening_count(config.node_id) > 0;
+        if recorded && !wal.formatted(config.node_id).await? {
+            return Err(ServiceError::with_message(
+                crate::ErrorKind::Conflict,
+                None,
+                false,
+                format!(
+                    "node {} holds open streams whose records were in its WAL, and {} is not formatted. Release the node, then start it again",
+                    config.node_id,
+                    wal.location()
+                ),
+            ));
+        }
+
+        let silence_limit =
+            (WalKind::of(&wal.location()) == WalKind::Disk).then_some(config.node_timeout);
         let handle = MetadataNodeHandle::register(
             sink,
             views.clone(),
@@ -136,10 +149,7 @@ impl PicoNode {
                 slots: config.slots,
                 protocol_addresses: config.protocol_addresses.clone(),
                 wal: wal.location(),
-                lease: match WalKind::of(&wal.location()) {
-                    WalKind::Disk => config.lease,
-                    WalKind::Object => Duration::ZERO,
-                },
+                timeout: config.node_timeout,
             },
         )
         .await?;
@@ -155,11 +165,7 @@ impl PicoNode {
             }
         };
 
-        let release = Arc::new(Release::new(
-            handle.proposer(),
-            views.clone(),
-            engine.clone(),
-        ));
+        let release = Arc::new(Release::new(handle.clone(), views.clone()));
         let release_watch = release.spawn_watch(config.heartbeat_interval);
 
         let kv_client = handle.kv_client();
@@ -173,6 +179,7 @@ impl PicoNode {
             kv_client.clone(),
             views.clone(),
             Arc::new(StreamWaiterRegistry::new()),
+            silence_limit,
         ));
 
         let topics = Arc::new(Topics::new(
@@ -231,7 +238,7 @@ impl PicoNode {
         let node = handle.proposer();
 
         let view = handle.views().load();
-        if !view.state.holds_open_streams(node.node_id) {
+        if view.state.opening_count(node.node_id) == 0 {
             wal.format(node).await?;
         }
         let log = wal.open(node).await?;
@@ -443,9 +450,6 @@ impl PicoNode {
         tokio::spawn(takeover.run(leadership, tick))
     }
 
-    /// Ends a fenced disk WAL node's ownership once its lease has run out:
-    /// its open streams close at what object storage holds, and what was
-    /// only on its disk is given up.
     pub async fn release(&self, node_id: i32) -> Result<Released, ServiceError> {
         self.release.release(node_id).await
     }
@@ -504,9 +508,9 @@ impl PicoNode {
 
 /// Keeps this node's membership: heartbeats every interval and stops the
 /// node once its registration is fenced or replaced. A node cut off from the
-/// metadata log keeps serving. If the cluster fences it meanwhile, a takeover
-/// of its object WAL stops its writes, while the streams of a disk WAL node
-/// wait for it. Either way it stops as soon as it can see the fence.
+/// metadata log keeps serving. If the cluster fences it meanwhile, taking
+/// over its object WAL stops its writes, and a disk WAL node stops
+/// acknowledging by itself. It stops as soon as it can see the fence.
 fn spawn_liveness(
     handle: MetadataNodeHandle,
     interval: Duration,
@@ -539,15 +543,14 @@ fn spawn_liveness(
     })
 }
 
-/// Stops the node once its WAL is fenced: another node took its object WAL
-/// over, or its disk WAL failed a write.
+/// Stops the node once its WAL is fenced or has failed.
 struct FenceHandler(watch::Sender<bool>);
 
 #[async_trait]
 impl StorageFailureHandler for FenceHandler {
     async fn handle(&self, error: &StreamError) {
-        if let StreamError::Wal(WalError::Fenced { .. }) = error {
-            tracing::error!(%error, "this node's WAL is fenced, stopping");
+        if let StreamError::Wal(WalError::Fenced { .. } | WalError::Failed(_)) = error {
+            tracing::error!(%error, "this node's WAL takes no more writes, stopping");
             self.0.send_replace(true);
         }
     }

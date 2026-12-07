@@ -108,22 +108,15 @@ pub struct ServerConfig {
     pub kafka: KafkaConfig,
     pub meta_backend: MetaBackend,
     pub storage_uri: String,
-    /// WAL location: a bucket URI or a disk. Defaults to the data bucket
-    /// (with the next bucket id) when unset.
+    /// WAL location. Defaults to the data bucket (with the next bucket id)
+    /// when unset.
     pub wal_uri: Option<String>,
-    /// How often the WAL is uploaded even below the upload threshold. Zero
-    /// turns the timer off. Defaults to what the WAL kind asks for when
-    /// unset. Replaces `engine.wal_upload_interval_ms`.
     pub wal_upload_interval: Option<Duration>,
     pub cluster_id: String,
     pub routing_mode: RoutingMode,
     pub slots: u32,
     pub heartbeat_interval: Duration,
     pub node_timeout: Duration,
-    /// How long this node keeps acknowledging writes from a disk WAL
-    /// without a successful heartbeat. Defaults to the node timeout when
-    /// unset.
-    pub lease: Option<Duration>,
     pub max_groups: usize,
     pub long_poll_timeout: Duration,
     pub sse_max_duration: Duration,
@@ -169,7 +162,6 @@ impl Default for ServerConfig {
             slots: 1,
             heartbeat_interval: Duration::from_secs(5),
             node_timeout: Duration::from_secs(30),
-            lease: None,
             max_groups: picomq_server::DEFAULT_MAX_GROUPS,
             long_poll_timeout: Duration::from_secs(25),
             sse_max_duration: Duration::from_secs(55),
@@ -212,10 +204,6 @@ impl ServerConfig {
         self.wal_uri
             .clone()
             .unwrap_or_else(|| derive_wal_uri(&self.storage_uri))
-    }
-
-    pub fn lease(&self) -> Duration {
-        self.lease.unwrap_or(self.node_timeout)
     }
 
     pub fn wal_upload_interval(&self) -> Duration {
@@ -261,21 +249,6 @@ mod tests {
         assert_eq!(unset.wal_upload_interval(), Duration::from_secs(10));
         assert_eq!(set.wal_upload_interval(), Duration::from_secs(1));
         assert_eq!(off.wal_upload_interval(), Duration::ZERO);
-    }
-
-    #[test]
-    fn the_lease_is_the_node_timeout_unless_one_is_set() {
-        let unset = ServerConfig {
-            node_timeout: Duration::from_secs(12),
-            ..Default::default()
-        };
-        let set = ServerConfig {
-            lease: Some(Duration::from_secs(60)),
-            ..Default::default()
-        };
-
-        assert_eq!(unset.lease(), Duration::from_secs(12));
-        assert_eq!(set.lease(), Duration::from_secs(60));
     }
 
     #[test]

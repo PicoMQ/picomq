@@ -41,9 +41,7 @@ pub struct Registration {
     pub slots: u32,
     pub protocol_addresses: std::collections::BTreeMap<String, String>,
     pub wal: String,
-    /// How long the node keeps acknowledging writes without a successful
-    /// heartbeat. Zero when its acknowledgements need no lease.
-    pub lease: Duration,
+    pub timeout: Duration,
 }
 
 /// A command in the replicated metadata log.
@@ -52,10 +50,7 @@ pub enum MetadataCommand {
     /// Registers a node and assigns its epoch: the requested epoch, or one
     /// past the stored epoch when that is not higher. The new epoch fences
     /// every earlier incarnation. An empty `http_address`,
-    /// `protocol_addresses` or `wal` keeps the stored value. The `lease` always
-    /// replaces the stored one. A `wal`
-    /// other than the stored one is rejected while the node holds open
-    /// streams, whose unrecovered records are in the stored one.
+    /// `protocol_addresses` or `wal` keeps the stored value.
     RegisterNode(Registration),
 
     /// Sets a registered node's placement weight.
@@ -77,6 +72,12 @@ pub enum MetadataCommand {
         node_id: i32,
         node_epoch: i64,
         heartbeats: u64,
+    },
+
+    ReleaseNode {
+        proposer: Proposer,
+        node_id: i32,
+        node_epoch: i64,
     },
 
     /// Puts a stream without a live owner on `node_id`, or on the least
@@ -269,6 +270,7 @@ impl MetadataCommand {
             MetadataCommand::Heartbeat { .. } => 22,
             MetadataCommand::FenceNode { .. } => 23,
             MetadataCommand::SetNodeSlots { .. } => 24,
+            MetadataCommand::ReleaseNode { .. } => 25,
         }
     }
 
@@ -280,6 +282,7 @@ impl MetadataCommand {
             MetadataCommand::SetNodeSlots { proposer, .. }
             | MetadataCommand::Heartbeat { proposer }
             | MetadataCommand::FenceNode { proposer, .. }
+            | MetadataCommand::ReleaseNode { proposer, .. }
             | MetadataCommand::PlaceStream { proposer, .. }
             | MetadataCommand::CreateStream { proposer }
             | MetadataCommand::OpenStream { proposer, .. }

@@ -26,7 +26,8 @@ module "instances" {
         secrets     = var.secrets
         log_group   = aws_cloudwatch_log_group.nodes.name
         log_stream  = "node-${key}"
-        devices     = local.devices[key]
+        wal_path    = local.wal_path
+        wal_device  = lookup(local.wal_devices, key, null)
       })
     }
   }

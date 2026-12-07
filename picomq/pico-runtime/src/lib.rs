@@ -60,8 +60,6 @@ pub enum RuntimeError {
         interval: Duration,
         timeout: Duration,
     },
-    #[error("lease {lease:?} must exceed the heartbeat interval {interval:?}")]
-    Lease { interval: Duration, lease: Duration },
     #[error("disk WAL: {0}")]
     DiskHost(#[source] std::io::Error),
     #[error("tls: {0}")]
@@ -102,13 +100,6 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         return Err(RuntimeError::Liveness {
             interval: config.heartbeat_interval,
             timeout: config.node_timeout,
-        });
-    }
-
-    if config.lease() <= config.heartbeat_interval {
-        return Err(RuntimeError::Lease {
-            interval: config.heartbeat_interval,
-            lease: config.lease(),
         });
     }
 
@@ -186,7 +177,6 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         cluster_id: config.cluster_id.clone(),
         heartbeat_interval: config.heartbeat_interval,
         node_timeout: config.node_timeout,
-        lease: config.lease(),
         max_groups: config.max_groups,
         engine,
     };

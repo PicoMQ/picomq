@@ -34,7 +34,7 @@ variables {
   task_policies           = {}
 }
 
-run "a_node_attaches_its_own_wal_volume_only" {
+run "a_node_attaches_its_wal_volume" {
   command = plan
 
   module {
@@ -47,7 +47,6 @@ run "a_node_attaches_its_own_wal_volume_only" {
       endpoint        = "http://pico-${i}.picomq.internal"
       kafka_advertise = "kafka.picomq.internal:${9091 + i}"
       subnet_id       = "subnet-1"
-      zone            = "us-east-1a"
     } }
     wal_volumes = { for i in range(1, 4) : tostring(i) => format("vol-%017d", i) }
   }
@@ -75,7 +74,6 @@ run "a_node_without_a_wal_volume_attaches_none" {
       endpoint        = "http://pico-${i}.picomq.internal"
       kafka_advertise = "kafka.picomq.internal:${9091 + i}"
       subnet_id       = "subnet-1"
-      zone            = "us-east-1a"
     } }
     wal_volumes = {}
   }

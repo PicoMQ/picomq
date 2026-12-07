@@ -108,6 +108,7 @@ pub struct S3StreamService {
     kv: MetadataKvClient,
     views: Arc<ViewPublisher>,
     waiters: Arc<StreamWaiterRegistry>,
+    silence_limit: Option<Duration>,
     gates: Mutex<HashMap<String, Arc<Gate>>>,
     producers: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Producers>>>>,
     producer_ids: tokio::sync::Mutex<IdLease>,
@@ -134,12 +135,14 @@ impl S3StreamService {
         kv: MetadataKvClient,
         views: Arc<ViewPublisher>,
         waiters: Arc<StreamWaiterRegistry>,
+        silence_limit: Option<Duration>,
     ) -> Self {
         Self {
             streams,
             kv,
             views,
             waiters,
+            silence_limit,
             gates: Mutex::new(HashMap::new()),
             producers: Mutex::new(HashMap::new()),
             producer_ids: tokio::sync::Mutex::new(IdLease::default()),
@@ -269,7 +272,7 @@ impl S3StreamService {
     }
 
     pub async fn begin_append(&self, log: &Log) -> Result<Append<'_>, ServiceError> {
-        self.check_lease()?;
+        self.check_contact()?;
         let key = log.key();
         let gate = self.gate_of(&key);
         let op = gate.op.clone().lock_owned().await;
@@ -306,7 +309,7 @@ impl S3StreamService {
         log: &Log,
         payload: Bytes,
     ) -> Result<SubmittedBatchAppend, ServiceError> {
-        self.check_lease()?;
+        self.check_contact()?;
         let headers = parse_batches(&payload)?;
         let producer = headers[0].producer;
         let record_count = headers
@@ -413,7 +416,7 @@ impl S3StreamService {
         }
         self.forget_sessions(submitted.stream_id, &submitted.expired)
             .await;
-        self.check_lease()?;
+        self.check_contact()?;
 
         Ok(AppendBatchResult {
             base_offset: submitted.base_offset,
@@ -720,8 +723,11 @@ impl S3StreamService {
         self.producers.lock().unwrap().clear();
     }
 
-    fn check_lease(&self) -> Result<(), ServiceError> {
-        if self.streams.node().holds_lease() {
+    fn check_contact(&self) -> Result<(), ServiceError> {
+        let silent = self
+            .silence_limit
+            .is_some_and(|limit| self.streams.node().silent_for() >= limit);
+        if !silent {
             return Ok(());
         }
 
@@ -729,7 +735,7 @@ impl S3StreamService {
             ErrorKind::Unavailable,
             None,
             false,
-            "this node has not reached the cluster for longer than its lease, so it acknowledges no write",
+            "this node has not reached the cluster for its node timeout, so it acknowledges no write",
         ))
     }
 
@@ -1102,7 +1108,7 @@ impl Append<'_> {
             tracing::warn!(%error, log = %key, "producer checkpoint not written, replay covers it");
         }
         service.forget_sessions(stream_id, &expired).await;
-        service.check_lease()?;
+        service.check_contact()?;
 
         Ok(Committed {
             next_offset,

@@ -273,7 +273,6 @@ pub async fn wait_ready(admin: &str) {
     }
 }
 
-/// Writes `0..` to a topic until finished, and keeps every acknowledged value.
 pub struct Writer {
     stop: Arc<AtomicBool>,
     acked: Arc<Mutex<Vec<String>>>,
@@ -335,8 +334,6 @@ impl Writer {
     }
 }
 
-/// Every value in the first `partitions` of `topic`, from the beginning to
-/// the end each partition has when the read starts.
 pub async fn read_partitions(harness: &Harness, topic: &str, partitions: i32) -> Vec<String> {
     let consumer: StreamConsumer = harness
         .kafka()

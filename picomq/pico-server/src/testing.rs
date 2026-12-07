@@ -84,7 +84,7 @@ impl Disks {
     pub fn host(&self, node_id: i32) -> Arc<MemoryHost> {
         let mut hosts = self.hosts.lock().unwrap();
         let host = hosts.entry(node_id).or_insert_with(|| {
-            let host = MemoryHost::new();
+            let host = MemoryHost::default();
             host.attach(path(node_id), unformatted());
 
             Arc::new(host)

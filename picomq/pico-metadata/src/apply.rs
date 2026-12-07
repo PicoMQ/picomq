@@ -52,6 +52,11 @@ fn apply_inner(
             node_epoch,
             heartbeats,
         } => fence_node(state, *proposer, *node_id, *node_epoch, *heartbeats),
+        MetadataCommand::ReleaseNode {
+            node_id,
+            node_epoch,
+            ..
+        } => release_node(state, *node_id, *node_epoch),
         MetadataCommand::PlaceStream {
             stream_id, node_id, ..
         } => place_stream(state, *stream_id, *node_id),
@@ -140,7 +145,7 @@ fn register_node(
         slots,
         protocol_addresses,
         wal,
-        lease,
+        timeout,
     } = registration.clone();
     let stored = state.nodes.get(&node_id).cloned();
     let stored = stored.as_ref();
@@ -164,7 +169,7 @@ fn register_node(
                 stored.map(|node| &node.protocol_addresses),
             ),
             wal,
-            lease,
+            timeout,
             heartbeats: stored.map_or(0, |node| node.heartbeats),
             fenced: false,
         },
@@ -180,7 +185,7 @@ fn check_wal_recovered(
     let Some(node) = stored.filter(|node| node.wal != wal) else {
         return Ok(());
     };
-    if !state.holds_open_streams(node.node_id) {
+    if state.opening_count(node.node_id) == 0 {
         return Ok(());
     }
 
@@ -245,6 +250,38 @@ fn fence_node(
             Ok(MetadataResult::Unit)
         }
     }
+}
+
+fn release_node(
+    state: &mut MetadataState,
+    node_id: i32,
+    node_epoch: i64,
+) -> Result<MetadataResult, MetadataError> {
+    let fenced = state
+        .nodes
+        .get(&node_id)
+        .is_some_and(|node| node.fenced && node.epoch == node_epoch);
+    if !fenced {
+        return Err(MetadataError::Redundant {
+            message: format!("node {node_id} is not fenced at epoch {node_epoch}"),
+        });
+    }
+
+    let open: Vec<u64> = state
+        .opening_by_node
+        .range((node_id, 0)..=(node_id, u64::MAX))
+        .map(|((_, stream_id), ())| *stream_id)
+        .collect();
+    for stream_id in &open {
+        let stream = require_stream(state, *stream_id)?;
+
+        state.put_stream(StreamRow {
+            state: StreamState::Closed,
+            ..stream
+        });
+    }
+
+    Ok(MetadataResult::Id(open.len() as u64))
 }
 
 fn kept<T: Clone + Default + PartialEq>(given: T, stored: Option<&T>) -> T {
@@ -2549,6 +2586,13 @@ mod tests {
                         heartbeats: h,
                     }
                 }),
+                (node.clone(), node.clone()).prop_map(|((p, pe), (n, e))| {
+                    MetadataCommand::ReleaseNode {
+                        proposer: Proposer::new(p, pe),
+                        node_id: n,
+                        node_epoch: e,
+                    }
+                }),
                 (node.clone(), stream_id.clone(), epoch.clone()).prop_map(|((n, ne), s, e)| {
                     MetadataCommand::OpenStream {
                         proposer: Proposer::new(n, ne),
@@ -2924,26 +2968,98 @@ mod tests {
     }
 
     #[test]
-    fn a_registration_replaces_the_stored_lease() {
+    fn a_registration_replaces_the_stored_timeout() {
         let mut state = MetadataState::new();
-        let leased = Registration {
+        let first = Registration {
             node_id: NODE_1,
             node_epoch: EPOCH_1,
             slots: 1,
-            lease: std::time::Duration::from_secs(30),
+            timeout: std::time::Duration::from_secs(30),
             ..Default::default()
         };
-        let unleased = Registration {
-            lease: std::time::Duration::ZERO,
-            ..leased.clone()
+        let second = Registration {
+            timeout: std::time::Duration::from_secs(10),
+            ..first.clone()
         };
 
-        apply(&mut state, &MetadataCommand::RegisterNode(leased)).unwrap();
-        let announced = state.nodes[&NODE_1].lease;
-        apply(&mut state, &MetadataCommand::RegisterNode(unleased)).unwrap();
+        apply(&mut state, &MetadataCommand::RegisterNode(first)).unwrap();
+        let announced = state.nodes[&NODE_1].timeout;
+        apply(&mut state, &MetadataCommand::RegisterNode(second)).unwrap();
 
         assert_eq!(announced, std::time::Duration::from_secs(30));
-        assert_eq!(state.nodes[&NODE_1].lease, std::time::Duration::ZERO);
+        assert_eq!(
+            state.nodes[&NODE_1].timeout,
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    fn release(
+        state: &mut MetadataState,
+        proposer: Proposer,
+        node_id: i32,
+        node_epoch: i64,
+    ) -> Result<MetadataResult, MetadataError> {
+        let release = MetadataCommand::ReleaseNode {
+            proposer,
+            node_id,
+            node_epoch,
+        };
+
+        apply(state, &release)
+    }
+
+    #[test]
+    fn a_release_closes_every_open_stream_of_a_fenced_node_and_no_other() {
+        let mut state = setup();
+        let held = [
+            create(&mut state, NODE_1, EPOCH_1),
+            create(&mut state, NODE_1, EPOCH_1),
+        ];
+        let elsewhere = create(&mut state, NODE_2, EPOCH_2);
+        for stream_id in held {
+            open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
+        }
+        open(&mut state, NODE_2, EPOCH_2, elsewhere, 0).unwrap();
+        fence(&mut state, NODE_1, EPOCH_1).unwrap();
+
+        let released = release(&mut state, Proposer::new(NODE_2, EPOCH_2), NODE_1, EPOCH_1);
+
+        assert_eq!(released, Ok(MetadataResult::Id(2)));
+        for stream_id in held {
+            assert_eq!(state.streams[&stream_id].state, StreamState::Closed);
+        }
+        assert_eq!(state.streams[&elsewhere].state, StreamState::Opened);
+        assert_eq!(state.opening_count(NODE_1), 0);
+    }
+
+    #[test]
+    fn a_release_is_refused_for_a_live_node_and_for_another_epoch() {
+        let mut state = setup();
+        let stream_id = create(&mut state, NODE_1, EPOCH_1);
+        open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
+        let releaser = Proposer::new(NODE_2, EPOCH_2);
+
+        let live = release(&mut state, releaser, NODE_1, EPOCH_1);
+        fence(&mut state, NODE_1, EPOCH_1).unwrap();
+        let stale = release(&mut state, releaser, NODE_1, EPOCH_1 - 1);
+
+        assert!(matches!(live, Err(MetadataError::Redundant { .. })));
+        assert!(matches!(stale, Err(MetadataError::Redundant { .. })));
+        assert_eq!(state.streams[&stream_id].state, StreamState::Opened);
+    }
+
+    #[test]
+    fn a_second_release_closes_nothing() {
+        let mut state = setup();
+        let stream_id = create(&mut state, NODE_1, EPOCH_1);
+        open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
+        fence(&mut state, NODE_1, EPOCH_1).unwrap();
+        let releaser = Proposer::new(NODE_2, EPOCH_2);
+        release(&mut state, releaser, NODE_1, EPOCH_1).unwrap();
+
+        let again = release(&mut state, releaser, NODE_1, EPOCH_1);
+
+        assert_eq!(again, Ok(MetadataResult::Id(0)));
     }
 
     #[test]
