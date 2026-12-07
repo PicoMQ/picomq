@@ -25,8 +25,8 @@ node_count = 3
 # postgres_url = "postgres://picomq:secret@db.example.com:5432/picomq"
 
 # The created RDS instance.
-# db_multi_az       = true
-# db_instance_class = "db.t4g.micro"
+# postgres_multi_az       = true
+# postgres_instance_class = "db.t4g.micro"
 
 # Existing bucket. Omit to create one.
 # bucket = "my-picomq-data"

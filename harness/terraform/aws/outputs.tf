@@ -6,8 +6,8 @@ output "zones" {
   value = { for key, node in module.network.nodes : key => node.zone }
 }
 
-output "alb_dns_name" {
-  value = module.network.alb_dns_name
+output "http_dns_name" {
+  value = module.network.http_dns_name
 }
 
 output "kafka_bootstrap" {
@@ -18,8 +18,8 @@ output "kafka_brokers" {
   value = { for key, node in module.network.nodes : key => node.kafka_advertise }
 }
 
-output "kafka_nlb_dns_name" {
-  value = module.network.kafka_nlb_dns_name
+output "kafka_dns_name" {
+  value = module.network.kafka_dns_name
 }
 
 output "vpc_id" {
@@ -47,7 +47,7 @@ output "node_security_group" {
 }
 
 output "wal_volume_ids" {
-  value = module.storage.wal_volumes
+  value = module.storage.wal_volume_ids
 }
 
 output "repository_url" {

@@ -34,7 +34,7 @@ module "instances" {
 }
 
 resource "aws_volume_attachment" "wal" {
-  for_each = var.wal_volumes
+  for_each = var.wal_volume_ids
 
   device_name = "/dev/sdf"
   volume_id   = each.value

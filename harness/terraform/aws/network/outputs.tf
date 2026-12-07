@@ -42,14 +42,14 @@ output "kafka_target_group_arns" {
   depends_on = [aws_lb_listener.kafka]
 }
 
-output "alb_dns_name" {
-  value = aws_lb.this.dns_name
+output "http_dns_name" {
+  value = aws_lb.http.dns_name
 }
 
 output "kafka_host" {
   value = local.kafka_host
 }
 
-output "kafka_nlb_dns_name" {
+output "kafka_dns_name" {
   value = aws_lb.kafka.dns_name
 }

@@ -28,7 +28,7 @@ Terminal 1, leave it open (it prints `Waiting for connections...` and stays ther
 
 ```bash
 export AWS_PROFILE=picomq-support AWS_REGION=us-east-1
-ALB=$(cd harness/terraform/aws && terraform output -raw alb_dns_name)
+ALB=$(cd harness/terraform/aws && terraform output -raw http_dns_name)
 TASK=$(aws ecs list-tasks --cluster picomq --service-name picomq-1 --query 'taskArns[0]' --output text)
 RUNTIME=$(aws ecs describe-tasks --cluster picomq --tasks $TASK --query 'tasks[0].containers[0].runtimeId' --output text)
 

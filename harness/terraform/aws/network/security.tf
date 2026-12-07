@@ -2,9 +2,9 @@ data "aws_vpc" "selected" {
   id = local.vpc_id
 }
 
-resource "aws_security_group" "alb" {
-  name_prefix = "${var.project}-alb-"
-  description = "Internal ALB for PicoMQ protocol traffic"
+resource "aws_security_group" "http" {
+  name_prefix = "${var.project}-http-"
+  description = "Internal load balancer for PicoMQ HTTP traffic"
   vpc_id      = local.vpc_id
 
   ingress {
@@ -23,7 +23,7 @@ resource "aws_security_group" "alb" {
   }
 
   tags = {
-    Name = "${var.project}-alb"
+    Name = "${var.project}-http"
   }
 
   lifecycle {
@@ -37,19 +37,19 @@ resource "aws_security_group" "node" {
   vpc_id      = local.vpc_id
 
   ingress {
-    description     = "Protocol from the ALB"
+    description     = "HTTP from the load balancer"
     from_port       = local.ports.http
     to_port         = local.ports.http
     protocol        = "tcp"
-    security_groups = [aws_security_group.alb.id]
+    security_groups = [aws_security_group.http.id]
   }
 
   ingress {
-    description     = "Admin health from the ALB"
+    description     = "Admin health checks from the load balancer"
     from_port       = local.ports.admin
     to_port         = local.ports.admin
     protocol        = "tcp"
-    security_groups = [aws_security_group.alb.id]
+    security_groups = [aws_security_group.http.id]
   }
 
   ingress {

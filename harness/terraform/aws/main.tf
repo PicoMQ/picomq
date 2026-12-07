@@ -29,8 +29,8 @@ module "storage" {
   region                  = var.region
   create_postgres         = local.create_postgres
   postgres_url            = var.postgres_url
-  db_instance_class       = var.db_instance_class
-  db_multi_az             = var.db_multi_az
+  postgres_instance_class = var.postgres_instance_class
+  postgres_multi_az       = var.postgres_multi_az
   bucket                  = var.bucket
   bootstrap_token         = var.bootstrap_token
   create_wal_volumes      = var.wal == "disk"
@@ -62,7 +62,7 @@ module "compute" {
   node_security_group     = module.network.node_security_group
   node_target_group_arns  = module.network.node_target_group_arns
   kafka_target_group_arns = module.network.kafka_target_group_arns
-  wal_volumes             = module.storage.wal_volumes
+  wal_volume_ids          = module.storage.wal_volume_ids
   settings                = merge(module.storage.settings, var.settings)
   secrets                 = module.storage.secrets
   execution_policies      = { secrets = module.storage.policies.secrets }

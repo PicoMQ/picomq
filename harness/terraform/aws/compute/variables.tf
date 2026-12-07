@@ -70,7 +70,7 @@ variable "kafka_target_group_arns" {
   type = map(string)
 }
 
-variable "wal_volumes" {
+variable "wal_volume_ids" {
   type = map(string)
 }
 
