@@ -70,6 +70,7 @@ handler() {
 
 if [ "${1:-}" = supports ]; then
   [ $# -eq 3 ] || usage
+  [ -n "${PICO_NODE_INSTANCES:-}" ] || exit 1
   declare -F "$(handler "$3" "$2")" >/dev/null || exit 1
   exit 0
 fi
@@ -78,6 +79,7 @@ fi
 action="$1"
 shift
 
+: "${PICO_NODE_INSTANCES:?set PICO_NODE_INSTANCES to the node instances, as 1=i-...,2=i-...}"
 scope="${1%%-*}"
 instances=()
 for target in "$@"; do

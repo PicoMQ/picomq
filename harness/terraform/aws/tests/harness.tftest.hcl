@@ -19,11 +19,11 @@ mock_provider "aws" {
     values = { value = "ami-0123456789abcdef0" }
   }
   override_data {
-    target = module.clients.module.instances.data.aws_ec2_instance_type.this
+    target = module.client.module.instances.data.aws_ec2_instance_type.this
     values = { supported_architectures = ["x86_64"] }
   }
   override_data {
-    target = module.clients.module.instances.data.aws_ssm_parameter.ami
+    target = module.client.module.instances.data.aws_ssm_parameter.ami
     values = { value = "ami-0123456789abcdef0" }
   }
 }
@@ -43,7 +43,7 @@ run "defaults_are_one_fargate_node_with_an_object_wal" {
   }
 }
 
-run "nodes_spread_over_every_zone" {
+run "nodes_alternate_over_the_zones_of_the_created_subnets" {
   command = plan
 
   variables {

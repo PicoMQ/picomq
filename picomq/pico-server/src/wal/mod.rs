@@ -1,6 +1,3 @@
-//! A node's access to write-ahead logs: its own, opened at its registered
-//! epoch, and a fenced node's object WAL, opened to recover it.
-
 mod disk;
 mod object;
 
@@ -46,40 +43,20 @@ pub(crate) fn takeover_request(fenced: Proposer, location: &str) -> FailoverRequ
     }
 }
 
-pub(crate) async fn take_over(
-    local: &dyn Wal,
-    request: &FailoverRequest,
-) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
-    match WalKind::of(&request.wal_config) {
-        WalKind::Object => local.take_over(request).await,
-        WalKind::Disk => Err(StreamError::Unexpected(format!(
-            "the disk WAL of node {} is recovered only by that node",
-            request.node_id
-        ))),
-    }
-}
-
 fn node_and_epoch(node: Proposer) -> (u32, u64) {
     (node.node_id as u32, node.node_epoch as u64)
 }
 
 #[async_trait]
 pub trait Wal: Send + Sync {
-    /// Where the WAL lives, recorded on the node's registration.
     fn location(&self) -> String;
 
-    async fn formatted(&self, _node_id: i32) -> Result<bool, StreamError> {
-        Ok(true)
-    }
+    async fn formatted(&self, node: Proposer) -> Result<bool, StreamError>;
 
-    async fn format(&self, _node: Proposer) -> Result<(), StreamError> {
-        Ok(())
-    }
+    async fn format(&self, node: Proposer) -> Result<(), StreamError>;
 
-    /// Opens this node's WAL.
     async fn open(&self, node: Proposer) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError>;
 
-    /// Opens a fenced node's object WAL to recover it, fencing its writer.
     async fn take_over(
         &self,
         request: &FailoverRequest,
@@ -88,7 +65,7 @@ pub trait Wal: Send + Sync {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{CLUSTER, Disks, OBJECT_WAL, location};
+    use crate::testing::{CLUSTER, OBJECT_WAL};
 
     use super::*;
 
@@ -121,20 +98,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_disk_wal_is_not_taken_over() {
-        let disks = Disks::default();
-        let local = DiskWal::new(CLUSTER, &location(1), disks.host(1));
-        let request = takeover_request(Proposer::new(2, 1), &location(2));
-
-        let refused = take_over(&local, &request).await.err().unwrap();
-
-        assert!(
-            refused.to_string().contains("only by that node"),
-            "{refused}"
-        );
-    }
-
-    #[tokio::test]
     async fn an_object_wal_is_taken_over_through_this_nodes_wal() {
         let directory = tempfile::tempdir().unwrap();
         let bucket = format!("1@file://{}", directory.path().display());
@@ -142,7 +105,7 @@ mod tests {
         let local = ObjectWal::from_location(CLUSTER, &bucket).unwrap();
         local.open(fenced).await.unwrap();
 
-        let taken = take_over(&local, &takeover_request(fenced, &bucket)).await;
+        let taken = local.take_over(&takeover_request(fenced, &bucket)).await;
 
         assert!(taken.is_ok());
     }

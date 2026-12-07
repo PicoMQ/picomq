@@ -14,10 +14,6 @@ variable "private_subnet_ids" {
   type = list(string)
 }
 
-variable "created_subnet_count" {
-  type = number
-}
-
 variable "create_s3_endpoint" {
   type = bool
 }

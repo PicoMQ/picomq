@@ -37,12 +37,9 @@ async fn run_gate(total: u64) {
     let (sink, views) = SqlSink::open(store.clone(), config()).await.unwrap();
     let sink = Arc::new(sink);
     sink.propose(MetadataCommand::RegisterNode(Registration {
-        wal: String::new(),
         node_id: NODE,
         node_epoch: EPOCH,
-        http_address: String::new(),
         slots: 1,
-        protocol_addresses: Default::default(),
         ..Default::default()
     }))
     .await

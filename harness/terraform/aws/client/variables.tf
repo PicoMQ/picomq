@@ -6,11 +6,11 @@ variable "region" {
   type = string
 }
 
-variable "create_client" {
+variable "create" {
   type = bool
 }
 
-variable "client_instance_type" {
+variable "instance_type" {
   type = string
 }
 
@@ -41,10 +41,10 @@ variable "private_subnet_ids" {
   type = list(string)
 }
 
-variable "client_security_group" {
+variable "security_group" {
   type = string
 }
 
-variable "client_policies" {
+variable "policies" {
   type = map(string)
 }

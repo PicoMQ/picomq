@@ -66,7 +66,7 @@ impl Release {
     }
 
     fn clock(&self) -> u64 {
-        u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        picomq_common::millis(self.started.elapsed())
     }
 
     pub(crate) async fn release(&self, node_id: i32) -> Result<Released, ServiceError> {

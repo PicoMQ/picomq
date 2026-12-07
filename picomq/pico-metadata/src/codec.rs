@@ -14,7 +14,7 @@ use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 
 /// Current command and result wire version. A layout change bumps it and
 /// keeps reading every earlier version, because a metadata log holds the
-/// commands of the releases that wrote it.
+/// commands of the versions that wrote it.
 pub const CODEC_VERSION: u8 = 1;
 
 const TIMEOUT_VERSION: u8 = 1;
@@ -185,7 +185,7 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
             buf.put_u32_le(*slots);
             put_str_map(buf, protocol_addresses);
             put_str(buf, wal);
-            buf.put_u64_le(millis(*timeout));
+            buf.put_u64_le(picomq_common::millis(*timeout));
         }
         MetadataCommand::SetNodeSlots { node_id, slots, .. } => {
             buf.put_i32_le(*node_id);
@@ -461,15 +461,15 @@ fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, Cod
             node_epoch: get_i64(buf)?,
             heartbeats: get_u64(buf)?,
         },
-        25 => MetadataCommand::ReleaseNode {
-            proposer: get_proposer(buf)?,
-            node_id: get_i32(buf)?,
-            node_epoch: get_i64(buf)?,
-        },
         24 => MetadataCommand::SetNodeSlots {
             proposer: get_proposer(buf)?,
             node_id: get_i32(buf)?,
             slots: get_u32(buf)?,
+        },
+        25 => MetadataCommand::ReleaseNode {
+            proposer: get_proposer(buf)?,
+            node_id: get_i32(buf)?,
+            node_epoch: get_i64(buf)?,
         },
         other => return Err(CodecError::UnknownCommand(other)),
     })
@@ -609,10 +609,6 @@ fn get_version(buf: &mut &[u8]) -> Result<u8, CodecError> {
         return Err(CodecError::UnsupportedVersion(version));
     }
     Ok(version)
-}
-
-pub(crate) fn millis(duration: Duration) -> u64 {
-    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn ensure_drained(buf: &[u8]) -> Result<(), CodecError> {
@@ -804,12 +800,10 @@ mod tests {
                 timeout: Duration::from_secs(30),
             }),
             MetadataCommand::RegisterNode(Registration {
-                wal: String::new(),
                 node_id: 7,
                 node_epoch: 100,
                 http_address: "".into(),
                 slots: 1,
-                protocol_addresses: Default::default(),
                 ..Default::default()
             }),
             MetadataCommand::PlaceStream {

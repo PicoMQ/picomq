@@ -179,7 +179,7 @@ impl MetadataNodeHandle {
             .await?;
 
         match proposed.result {
-            MetadataResult::Id(streams) => Ok(streams),
+            MetadataResult::Count(streams) => Ok(streams),
             other => Err(MetadataError::Unexpected {
                 message: format!("unexpected release result {other:?}"),
             }),

@@ -7,7 +7,7 @@ if [ "$(id -u)" != 0 ]; then
 fi
 
 if [ -z "$${PICO_TOKEN:-}" ]; then
-  PICO_TOKEN=$(/usr/local/bin/picomq-secret ${bootstrap_secret})
+  PICO_TOKEN=$(/usr/local/bin/picomq-secret ${bootstrap_secret_arn})
 fi
 : "$${PICO_ENDPOINT:=${endpoint}}"
 %{ if admin_endpoint != null ~}

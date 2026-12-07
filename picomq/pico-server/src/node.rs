@@ -12,8 +12,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use picomq_auth::Authorizer;
 use picomq_metadata::{
-    CommandSink, MetadataError, MetadataNodeHandle, NodeRow, PendingTransfer, Registration,
-    ViewPublisher,
+    CommandSink, MetadataError, MetadataNodeHandle, NodeRow, PendingTransfer, Proposer,
+    Registration, ViewPublisher,
 };
 use s3stream::{
     Config, Error as StreamError, ObjectStorageTrait, S3StreamBuilder, S3StreamEngine,
@@ -124,7 +124,11 @@ impl PicoNode {
     ) -> Result<Self, ServiceError> {
         sink.sync().await?;
         let recorded = views.load().state.opening_count(config.node_id) > 0;
-        if recorded && !wal.formatted(config.node_id).await? {
+        if recorded
+            && !wal
+                .formatted(Proposer::new(config.node_id, config.node_epoch))
+                .await?
+        {
             return Err(ServiceError::with_message(
                 crate::ErrorKind::Conflict,
                 None,
@@ -543,7 +547,6 @@ fn spawn_liveness(
     })
 }
 
-/// Stops the node once its WAL is fenced or has failed.
 struct FenceHandler(watch::Sender<bool>);
 
 #[async_trait]

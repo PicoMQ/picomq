@@ -281,7 +281,7 @@ fn release_node(
         });
     }
 
-    Ok(MetadataResult::Id(open.len() as u64))
+    Ok(MetadataResult::Count(open.len() as u64))
 }
 
 fn kept<T: Clone + Default + PartialEq>(given: T, stored: Option<&T>) -> T {
@@ -1240,12 +1240,9 @@ mod tests {
         apply(
             state,
             &MetadataCommand::RegisterNode(Registration {
-                wal: String::new(),
                 node_id,
                 node_epoch,
-                http_address: String::new(),
                 slots,
-                protocol_addresses: Default::default(),
                 ..Default::default()
             }),
         )
@@ -1385,12 +1382,9 @@ mod tests {
         let reregistered = apply(
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
-                wal: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1,
-                http_address: String::new(),
                 slots: 1,
-                protocol_addresses: Default::default(),
                 ..Default::default()
             }),
         )
@@ -1422,7 +1416,6 @@ mod tests {
         apply(
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
-                wal: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1,
                 http_address: "http://n1:9090".into(),
@@ -1447,12 +1440,9 @@ mod tests {
         apply(
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
-                wal: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1 + 1,
-                http_address: String::new(),
                 slots: 2,
-                protocol_addresses: Default::default(),
                 ..Default::default()
             }),
         )
@@ -1468,10 +1458,8 @@ mod tests {
         apply(
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
-                wal: String::new(),
                 node_id: NODE_1,
                 node_epoch: EPOCH_1 + 2,
-                http_address: String::new(),
                 slots: 2,
                 protocol_addresses: addrs(&[("kafka", "n1:19092")]),
                 ..Default::default()
@@ -2568,10 +2556,7 @@ mod tests {
                     MetadataCommand::RegisterNode(Registration {
                         node_id: n,
                         node_epoch: e + bump,
-                        http_address: String::new(),
                         slots: 1,
-                        protocol_addresses: Default::default(),
-                        wal: String::new(),
                         ..Default::default()
                     })
                 }),
@@ -2901,12 +2886,9 @@ mod tests {
         let reregistered = apply(
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
-                wal: String::new(),
                 node_id: NODE_2,
                 node_epoch: EPOCH_2,
-                http_address: String::new(),
                 slots: 1,
-                protocol_addresses: Default::default(),
                 ..Default::default()
             }),
         )
@@ -3024,7 +3006,7 @@ mod tests {
 
         let released = release(&mut state, Proposer::new(NODE_2, EPOCH_2), NODE_1, EPOCH_1);
 
-        assert_eq!(released, Ok(MetadataResult::Id(2)));
+        assert_eq!(released, Ok(MetadataResult::Count(2)));
         for stream_id in held {
             assert_eq!(state.streams[&stream_id].state, StreamState::Closed);
         }

@@ -6,14 +6,13 @@ use s3stream::{
     StreamState,
 };
 
-use crate::codec::millis;
 use crate::state::{
     MetadataState, NodeRow, PendingTransfer, StreamObjectRow, StreamRow, StreamSetObjectRow,
 };
 
 /// Current snapshot format version. A layout change bumps it and keeps
 /// reading every earlier version, because a node starts from the snapshot
-/// the release before it wrote.
+/// the version before it wrote.
 pub const SNAPSHOT_VERSION: u8 = 1;
 
 const TIMEOUT_VERSION: u8 = 1;
@@ -55,7 +54,7 @@ pub fn encode(state: &MetadataState) -> Bytes {
         buf.put_u32_le(node.slots);
         put_str_map(&mut buf, &node.protocol_addresses);
         put_str(&mut buf, &node.wal);
-        buf.put_u64_le(millis(node.timeout));
+        buf.put_u64_le(picomq_common::millis(node.timeout));
         buf.put_u64_le(node.heartbeats);
         buf.put_u8(u8::from(node.fenced));
     }

@@ -230,33 +230,6 @@ async fn await_fenced(client: &reqwest::Client, admin_url: &str, node_id: i32, w
     }
 }
 
-async fn kill_and_fail_over(dir: &std::path::Path, wal: impl Fn(i32) -> String) {
-    let Stranded {
-        client,
-        first,
-        second,
-        stream,
-    } = records_only_in_the_wal_of_node_two(dir, &wal).await;
-
-    drop(second);
-
-    let bodies = await_bodies(&client, &first.base_url, &stream).await;
-    assert_eq!(bodies, ["one", "two", "three"]);
-
-    let returned = start_node(dir, 2, &wal(2), &LIVENESS);
-    await_ready(&client, &returned.admin_url).await;
-
-    let created = client
-        .put(format!("{}/fail/back", first.base_url))
-        .header("Content-Type", "text/plain")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(created.status(), 201);
-    assert_eq!(owner_of(&client, &first.admin_url, "fail/back").await, 2);
-    assert_eq!(owner_of(&client, &first.admin_url, &stream).await, 1);
-}
-
 #[tokio::test]
 async fn sigterm_hands_the_node_off_and_exits_cleanly() {
     let dir = tempfile::tempdir().unwrap();
@@ -316,9 +289,29 @@ async fn a_killed_node_with_a_disk_wal_keeps_its_stream_until_it_returns() {
 async fn a_killed_node_fails_over_to_the_survivor() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().to_owned();
+    let wal = |node_id: i32| format!("2@file://{}", path.join(format!("wal-{node_id}")).display());
+    let Stranded {
+        client,
+        first,
+        second,
+        stream,
+    } = records_only_in_the_wal_of_node_two(dir.path(), &wal).await;
 
-    kill_and_fail_over(dir.path(), |node_id| {
-        format!("2@file://{}", path.join(format!("wal-{node_id}")).display())
-    })
-    .await;
+    drop(second);
+
+    let bodies = await_bodies(&client, &first.base_url, &stream).await;
+    assert_eq!(bodies, ["one", "two", "three"]);
+
+    let returned = start_node(dir.path(), 2, &wal(2), &LIVENESS);
+    await_ready(&client, &returned.admin_url).await;
+
+    let created = client
+        .put(format!("{}/fail/back", first.base_url))
+        .header("Content-Type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    assert_eq!(owner_of(&client, &first.admin_url, "fail/back").await, 2);
+    assert_eq!(owner_of(&client, &first.admin_url, &stream).await, 1);
 }

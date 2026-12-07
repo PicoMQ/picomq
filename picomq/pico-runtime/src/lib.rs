@@ -61,7 +61,7 @@ pub enum RuntimeError {
         timeout: Duration,
     },
     #[error("disk WAL: {0}")]
-    DiskHost(#[source] std::io::Error),
+    DiskWal(#[source] std::io::Error),
     #[error("tls: {0}")]
     Tls(#[from] picomq_listener::TlsError),
     #[error("tls ca certificate {path}: {reason}")]
@@ -132,8 +132,7 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         node_epoch: u64::try_from(config.node_epoch).unwrap_or_default(),
         data_buckets: vec![storage_uri],
         wal_config: config.wal_uri(),
-        wal_upload_interval_ms: u64::try_from(config.wal_upload_interval().as_millis())
-            .unwrap_or(u64::MAX),
+        wal_upload_interval_ms: picomq_common::millis(config.wal_upload_interval()),
         ..config.engine.clone()
     };
     let forward = forward(config.tls_ca_certificate.as_deref())?;
@@ -329,7 +328,7 @@ fn open_wal(config: &ServerConfig) -> Result<Arc<dyn Wal>, RuntimeError> {
             open_bucket(&location)?,
         )),
         WalKind::Disk => {
-            let host = s3stream::disk::current_host().map_err(RuntimeError::DiskHost)?;
+            let host = s3stream::disk::current_host().map_err(RuntimeError::DiskWal)?;
 
             Arc::new(DiskWal::new(&config.cluster_id, &location, host))
         }

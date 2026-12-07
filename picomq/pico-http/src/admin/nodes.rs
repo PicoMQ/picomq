@@ -232,6 +232,6 @@ fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
             WalKind::Object => "object",
             WalKind::Disk => "disk",
         },
-        "timeoutMs": u64::try_from(node.timeout.as_millis()).unwrap_or(u64::MAX),
+        "timeoutMs": picomq_common::millis(node.timeout),
     })
 }

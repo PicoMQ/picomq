@@ -21,12 +21,9 @@ fn build(total: u64, open_every: u64) -> MetadataState {
         apply(
             &mut state,
             &MetadataCommand::RegisterNode(Registration {
-                wal: String::new(),
                 node_id,
                 node_epoch: EPOCH,
-                http_address: String::new(),
                 slots: 1,
-                protocol_addresses: Default::default(),
                 ..Default::default()
             }),
         )
