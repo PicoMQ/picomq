@@ -3549,12 +3549,15 @@ async fn a_node_with_an_object_wal_keeps_acknowledging_through_a_metadata_outage
 
 async fn node_with_a_slow_wal() -> Arc<PicoNode> {
     let (sink, views) = LocalSink::new();
-    let engine = s3stream::Config {
-        wal_config: "0@s3://wal?batchInterval=2000".into(),
+    let config = NodeConfig {
+        engine: s3stream::Config {
+            wal_config: "0@s3://wal?batchInterval=2000".into(),
+            ..Default::default()
+        },
         ..Default::default()
     };
 
-    Arc::new(start_engine(1, Arc::new(sink), views, engine).await)
+    Arc::new(start_with(1, Arc::new(sink), views, config).await)
 }
 
 #[tokio::test]

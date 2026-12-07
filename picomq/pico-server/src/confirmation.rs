@@ -4,7 +4,7 @@ use s3stream::Stream;
 
 use crate::error::ServiceError;
 
-pub struct Confirmation {
+pub(crate) struct Confirmation {
     stream: Arc<dyn Stream>,
     offset: u64,
 }
