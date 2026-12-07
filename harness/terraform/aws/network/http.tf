@@ -1,5 +1,5 @@
 resource "aws_lb" "http" {
-  name               = var.project
+  name               = "${var.project}-http"
   internal           = true
   load_balancer_type = "application"
   security_groups    = [aws_security_group.http.id]
@@ -8,7 +8,7 @@ resource "aws_lb" "http" {
   idle_timeout = 120
 
   tags = {
-    Name = var.project
+    Name = "${var.project}-http"
   }
 }
 
