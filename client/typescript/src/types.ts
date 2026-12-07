@@ -66,6 +66,8 @@ export interface StreamInfo {
   kafkaTopic?: string
 }
 
+export type Durability = 'wal' | 'object'
+
 export interface CreateOptions extends CallOptions {
   contentType?: string
   partitions?: number
@@ -73,6 +75,7 @@ export interface CreateOptions extends CallOptions {
   expiresAt?: string
   retentionMs?: number
   retentionBytes?: number
+  durability?: Durability
   closed?: boolean
 }
 
@@ -81,6 +84,7 @@ export interface TopicConfig {
   partitions: number
   retentionMs?: number
   retentionBytes?: number
+  durability?: Durability
 }
 
 /**
@@ -91,6 +95,7 @@ export interface ConfigUpdate {
   retentionMs?: number | null
   retentionBytes?: number | null
   partitions?: number
+  durability?: Durability
 }
 
 export interface AppendAck {

@@ -11,7 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use base64::Engine as _;
 
-use picomq_server::{ErrorKind, OffsetToken, Retention, ServiceError};
+use picomq_server::{Durability, ErrorKind, OffsetToken, Retention, ServiceError};
 
 pub(crate) fn bad_request(message: impl Into<String>) -> ServiceError {
     ServiceError::with_message(ErrorKind::BadRequest, None, false, message)
@@ -144,6 +144,18 @@ pub(crate) fn parse_retention_headers(
         ms: parse_strict_u64_header(headers, ms, &format!("invalid {ms}"))?,
         bytes: parse_strict_u64_header(headers, bytes, &format!("invalid {bytes}"))?,
     })
+}
+
+pub(crate) fn parse_durability_header(
+    headers: &HeaderMap,
+    name: &str,
+) -> Result<Durability, ServiceError> {
+    match header_str(headers, name).filter(|value| !value.is_empty()) {
+        Some(value) => value
+            .parse::<Durability>()
+            .map_err(|error| bad_request(format!("invalid {name}: {error}"))),
+        None => Ok(Durability::default()),
+    }
 }
 
 /// RFC3339 to epoch ms.

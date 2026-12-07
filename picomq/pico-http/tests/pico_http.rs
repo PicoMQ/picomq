@@ -886,6 +886,7 @@ async fn retention_is_set_on_create_and_changed_through_stream_config() {
         .put(format!("{base}/retained"))
         .header("Pico-Retention-Ms", "60000")
         .header("Pico-Retention-Bytes", "4096")
+        .header("Pico-Durability", "object")
         .send()
         .await
         .unwrap();
@@ -909,18 +910,18 @@ async fn retention_is_set_on_create_and_changed_through_stream_config() {
         .unwrap();
     assert_eq!(cleared["retentionMs"], Value::Null);
     assert_eq!(cleared["retentionBytes"], 4096);
-    assert_eq!(cleared["durability"], "wal");
+    assert_eq!(cleared["durability"], "object");
 
     let durable: Value = client
         .patch(format!("{base}/_streams/retained"))
-        .json(&serde_json::json!({"durability": "object"}))
+        .json(&serde_json::json!({"durability": "wal"}))
         .send()
         .await
         .unwrap()
         .json()
         .await
         .unwrap();
-    assert_eq!(durable["durability"], "object");
+    assert_eq!(durable["durability"], "wal");
     assert_eq!(durable["retentionBytes"], 4096);
     let unknown = client
         .patch(format!("{base}/_streams/retained"))
@@ -929,6 +930,13 @@ async fn retention_is_set_on_create_and_changed_through_stream_config() {
         .await
         .unwrap();
     assert_eq!(unknown.status(), 400);
+    let undurable = client
+        .put(format!("{base}/undurable"))
+        .header("Pico-Durability", "disk")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undurable.status(), 400);
 
     let zero = client
         .put(format!("{base}/other"))

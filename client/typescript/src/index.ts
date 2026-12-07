@@ -7,6 +7,7 @@ export type {
   CommittedOffset,
   ConfigUpdate,
   CreateOptions,
+  Durability,
   GroupAssignment,
   GroupDescription,
   GroupMembership,

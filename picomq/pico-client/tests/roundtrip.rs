@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use bytes::Bytes;
-use picomq_client::{ConfigUpdate, CreateOptions, ErrorKind, Live, Protocol, ReadLimits, connect};
+use picomq_client::{
+    ConfigUpdate, CreateOptions, Durability, ErrorKind, Live, Protocol, ReadLimits, connect,
+};
 use picomq_http::HttpProtocol as ServeProtocol;
 use picomq_runtime::{KafkaConfig, MetaBackend, PicoServer, ServerConfig};
 
@@ -154,6 +156,7 @@ async fn settings(protocol: Protocol) {
     let options = CreateOptions {
         partitions: Some(2),
         retention_ms: Some(60_000),
+        durability: Some(Durability::Object),
         ..CreateOptions::new("application/json")
     };
     assert!(client.create(name, &options).await.unwrap());
@@ -171,6 +174,7 @@ async fn settings(protocol: Protocol) {
     };
     let config = client.update_config(&update).await.unwrap();
     assert_eq!(config.partitions, 3);
+    assert_eq!(config.durability, Durability::Object);
     assert_eq!(config.retention_ms, None);
     assert_eq!(config.retention_bytes, Some(4096));
     assert_eq!(client.config(name).await.unwrap(), Some(config));

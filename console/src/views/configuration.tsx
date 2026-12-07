@@ -1,7 +1,7 @@
 import { useMutation, useQueryClient } from '@tanstack/preact-query'
 
 import { createTopic, updateTopic, type Topic, type TopicDetail } from '../api/topics'
-import { Input, numberOf } from '../components/control'
+import { Input, Select, numberOf } from '../components/control'
 import { Form, Label, useDraft } from '../components/form'
 import { Notice } from '../components/notice'
 
@@ -30,6 +30,7 @@ export function TopicForm({ topic, onSaved, onCancel }: Props) {
     contentType: topic?.contentType ?? 'application/octet-stream',
     retentionMs: text(topic?.retentionMs),
     retentionBytes: text(topic?.retentionBytes),
+    durability: topic?.durability ?? 'wal',
   })
 
   const mutation = useMutation({
@@ -41,11 +42,13 @@ export function TopicForm({ topic, onSaved, onCancel }: Props) {
             contentType: draft.contentType.trim(),
             retentionMs: numberOf(draft.retentionMs),
             retentionBytes: numberOf(draft.retentionBytes),
+            durability: draft.durability,
           })
         : updateTopic(topic.name, {
             partitions: numberOf(draft.partitions),
             retentionMs: numberOf(draft.retentionMs) ?? null,
             retentionBytes: numberOf(draft.retentionBytes) ?? null,
+            durability: draft.durability,
           }),
     onSuccess: (saved) => {
       void client.invalidateQueries({ queryKey: ['topics'] })
@@ -78,6 +81,12 @@ export function TopicForm({ topic, onSaved, onCancel }: Props) {
       </Label>
       <Label text="Retention in bytes, empty for unlimited">
         <Input type="number" min={1} value={draft.retentionBytes} onInput={edit('retentionBytes')} />
+      </Label>
+      <Label text="Acknowledge a write once it is in">
+        <Select value={draft.durability} onChange={edit('durability')}>
+          <option value="wal">The WAL</option>
+          <option value="object">Object storage</option>
+        </Select>
       </Label>
       {mutation.isSuccess && !creating && <Notice>Saved</Notice>}
     </Form>

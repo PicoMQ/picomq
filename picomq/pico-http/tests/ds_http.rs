@@ -568,10 +568,13 @@ async fn create_sets_partitions_and_retention() {
         .header("Stream-Partitions", "3")
         .header("Stream-Retention-Ms", "60000")
         .header("Stream-Retention-Bytes", "4096")
+        .header("Stream-Durability", "object")
         .send()
         .await
         .unwrap();
     assert_eq!(created.status(), 201);
+    let topic = server.node.topics().get("/spread").await.unwrap().unwrap();
+    assert_eq!(topic.durability, picomq_server::Durability::Object);
 
     let head = http.head(&url).send().await.unwrap();
     assert_eq!(head.headers()["Stream-Partitions"], "3");
@@ -585,4 +588,11 @@ async fn create_sets_partitions_and_retention() {
         .await
         .unwrap();
     assert_eq!(invalid.status(), 400);
+    let undurable = http
+        .put(format!("{}/undurable", server.base_url))
+        .header("Stream-Durability", "disk")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(undurable.status(), 400);
 }

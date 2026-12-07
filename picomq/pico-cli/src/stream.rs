@@ -144,6 +144,10 @@ pub enum StreamCommand {
         /// Keep at least the newest this many bytes per partition.
         #[arg(long)]
         retention_bytes: Option<u64>,
+        /// Acknowledge a write once it is in the node's WAL, or only once it
+        /// is in object storage.
+        #[arg(long, value_name = "wal|object")]
+        durability: Option<Durability>,
         /// Create the topic already sealed.
         #[arg(long)]
         closed: bool,
@@ -240,6 +244,7 @@ pub async fn run(endpoint: &Target, command: StreamCommand) -> Result<i32, Clien
             expires_at,
             retention_ms,
             retention_bytes,
+            durability,
             closed,
         } => {
             let options = CreateOptions {
@@ -248,6 +253,7 @@ pub async fn run(endpoint: &Target, command: StreamCommand) -> Result<i32, Clien
                 expires_at,
                 retention_ms,
                 retention_bytes,
+                durability,
                 closed,
                 ..CreateOptions::new(content_type)
             };

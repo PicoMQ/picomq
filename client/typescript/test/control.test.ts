@@ -10,7 +10,7 @@ describe('topic settings', () => {
   it('sends create options as each protocol headers', async () => {
     const fetch = vi.fn().mockImplementation(async () => new Response(null, { status: 201 }))
     vi.stubGlobal('fetch', fetch)
-    const options = { partitions: 3, retentionMs: 60000 }
+    const options = { partitions: 3, retentionMs: 60000, durability: 'object' as const }
 
     expect(await new PicoClient('http://example.test').create('/orders', options)).toBe(true)
     await new DsClient('http://example.test').create('/orders', options)
@@ -19,10 +19,12 @@ describe('topic settings', () => {
     expect(pico.get('Content-Type')).toBe('application/octet-stream')
     expect(pico.get('Pico-Partitions')).toBe('3')
     expect(pico.get('Pico-Retention-Ms')).toBe('60000')
+    expect(pico.get('Pico-Durability')).toBe('object')
     expect(pico.get('Pico-TTL')).toBeNull()
     const ds = fetch.mock.calls[1]![1]!.headers as Headers
     expect(ds.get('Stream-Partitions')).toBe('3')
     expect(ds.get('Stream-Retention-Ms')).toBe('60000')
+    expect(ds.get('Stream-Durability')).toBe('object')
   })
 
   it('patches the fields it is given, null removing a setting', async () => {
@@ -32,6 +34,7 @@ describe('topic settings', () => {
         partitions: 4,
         retentionMs: null,
         retentionBytes: 4096,
+        durability: 'object',
       }),
     )
     vi.stubGlobal('fetch', fetch)
@@ -40,6 +43,7 @@ describe('topic settings', () => {
       retentionMs: null,
       retentionBytes: 4096,
       partitions: 4,
+      durability: 'object',
     })
 
     const [url, init] = fetch.mock.calls[0]!
@@ -49,11 +53,13 @@ describe('topic settings', () => {
       retentionMs: null,
       retentionBytes: 4096,
       partitions: 4,
+      durability: 'object',
     })
     expect(config).toEqual({
       kafkaTopic: 'orders',
       partitions: 4,
       retentionBytes: 4096,
+      durability: 'object',
     })
   })
 

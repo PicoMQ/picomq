@@ -27,6 +27,7 @@ const TOPIC = {
   kafkaTopic: null,
   retentionMs: null,
   retentionBytes: null,
+  durability: 'wal',
   ttlSeconds: null,
   expiresAtMs: null,
   closed: false,

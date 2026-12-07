@@ -21,7 +21,7 @@ var _ = ginkgo.Describe("topic settings", func() {
 			w.WriteHeader(http.StatusCreated)
 		}))
 		defer server.Close()
-		options := CreateOptions{Partitions: 3, Retention: time.Minute, RetentionBytes: 4096}
+		options := CreateOptions{Partitions: 3, Retention: time.Minute, RetentionBytes: 4096, Durability: DurabilityObject}
 
 		pico, err := NewPico(server.URL)
 		Expect(err).NotTo(HaveOccurred())
@@ -33,6 +33,7 @@ var _ = ginkgo.Describe("topic settings", func() {
 		Expect(headers.Get("Pico-Partitions")).To(Equal("3"))
 		Expect(headers.Get("Pico-Retention-Ms")).To(Equal("60000"))
 		Expect(headers.Get("Pico-Retention-Bytes")).To(Equal("4096"))
+		Expect(headers.Get("Pico-Durability")).To(Equal("object"))
 		Expect(headers.Get("Pico-TTL")).To(BeEmpty())
 
 		ds, err := NewDurableStreams(server.URL)
@@ -42,6 +43,7 @@ var _ = ginkgo.Describe("topic settings", func() {
 		headers = <-seen
 		Expect(headers.Get("Stream-Partitions")).To(Equal("3"))
 		Expect(headers.Get("Stream-Retention-Ms")).To(Equal("60000"))
+		Expect(headers.Get("Stream-Durability")).To(Equal("object"))
 	})
 
 	ginkgo.It("patches only the fields it sets and removes zeroed ones", func() {
@@ -51,17 +53,17 @@ var _ = ginkgo.Describe("topic settings", func() {
 			Expect(r.URL.Path).To(Equal("/_streams/orders"))
 			data, _ := io.ReadAll(r.Body)
 			Expect(json.Unmarshal(data, &body)).To(Succeed())
-			_, _ = w.Write([]byte(`{"kafkaTopic":"orders","partitions":4,"retentionMs":null,"retentionBytes":4096}`))
+			_, _ = w.Write([]byte(`{"kafkaTopic":"orders","partitions":4,"retentionMs":null,"retentionBytes":4096,"durability":"object"}`))
 		}))
 		defer server.Close()
 		client, err := NewPico(server.URL)
 		Expect(err).NotTo(HaveOccurred())
 
 		none, limit := time.Duration(0), uint64(4096)
-		config, err := client.UpdateConfig(context.Background(), "/orders", ConfigUpdate{Retention: &none, RetentionBytes: &limit, Partitions: 4})
+		config, err := client.UpdateConfig(context.Background(), "/orders", ConfigUpdate{Retention: &none, RetentionBytes: &limit, Partitions: 4, Durability: DurabilityObject})
 		Expect(err).NotTo(HaveOccurred())
-		Expect(body).To(Equal(map[string]any{"retentionMs": nil, "retentionBytes": float64(4096), "partitions": float64(4)}))
-		Expect(config).To(Equal(TopicConfig{KafkaTopic: "orders", Partitions: 4, RetentionBytes: 4096}))
+		Expect(body).To(Equal(map[string]any{"retentionMs": nil, "retentionBytes": float64(4096), "partitions": float64(4), "durability": "object"}))
+		Expect(config).To(Equal(TopicConfig{KafkaTopic: "orders", Partitions: 4, RetentionBytes: 4096, Durability: DurabilityObject}))
 	})
 
 	ginkgo.It("rounds retention up to milliseconds and treats zero or less as unlimited", func() {

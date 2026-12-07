@@ -30,6 +30,13 @@ type StreamInfo struct {
 	KafkaTopic     string
 }
 
+type Durability string
+
+const (
+	DurabilityWal    Durability = "wal"
+	DurabilityObject Durability = "object"
+)
+
 type CreateOptions struct {
 	ContentType    string
 	Partitions     uint32
@@ -37,6 +44,7 @@ type CreateOptions struct {
 	ExpiresAt      string
 	Retention      time.Duration
 	RetentionBytes uint64
+	Durability     Durability
 	Closed         bool
 }
 
@@ -45,6 +53,7 @@ type TopicConfig struct {
 	Partitions     uint32
 	Retention      time.Duration
 	RetentionBytes uint64
+	Durability     Durability
 }
 
 // ConfigUpdate changes a topic's settings. A nil field is left alone, and a
@@ -54,6 +63,7 @@ type ConfigUpdate struct {
 	Retention      *time.Duration
 	RetentionBytes *uint64
 	Partitions     uint32
+	Durability     Durability
 }
 
 type Header struct {

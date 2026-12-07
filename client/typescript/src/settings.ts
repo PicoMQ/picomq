@@ -18,6 +18,7 @@ export function createHeaders(prefix: 'Pico' | 'Stream', options?: CreateOptions
   set('Expires-At', options?.expiresAt)
   set('Retention-Ms', options?.retentionMs)
   set('Retention-Bytes', options?.retentionBytes)
+  set('Durability', options?.durability)
   if (options?.closed) set('Closed', 'true')
   return headers
 }
@@ -41,5 +42,6 @@ export function decodeConfig(body: unknown): TopicConfig {
   if (typeof node.kafkaTopic === 'string') config.kafkaTopic = node.kafkaTopic
   if (typeof node.retentionMs === 'number') config.retentionMs = node.retentionMs
   if (typeof node.retentionBytes === 'number') config.retentionBytes = node.retentionBytes
+  if (node.durability === 'wal' || node.durability === 'object') config.durability = node.durability
   return config
 }
