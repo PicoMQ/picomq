@@ -181,7 +181,7 @@ upgrade_append() {
 upgrade_check() {
   local stream
   for stream in "${UPGRADE_STREAMS[@]}"; do
-    if ! cat "$@" | diff <(pico_from "$PICO_IMAGE" read "$stream" | cut -f2) -; then
+    if ! diff <(pico_from "$PICO_IMAGE" read "$stream" | cut -f2) <(cat "$@"); then
       echo "$stream does not hold what was acknowledged" >&2
       return 1
     fi
