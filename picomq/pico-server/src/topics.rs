@@ -355,6 +355,9 @@ impl Topics {
                 }
                 _ => topic,
             };
+            if matches!(decision, ProducerDecision::Duplicate { .. }) {
+                append.confirmation().wait().await?;
+            }
             return producer_reject(&topic, next, decision, &command);
         }
         if topic.closed {
@@ -449,7 +452,7 @@ impl Topics {
         &self,
         submitted: SubmittedBatchAppend,
     ) -> Result<AppendBatchResult, ServiceError> {
-        let written = (!submitted.duplicate).then(|| {
+        let written = submitted.duplicate.is_none().then(|| {
             submitted
                 .batches
                 .iter()

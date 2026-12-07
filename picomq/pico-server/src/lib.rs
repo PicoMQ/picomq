@@ -2,6 +2,7 @@
 
 pub mod auth;
 mod codec;
+mod confirmation;
 mod elapsed;
 pub mod error;
 pub mod failover;

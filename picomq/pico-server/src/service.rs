@@ -8,6 +8,7 @@ use picomq_metadata::state::StreamRow;
 use picomq_metadata::{MetadataKvClient, ObjectSpan, ViewPublisher};
 use s3stream::{AppendContext, FetchContext, PendingAppend, RecordBatch, Stream, StreamState};
 
+use crate::confirmation::Confirmation;
 use crate::error::{ErrorKind, ServiceError};
 use crate::log::{Log, decode_stream_id, encode_stream_id, stream_id_key};
 use crate::producers::{self, Admission, IdLease, ProducerDecision, Producers, Session};
@@ -340,7 +341,7 @@ impl S3StreamService {
                     base_offset,
                     log_start_offset,
                     notify_offset: 0,
-                    duplicate: true,
+                    duplicate: Some(Confirmation::of(&stream)),
                     pending: None,
                     batches: Vec::new(),
                     checkpoint: false,
@@ -386,7 +387,7 @@ impl S3StreamService {
             base_offset,
             log_start_offset,
             notify_offset,
-            duplicate: false,
+            duplicate: None,
             pending: Some(pending),
             batches,
             checkpoint,
@@ -414,13 +415,16 @@ impl S3StreamService {
                 tracing::warn!(%error, log = %submitted.key, "producer checkpoint not written, replay covers it");
             }
         }
+        if let Some(first) = &submitted.duplicate {
+            first.wait().await?;
+        }
         self.forget_sessions(submitted.stream_id, &submitted.expired)
             .await;
         self.check_contact()?;
 
         Ok(AppendBatchResult {
             base_offset: submitted.base_offset,
-            duplicate: submitted.duplicate,
+            duplicate: submitted.duplicate.is_some(),
             log_start_offset: submitted.log_start_offset,
         })
     }
@@ -965,6 +969,10 @@ impl S3StreamService {
 impl Append<'_> {
     pub fn next_offset(&self) -> OffsetToken {
         OffsetToken::of_record_offset(self.stream.next_offset())
+    }
+
+    pub(crate) fn confirmation(self) -> Confirmation {
+        Confirmation::of(&self.stream)
     }
 
     pub fn producer_decision(&self, producer: &Producer) -> ProducerDecision {

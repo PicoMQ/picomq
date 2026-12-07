@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 
+use crate::confirmation::Confirmation;
 use crate::error::{ErrorKind, ServiceError};
 use crate::record::LogRecord;
 pub use crate::record::StreamRecord;
@@ -112,7 +113,7 @@ pub struct SubmittedBatchAppend {
     pub(crate) base_offset: u64,
     pub(crate) log_start_offset: u64,
     pub(crate) notify_offset: u64,
-    pub(crate) duplicate: bool,
+    pub(crate) duplicate: Option<Confirmation>,
     pub(crate) pending: Option<s3stream::PendingAppend>,
     pub(crate) batches: Vec<StreamBatch>,
     pub(crate) checkpoint: bool,
