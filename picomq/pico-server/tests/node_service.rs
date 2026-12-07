@@ -2095,6 +2095,14 @@ impl picomq_server::wal::Wal for Faulty {
         self.wal.location()
     }
 
+    async fn formatted(&self, node: Proposer) -> Result<bool, s3stream::Error> {
+        self.wal.formatted(node).await
+    }
+
+    async fn format(&self, node: Proposer) -> Result<(), s3stream::Error> {
+        self.wal.format(node).await
+    }
+
     async fn open(
         &self,
         node: Proposer,
