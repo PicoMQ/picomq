@@ -167,6 +167,7 @@ async fn settings(protocol: Protocol) {
         retention_ms: Some(None),
         retention_bytes: Some(Some(4096)),
         partitions: Some(3),
+        ..Default::default()
     };
     let config = client.update_config(&update).await.unwrap();
     assert_eq!(config.partitions, 3);

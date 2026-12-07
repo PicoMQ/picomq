@@ -13,8 +13,9 @@ use picomq_server::record::encode_batch;
 use picomq_server::testing::{Disks, location};
 use picomq_server::wal::{DiskWal, ObjectWal};
 use picomq_server::{
-    AppendBatchResult, AppendCommand, CreateCommand, ErrorKind, Log, LogRecord, MAX_NEW_PARTITIONS,
-    NodeConfig, OffsetToken, PicoNode, Retention, ServiceError, Topic, Topics, partition_log,
+    AppendBatchResult, AppendCommand, CreateCommand, Durability, ErrorKind, Log, LogRecord,
+    MAX_NEW_PARTITIONS, NodeConfig, OffsetToken, PicoNode, Retention, ServiceError, Topic, Topics,
+    partition_log,
 };
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait, StreamState};
 
@@ -2567,7 +2568,7 @@ async fn retention_does_not_reopen_a_partition_released_while_it_waited() {
     let log = log_of(&node.topics(), "/moving").await;
     let service = node.service();
 
-    let held = service.begin_append(&log).await.unwrap();
+    let held = service.begin_append(&log, Durability::Wal).await.unwrap();
     let release = tokio::spawn({
         let service = service.clone();
         async move { service.release_for_transfer(stream_id).await }
@@ -2614,7 +2615,7 @@ async fn retention_with_nothing_expired_does_not_wait_on_appends() {
     let log = log_of(&node.topics(), "/fresh").await;
     let service = node.service();
 
-    let held = service.begin_append(&log).await.unwrap();
+    let held = service.begin_append(&log, Durability::Wal).await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(1),
         service.apply_retention(&log, retention, picomq_common::now_ms()),
@@ -3166,13 +3167,25 @@ impl DiskNodes {
 }
 
 async fn create_partitioned(node: &PicoNode, name: &str) {
+    create_durable(node, name, Durability::Wal).await;
+}
+
+async fn create_durable(node: &PicoNode, name: &str, durability: Durability) {
     node.topics()
         .create(CreateCommand {
             partitions: 4,
+            durability,
             ..create(name, "text/plain")
         })
         .await
         .unwrap();
+}
+
+async fn committed_end(node: &PicoNode, name: &str, partition: u32) -> u64 {
+    let topic = node.topics().get(name).await.unwrap().unwrap();
+    let stream_id = stream_ids(node, &topic)[partition as usize];
+
+    node.views().load().state.streams()[&stream_id].end_offset
 }
 
 async fn appended_on(node: &PicoNode, name: &str) -> Vec<u32> {
@@ -3369,13 +3382,13 @@ struct ReleasedNode {
 }
 
 impl ReleasedNode {
-    async fn with_an_uploaded_record_and_a_tail_on_its_disk(name: &str) -> Self {
+    async fn with_an_uploaded_record_and_a_tail(name: &str, durability: Durability) -> Self {
         let nodes = DiskNodes::new();
         let survivor = nodes.start(1).await.unwrap();
         let lost = nodes.start(2).await.unwrap();
         let (lease, leadership) = tokio::sync::watch::channel(true);
         let failover = survivor.spawn_failover(leadership, Duration::from_millis(50));
-        create_partitioned(&survivor, name).await;
+        create_durable(&survivor, name, durability).await;
         let topic = survivor.topics().get(name).await.unwrap().unwrap();
         let partition = placements(&lost, &topic)
             .iter()
@@ -3428,7 +3441,8 @@ impl ReleasedNode {
 
 #[tokio::test]
 async fn a_release_is_refused_until_the_node_was_fenced_for_its_node_timeout() {
-    let released = ReleasedNode::with_an_uploaded_record_and_a_tail_on_its_disk("/early").await;
+    let released =
+        ReleasedNode::with_an_uploaded_record_and_a_tail("/early", Durability::Wal).await;
 
     assert_eq!(released.early.kind, ErrorKind::Conflict);
     assert!(
@@ -3442,7 +3456,8 @@ async fn a_release_is_refused_until_the_node_was_fenced_for_its_node_timeout() {
 
 #[tokio::test]
 async fn a_released_nodes_stream_continues_elsewhere_from_what_was_uploaded() {
-    let released = ReleasedNode::with_an_uploaded_record_and_a_tail_on_its_disk("/released").await;
+    let released =
+        ReleasedNode::with_an_uploaded_record_and_a_tail("/released", Durability::Wal).await;
     let (survivor, partition) = (&released.survivor, released.partition);
 
     let kept = read_from(survivor, "/released", partition).await;
@@ -3458,7 +3473,8 @@ async fn a_released_nodes_stream_continues_elsewhere_from_what_was_uploaded() {
 
 #[tokio::test]
 async fn a_released_node_that_returns_drops_what_was_only_on_its_disk() {
-    let released = ReleasedNode::with_an_uploaded_record_and_a_tail_on_its_disk("/returned").await;
+    let released =
+        ReleasedNode::with_an_uploaded_record_and_a_tail("/returned", Durability::Wal).await;
     let (survivor, partition) = (&released.survivor, released.partition);
     append_one(survivor, "/returned", partition, b"after").await;
 
@@ -3469,6 +3485,95 @@ async fn a_released_node_that_returns_drops_what_was_only_on_its_disk() {
 
     returned.close().await;
     released.close().await;
+}
+
+#[tokio::test]
+async fn a_released_node_gives_up_nothing_an_object_topic_acknowledged() {
+    let released =
+        ReleasedNode::with_an_uploaded_record_and_a_tail("/kept", Durability::Object).await;
+
+    let kept = read_from(&released.survivor, "/kept", released.partition).await;
+
+    assert_eq!(kept, ["uploaded", "tail"]);
+
+    released.close().await;
+}
+
+#[tokio::test]
+async fn an_object_topic_is_acknowledged_once_its_record_is_committed_to_object_storage() {
+    let nodes = DiskNodes::new();
+    let node = nodes.start(1).await.unwrap();
+    create_durable(&node, "/object", Durability::Object).await;
+    create_durable(&node, "/wal", Durability::Wal).await;
+
+    append_one(&node, "/object", 0, b"one").await;
+    append_one(&node, "/wal", 0, b"one").await;
+
+    assert_eq!(committed_end(&node, "/object", 0).await, 1);
+    assert_eq!(committed_end(&node, "/wal", 0).await, 0);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_topic_changed_to_object_durability_uploads_what_it_acknowledged_before() {
+    let nodes = DiskNodes::new();
+    let node = nodes.start(1).await.unwrap();
+    create_durable(&node, "/changed", Durability::Wal).await;
+    append_one(&node, "/changed", 0, b"before").await;
+
+    node.topics()
+        .update(picomq_server::UpdateTopicCommand {
+            name: "/changed".into(),
+            durability: Some(Durability::Object),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    append_one(&node, "/changed", 0, b"after").await;
+
+    assert_eq!(committed_end(&node, "/changed", 0).await, 2);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn an_object_topic_is_not_acknowledged_while_metadata_cannot_take_the_upload() {
+    let (sink, views) = LocalSink::new();
+    let outage = Arc::new(Outage {
+        sink,
+        down: Default::default(),
+    });
+    let nodes = DiskNodes::over(outage.clone(), views);
+    let node = Arc::new(nodes.start(1).await.unwrap());
+    create_durable(&node, "/object-cut", Durability::Object).await;
+    create_durable(&node, "/wal-cut", Durability::Wal).await;
+    append_one(&node, "/object-cut", 0, b"before").await;
+    append_one(&node, "/wal-cut", 0, b"before").await;
+
+    outage.down.store(true, Ordering::SeqCst);
+    let acknowledged = node
+        .topics()
+        .append("/wal-cut", 0, append(&[b"during"], "text/plain"))
+        .await;
+    let waiting = tokio::spawn({
+        let node = node.clone();
+        async move {
+            node.topics()
+                .append("/object-cut", 0, append(&[b"during"], "text/plain"))
+                .await
+        }
+    });
+    tokio::time::sleep(NODE_TIMEOUT / 2).await;
+    let finished = waiting.is_finished();
+    outage.down.store(false, Ordering::SeqCst);
+    let _ = waiting.await.unwrap();
+
+    assert!(acknowledged.is_ok(), "{:?}", acknowledged.err());
+    assert!(!finished);
+    assert_eq!(committed_end(&node, "/object-cut", 0).await, 2);
+
+    node.close().await;
 }
 
 #[tokio::test]

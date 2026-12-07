@@ -137,8 +137,7 @@ impl PicoNode {
             ));
         }
 
-        let silence_limit =
-            (WalKind::of(&wal.location()) == WalKind::Disk).then_some(config.node_timeout);
+        let wal_kind = WalKind::of(&wal.location());
         let handle = MetadataNodeHandle::register(
             sink,
             views.clone(),
@@ -179,7 +178,8 @@ impl PicoNode {
             kv_client.clone(),
             views.clone(),
             Arc::new(StreamWaiterRegistry::new()),
-            silence_limit,
+            wal_kind,
+            config.node_timeout,
         ));
 
         let topics = Arc::new(Topics::new(

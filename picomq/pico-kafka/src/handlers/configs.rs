@@ -9,7 +9,7 @@ use kafka_protocol::messages::{
     IncrementalAlterConfigsResponse,
 };
 use kafka_protocol::protocol::{Decodable, StrBytes};
-use picomq_server::{Topic, UpdateTopicCommand};
+use picomq_server::{Durability, Topic, UpdateTopicCommand};
 
 use picomq_auth::Operation;
 
@@ -19,7 +19,9 @@ use crate::handlers::common::{
     Failure, INVALID_CONFIG, INVALID_REQUEST, NO_ERROR, encode_response, resolve_topic,
     service_failure,
 };
-use crate::handlers::topics::{RETENTION_BYTES_CONFIG, RETENTION_MS_CONFIG, retention_limit};
+use crate::handlers::topics::{
+    DURABILITY_CONFIG, RETENTION_BYTES_CONFIG, RETENTION_MS_CONFIG, durability, retention_limit,
+};
 use crate::handlers::{HandlerError, HandlerOutcome};
 
 const TOPIC: i8 = 2;
@@ -28,6 +30,7 @@ const BROKER: i8 = 4;
 const DYNAMIC_TOPIC_CONFIG: i8 = 1;
 const DEFAULT_CONFIG: i8 = 5;
 
+const STRING: i8 = 2;
 const LONG: i8 = 5;
 const LIST: i8 = 7;
 
@@ -141,7 +144,18 @@ fn topic_configs(topic: &Topic) -> Vec<DescribeConfigsResourceResult> {
         config("cleanup.policy", "delete", DEFAULT_CONFIG, LIST, true),
         retention_config(RETENTION_MS_CONFIG, topic.retention.ms),
         retention_config(RETENTION_BYTES_CONFIG, topic.retention.bytes),
+        durability_config(topic.durability),
     ]
+}
+
+fn durability_config(durability: Durability) -> DescribeConfigsResourceResult {
+    let source = if durability == Durability::default() {
+        DEFAULT_CONFIG
+    } else {
+        DYNAMIC_TOPIC_CONFIG
+    };
+
+    config(DURABILITY_CONFIG, durability.name(), source, STRING, false)
 }
 
 fn retention_config(name: &str, limit: Option<u64>) -> DescribeConfigsResourceResult {
@@ -199,6 +213,8 @@ async fn change(
                 command.retention_bytes = Some(retention_limit(RETENTION_BYTES_CONFIG, value)?)
             }
             (RETENTION_BYTES_CONFIG, DELETE, _) => command.retention_bytes = Some(None),
+            (DURABILITY_CONFIG, SET, Some(value)) => command.durability = Some(durability(value)?),
+            (DURABILITY_CONFIG, DELETE, _) => command.durability = Some(Durability::default()),
             (name, _, _) => {
                 return Err((
                     INVALID_CONFIG,

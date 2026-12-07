@@ -8,6 +8,7 @@ use picomq_metadata::state::StreamRow;
 use picomq_metadata::{MetadataKvClient, ObjectSpan, ViewPublisher};
 use s3stream::{AppendContext, FetchContext, PendingAppend, RecordBatch, Stream, StreamState};
 
+use crate::Durability;
 use crate::error::{ErrorKind, ServiceError};
 use crate::log::{Log, decode_stream_id, encode_stream_id, stream_id_key};
 use crate::producers::{self, Admission, IdLease, ProducerDecision, Producers, Session};
@@ -18,7 +19,9 @@ use crate::types::{
     AppendBatchResult, BatchReadResult, LogOffsets, LogRead, NumericProducer, OffsetToken,
     Producer, StreamBatch, StreamRecord, StreamWatermarks, SubmittedBatchAppend,
 };
+use crate::upload::Upload;
 use crate::waiter::StreamWaiterRegistry;
+use crate::wal::WalKind;
 
 const TAIL_MAX_BYTES: usize = 4 * 1024 * 1024;
 const TAIL_MAX_RECORDS: usize = 4096;
@@ -108,7 +111,8 @@ pub struct S3StreamService {
     kv: MetadataKvClient,
     views: Arc<ViewPublisher>,
     waiters: Arc<StreamWaiterRegistry>,
-    silence_limit: Option<Duration>,
+    wal: WalKind,
+    node_timeout: Duration,
     gates: Mutex<HashMap<String, Arc<Gate>>>,
     producers: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Producers>>>>,
     producer_ids: tokio::sync::Mutex<IdLease>,
@@ -122,6 +126,7 @@ pub struct Append<'a> {
     stream: Arc<dyn Stream>,
     producers: Arc<tokio::sync::Mutex<Producers>>,
     held: tokio::sync::OwnedMutexGuard<Producers>,
+    upload: Upload,
 }
 
 pub struct Committed {
@@ -135,14 +140,16 @@ impl S3StreamService {
         kv: MetadataKvClient,
         views: Arc<ViewPublisher>,
         waiters: Arc<StreamWaiterRegistry>,
-        silence_limit: Option<Duration>,
+        wal: WalKind,
+        node_timeout: Duration,
     ) -> Self {
         Self {
             streams,
             kv,
             views,
             waiters,
-            silence_limit,
+            wal,
+            node_timeout,
             gates: Mutex::new(HashMap::new()),
             producers: Mutex::new(HashMap::new()),
             producer_ids: tokio::sync::Mutex::new(IdLease::default()),
@@ -271,7 +278,11 @@ impl S3StreamService {
             .ok_or_else(|| ServiceError::kind(ErrorKind::NotFound))
     }
 
-    pub async fn begin_append(&self, log: &Log) -> Result<Append<'_>, ServiceError> {
+    pub async fn begin_append(
+        &self,
+        log: &Log,
+        durability: Durability,
+    ) -> Result<Append<'_>, ServiceError> {
         self.check_contact()?;
         let key = log.key();
         let gate = self.gate_of(&key);
@@ -281,6 +292,7 @@ impl S3StreamService {
         let stream = self.streams.ensure_open(stream_id).await?;
         let producers = self.load_producers(&stream).await?;
         let held = producers.clone().lock_owned().await;
+        let upload = self.upload(&stream, durability);
 
         Ok(Append {
             service: self,
@@ -290,6 +302,7 @@ impl S3StreamService {
             stream,
             producers,
             held,
+            upload,
         })
     }
 
@@ -298,7 +311,7 @@ impl S3StreamService {
         log: &Log,
         records: Vec<LogRecord>,
     ) -> Result<Committed, ServiceError> {
-        self.begin_append(log)
+        self.begin_append(log, Durability::Wal)
             .await?
             .commit(records, None, None, None)
             .await
@@ -308,6 +321,7 @@ impl S3StreamService {
         &self,
         log: &Log,
         payload: Bytes,
+        durability: Durability,
     ) -> Result<SubmittedBatchAppend, ServiceError> {
         self.check_contact()?;
         let headers = parse_batches(&payload)?;
@@ -342,6 +356,7 @@ impl S3StreamService {
                     notify_offset: 0,
                     duplicate: true,
                     pending: None,
+                    upload: self.upload(&stream, durability),
                     batches: Vec::new(),
                     checkpoint: false,
                     expired,
@@ -391,6 +406,7 @@ impl S3StreamService {
             batches,
             checkpoint,
             expired,
+            upload: self.upload(&stream, durability),
         })
     }
 
@@ -416,6 +432,7 @@ impl S3StreamService {
         }
         self.forget_sessions(submitted.stream_id, &submitted.expired)
             .await;
+        submitted.upload.wait().await?;
         self.check_contact()?;
 
         Ok(AppendBatchResult {
@@ -723,10 +740,17 @@ impl S3StreamService {
         self.producers.lock().unwrap().clear();
     }
 
+    fn upload(&self, stream: &Arc<dyn Stream>, durability: Durability) -> Upload {
+        if self.wal == WalKind::Disk && durability == Durability::Object {
+            Upload::of(stream)
+        } else {
+            Upload::none()
+        }
+    }
+
     fn check_contact(&self) -> Result<(), ServiceError> {
-        let silent = self
-            .silence_limit
-            .is_some_and(|limit| self.streams.node().silent_for() >= limit);
+        let silent =
+            self.wal == WalKind::Disk && self.streams.node().silent_for() >= self.node_timeout;
         if !silent {
             return Ok(());
         }
@@ -963,6 +987,10 @@ impl S3StreamService {
 }
 
 impl Append<'_> {
+    pub async fn upload(&self) -> Result<(), ServiceError> {
+        self.upload.wait().await
+    }
+
     pub fn next_offset(&self) -> OffsetToken {
         OffsetToken::of_record_offset(self.stream.next_offset())
     }
@@ -1009,6 +1037,7 @@ impl Append<'_> {
             stream,
             producers,
             mut held,
+            upload,
         } = self;
         let stream_id = stream.stream_id();
         let now = now_ms();
@@ -1108,6 +1137,7 @@ impl Append<'_> {
             tracing::warn!(%error, log = %key, "producer checkpoint not written, replay covers it");
         }
         service.forget_sessions(stream_id, &expired).await;
+        upload.wait().await?;
         service.check_contact()?;
 
         Ok(Committed {

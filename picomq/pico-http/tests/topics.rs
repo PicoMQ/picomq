@@ -148,6 +148,7 @@ async fn topics_are_created_changed_and_deleted() {
         "partitions": 4,
         "contentType": "application/json",
         "retentionMs": 60_000,
+        "durability": "object",
     });
 
     let created = create(body.clone()).await.unwrap();
@@ -156,6 +157,10 @@ async fn topics_are_created_changed_and_deleted() {
     assert_eq!(again.status(), 200);
     let unnamed = create(json!({ "partitions": 2 })).await.unwrap();
     assert_eq!(unnamed.status(), 400);
+    let undurable = create(json!({ "name": "/undurable", "durability": "disk" }))
+        .await
+        .unwrap();
+    assert_eq!(undurable.status(), 400);
 
     let changed = console
         .http
@@ -172,6 +177,7 @@ async fn topics_are_created_changed_and_deleted() {
     assert_eq!(detail["contentType"], "application/json");
     assert_eq!(detail["retentionMs"], 60_000);
     assert_eq!(detail["retentionBytes"], 1_000_000);
+    assert_eq!(detail["durability"], "object");
 
     let deleted = console
         .http

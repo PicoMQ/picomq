@@ -10,7 +10,7 @@ use kafka_protocol::messages::delete_topics_response::{
 use kafka_protocol::messages::{CreateTopicsRequest, DeleteTopicsRequest};
 use kafka_protocol::protocol::{Decodable, StrBytes};
 use picomq_server::topic::is_kafka_name;
-use picomq_server::{CreateCommand, MAX_NEW_PARTITIONS, Retention};
+use picomq_server::{CreateCommand, Durability, MAX_NEW_PARTITIONS, Retention};
 use uuid::Uuid;
 
 use picomq_auth::Operation;
@@ -29,6 +29,7 @@ pub(crate) const KAFKA_CREATED_CT: &str = "application/octet-stream";
 
 pub const RETENTION_MS_CONFIG: &str = "retention.ms";
 pub const RETENTION_BYTES_CONFIG: &str = "retention.bytes";
+pub const DURABILITY_CONFIG: &str = "durability";
 
 pub async fn create(
     ctx: &BrokerContext,
@@ -87,11 +88,13 @@ async fn create_topic(
     let (partitions, owners) = partitions(ctx, topic)?;
     cleanup_policy(&topic.configs)?;
     let retention = parse_retention(&topic.configs)?;
+    let durability = parse_durability(&topic.configs)?;
 
     let command = CreateCommand {
         partitions,
         owners,
         retention,
+        durability,
         ..CreateCommand::new(&name, KAFKA_CREATED_CT)
     };
 
@@ -279,6 +282,23 @@ fn parse_retention(configs: &[CreatableTopicConfig]) -> Result<Retention, Failur
     }
 
     Ok(retention)
+}
+
+fn parse_durability(configs: &[CreatableTopicConfig]) -> Result<Durability, Failure> {
+    configs
+        .iter()
+        .filter(|config| config.name.as_str() == DURABILITY_CONFIG)
+        .filter_map(|config| config.value.as_ref())
+        .next_back()
+        .map_or(Ok(Durability::default()), |value| {
+            durability(value.as_str())
+        })
+}
+
+pub fn durability(value: &str) -> Result<Durability, Failure> {
+    value
+        .parse::<Durability>()
+        .map_err(|error| (INVALID_CONFIG, Some(error.to_string())))
 }
 
 pub fn retention_limit(name: &str, value: &str) -> Result<Option<u64>, Failure> {

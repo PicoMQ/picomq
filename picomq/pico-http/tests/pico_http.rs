@@ -909,6 +909,26 @@ async fn retention_is_set_on_create_and_changed_through_stream_config() {
         .unwrap();
     assert_eq!(cleared["retentionMs"], Value::Null);
     assert_eq!(cleared["retentionBytes"], 4096);
+    assert_eq!(cleared["durability"], "wal");
+
+    let durable: Value = client
+        .patch(format!("{base}/_streams/retained"))
+        .json(&serde_json::json!({"durability": "object"}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(durable["durability"], "object");
+    assert_eq!(durable["retentionBytes"], 4096);
+    let unknown = client
+        .patch(format!("{base}/_streams/retained"))
+        .json(&serde_json::json!({"durability": "disk"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), 400);
 
     let zero = client
         .put(format!("{base}/other"))

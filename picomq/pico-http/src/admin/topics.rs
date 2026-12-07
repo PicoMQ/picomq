@@ -11,7 +11,7 @@ use axum::routing::{get, post};
 use picomq_auth::{AuthError, Operation};
 use picomq_metadata::{MetadataState, StreamRow};
 use picomq_protocol::config::ConfigUpdate;
-use picomq_server::{CreateCommand, Page, Partition, Retention, Topic};
+use picomq_server::{CreateCommand, Durability, Page, Partition, Retention, Topic};
 use s3stream::StreamState;
 use serde_json::{Value, json};
 
@@ -280,6 +280,7 @@ fn topic_json(topic: &Topic) -> Value {
         "kafkaTopic": topic.name.kafka(),
         "retentionMs": topic.retention.ms,
         "retentionBytes": topic.retention.bytes,
+        "durability": topic.durability.name(),
         "ttlSeconds": topic.ttl_seconds,
         "expiresAtMs": topic.expires_at_ms,
         "closed": topic.closed,
@@ -336,6 +337,14 @@ fn create_command(body: &Value) -> Result<CreateCommand, String> {
     command.retention = Retention {
         ms: optional_u64(body, "retentionMs")?,
         bytes: optional_u64(body, "retentionBytes")?,
+    };
+    command.durability = match &body["durability"] {
+        Value::Null => Durability::default(),
+        value => value
+            .as_str()
+            .unwrap_or_default()
+            .parse::<Durability>()
+            .map_err(|error| error.to_string())?,
     };
     Ok(command)
 }

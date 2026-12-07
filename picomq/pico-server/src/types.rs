@@ -2,11 +2,13 @@
 
 use bytes::Bytes;
 
+use crate::Durability;
 use crate::error::{ErrorKind, ServiceError};
 use crate::record::LogRecord;
 pub use crate::record::StreamRecord;
 use crate::retention::Retention;
 use crate::topic::Topic;
+use crate::upload::Upload;
 
 pub const MAX_NEW_PARTITIONS: u32 = 10_000;
 
@@ -117,6 +119,7 @@ pub struct SubmittedBatchAppend {
     pub(crate) batches: Vec<StreamBatch>,
     pub(crate) checkpoint: bool,
     pub(crate) expired: Vec<String>,
+    pub(crate) upload: Upload,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +157,7 @@ pub struct CreateCommand {
     pub closed: bool,
     pub initial_records: Vec<LogRecord>,
     pub retention: Retention,
+    pub durability: Durability,
 }
 
 impl CreateCommand {
@@ -168,6 +172,7 @@ impl CreateCommand {
             closed: false,
             initial_records: Vec::new(),
             retention: Retention::default(),
+            durability: Durability::default(),
         }
     }
 
@@ -217,11 +222,15 @@ pub struct UpdateTopicCommand {
     pub retention_bytes: Option<Option<u64>>,
     pub partitions: Option<u32>,
     pub owners: Vec<i32>,
+    pub durability: Option<Durability>,
 }
 
 impl UpdateTopicCommand {
     pub fn is_empty(&self) -> bool {
-        self.retention_ms.is_none() && self.retention_bytes.is_none() && self.partitions.is_none()
+        self.retention_ms.is_none()
+            && self.retention_bytes.is_none()
+            && self.partitions.is_none()
+            && self.durability.is_none()
     }
 
     pub fn validate(&self) -> Result<(), ServiceError> {
@@ -250,6 +259,9 @@ impl UpdateTopicCommand {
         }
         if let Some(partitions) = self.partitions {
             topic.partitions = topic.partitions.max(partitions);
+        }
+        if let Some(durability) = self.durability {
+            topic.durability = durability;
         }
 
         topic
