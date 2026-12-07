@@ -1,8 +1,6 @@
 import { admin, request } from './client'
 import { listing, read } from './query'
 
-export type Durability = 'wal' | 'object'
-
 export interface Topic {
   name: string
   id: string
@@ -11,7 +9,6 @@ export interface Topic {
   kafkaTopic: string | null
   retentionMs: number | null
   retentionBytes: number | null
-  durability: Durability
   ttlSeconds: number | null
   expiresAtMs: number | null
   closed: boolean
@@ -41,7 +38,6 @@ export interface TopicCreate {
   contentType?: string
   retentionMs?: number
   retentionBytes?: number
-  durability?: Durability
   ttlSeconds?: number
 }
 
@@ -49,7 +45,6 @@ export interface TopicUpdate {
   partitions?: number
   retentionMs?: number | null
   retentionBytes?: number | null
-  durability?: Durability
 }
 
 export const topics = (prefix?: string) => listing<Topic>(['topics'], { prefix })

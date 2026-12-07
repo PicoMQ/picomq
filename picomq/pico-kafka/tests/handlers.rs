@@ -3200,17 +3200,9 @@ async fn topic_configs_describe_and_change_settings() {
     let described = describe_configs(&broker, 2, "orders", None).await;
     assert_eq!(described.error_code, 0);
     let names: Vec<_> = described.configs.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "cleanup.policy",
-            "retention.ms",
-            "retention.bytes",
-            "durability"
-        ]
-    );
+    assert_eq!(names, ["cleanup.policy", "retention.ms", "retention.bytes"]);
     let read_only: Vec<_> = described.configs.iter().map(|c| c.read_only).collect();
-    assert_eq!(read_only, [true, false, false, false]);
+    assert_eq!(read_only, [true, false, false]);
 
     assert_eq!(
         alter_config(&broker, "orders", "retention.ms", 0, Some("60000"), true).await,
@@ -3230,25 +3222,6 @@ async fn topic_configs_describe_and_change_settings() {
     assert_eq!(retention.value.as_deref(), Some("60000"));
     assert_eq!(retention.config_source, 1);
     assert!(!retention.read_only);
-
-    assert_eq!(
-        alter_config(&broker, "orders", "durability", 0, Some("object"), false).await,
-        0
-    );
-    let described = describe_configs(&broker, 2, "orders", Some(&["durability"])).await;
-    assert_eq!(described.configs[0].value.as_deref(), Some("object"));
-    assert_eq!(described.configs[0].config_source, 1);
-    assert_eq!(
-        alter_config(&broker, "orders", "durability", 0, Some("disk"), false).await,
-        40
-    );
-    assert_eq!(
-        alter_config(&broker, "orders", "durability", 1, None, false).await,
-        0
-    );
-    let described = describe_configs(&broker, 2, "orders", Some(&["durability"])).await;
-    assert_eq!(described.configs[0].value.as_deref(), Some("wal"));
-    assert_eq!(described.configs[0].config_source, 5);
 
     assert_eq!(
         alter_config(&broker, "orders", "segment.bytes", 0, Some("1000"), false).await,
@@ -3835,50 +3808,6 @@ async fn create_topics_takes_retention() {
     assert_eq!(topic.retention.ms, Some(3_600_000));
 
     let mut buf = response_body(&broker, &create("bad", "0")).await;
-    ResponseHeader::decode(&mut buf, 1).unwrap();
-    assert_eq!(
-        CreateTopicsResponse::decode(&mut buf, 5).unwrap().topics[0].error_code,
-        40
-    );
-}
-
-#[tokio::test]
-async fn create_topics_takes_durability() {
-    use kafka_protocol::messages::create_topics_request::{CreatableTopic, CreatableTopicConfig};
-    use kafka_protocol::messages::{CreateTopicsRequest, CreateTopicsResponse};
-
-    let broker = test_broker().await;
-    let create = |name: &'static str, durability: &'static str| {
-        encode_request(
-            ApiKey::CreateTopics,
-            5,
-            1,
-            &CreateTopicsRequest::default()
-                .with_timeout_ms(5_000)
-                .with_topics(vec![
-                    CreatableTopic::default()
-                        .with_name(tn(name))
-                        .with_num_partitions(1)
-                        .with_replication_factor(1)
-                        .with_configs(vec![
-                            CreatableTopicConfig::default()
-                                .with_name(StrBytes::from_static_str("durability"))
-                                .with_value(Some(StrBytes::from_static_str(durability))),
-                        ]),
-                ]),
-        )
-    };
-
-    let mut buf = response_body(&broker, &create("safe", "object")).await;
-    ResponseHeader::decode(&mut buf, 1).unwrap();
-    assert_eq!(
-        CreateTopicsResponse::decode(&mut buf, 5).unwrap().topics[0].error_code,
-        0
-    );
-    let topic = broker.topics.get("/safe").await.unwrap().unwrap();
-    assert_eq!(topic.durability, picomq_server::Durability::Object);
-
-    let mut buf = response_body(&broker, &create("unsafe", "disk")).await;
     ResponseHeader::decode(&mut buf, 1).unwrap();
     assert_eq!(
         CreateTopicsResponse::decode(&mut buf, 5).unwrap().topics[0].error_code,

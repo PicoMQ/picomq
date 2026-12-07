@@ -127,7 +127,6 @@ impl StreamApi for DsClient {
             partitions: options.partitions,
             retention_ms: options.retention_ms,
             retention_bytes: options.retention_bytes,
-            durability: options.durability,
             ..CreateRequest::new(name, content_type)
         };
         let response = self.call(request.encode()).await?;

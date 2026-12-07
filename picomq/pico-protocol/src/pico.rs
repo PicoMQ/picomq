@@ -2,7 +2,6 @@ use bytes::Bytes;
 use http::{HeaderMap, Method};
 use serde_json::{Map, Value, json};
 
-use crate::durability::Durability;
 use crate::error::{CodecError, ErrorKind, WireError};
 use crate::record::{
     PicoRecord, SequencedRecord, decode_batch_read, encode_batch_append, encode_json_read,
@@ -23,7 +22,6 @@ pub const H_TTL: &str = "Pico-TTL";
 pub const H_EXPIRES_AT: &str = "Pico-Expires-At";
 pub const H_RETENTION_MS: &str = "Pico-Retention-Ms";
 pub const H_RETENTION_BYTES: &str = "Pico-Retention-Bytes";
-pub const H_DURABILITY: &str = "Pico-Durability";
 pub const H_CLOSED: &str = "Pico-Closed";
 pub const H_PARTITIONS: &str = "Pico-Partitions";
 pub const H_UP_TO_DATE: &str = "Pico-Up-To-Date";
@@ -226,7 +224,6 @@ pub struct CreateRequest<'a> {
     pub partitions: Option<u32>,
     pub retention_ms: Option<u64>,
     pub retention_bytes: Option<u64>,
-    pub durability: Option<Durability>,
 }
 
 impl<'a> CreateRequest<'a> {
@@ -240,7 +237,6 @@ impl<'a> CreateRequest<'a> {
             partitions: None,
             retention_ms: None,
             retention_bytes: None,
-            durability: None,
         }
     }
 
@@ -253,7 +249,6 @@ impl<'a> CreateRequest<'a> {
             .header_opt(H_PARTITIONS, self.partitions)
             .header_opt(H_RETENTION_MS, self.retention_ms)
             .header_opt(H_RETENTION_BYTES, self.retention_bytes)
-            .header_opt(H_DURABILITY, self.durability.map(Durability::name))
     }
 }
 

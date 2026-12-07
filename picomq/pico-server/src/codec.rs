@@ -96,20 +96,6 @@ pub(crate) fn expect_version(
     Ok(())
 }
 
-pub(crate) fn get_version(
-    buf: &mut &[u8],
-    oldest: u8,
-    newest: u8,
-    what: &str,
-) -> Result<u8, ServiceError> {
-    let version = get_u8(buf)?;
-    if !(oldest..=newest).contains(&version) {
-        return Err(corrupt(&format!("unknown {what} version {version}")));
-    }
-
-    Ok(version)
-}
-
 pub(crate) fn expect_end(buf: &[u8], what: &str) -> Result<(), ServiceError> {
     if buf.has_remaining() {
         return Err(corrupt(&format!("trailing bytes after {what}")));
@@ -126,6 +112,6 @@ fn ensure(buf: &[u8], n: usize) -> Result<(), ServiceError> {
     Ok(())
 }
 
-pub(crate) fn corrupt(message: &str) -> ServiceError {
+fn corrupt(message: &str) -> ServiceError {
     ServiceError::with_message(ErrorKind::Internal, None, false, message)
 }

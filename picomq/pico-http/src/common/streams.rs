@@ -95,7 +95,6 @@ pub(crate) fn update_command(name: String, update: ConfigUpdate) -> UpdateTopicC
         retention_ms: update.retention_ms,
         retention_bytes: update.retention_bytes,
         partitions: update.partitions,
-        durability: update.durability,
         ..Default::default()
     }
 }
@@ -106,7 +105,6 @@ fn config(topic: &Topic) -> Response {
         partitions: topic.partitions,
         retention_ms: topic.retention.ms,
         retention_bytes: topic.retention.bytes,
-        durability: topic.durability,
     };
     ([(header::CONTENT_TYPE, CT_JSON)], config.encode()).into_response()
 }

@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use clap::{Args, Subcommand, ValueEnum};
 use picomq_client::{
-    ClientConfig, ClientError, ConfigUpdate, CreateOptions, Durability, ErrorKind, Live,
-    PicoClient, Protocol, ReadLimits, TopicConfig,
+    ClientConfig, ClientError, ConfigUpdate, CreateOptions, ErrorKind, Live, PicoClient, Protocol,
+    ReadLimits, TopicConfig,
 };
 
 use crate::io::{note, print_record, stdin_records};
@@ -144,10 +144,6 @@ pub enum StreamCommand {
         /// Keep at least the newest this many bytes per partition.
         #[arg(long)]
         retention_bytes: Option<u64>,
-        /// Acknowledge a write once it is in the node's WAL, or only once it
-        /// is in object storage.
-        #[arg(long, value_name = "wal|object")]
-        durability: Option<Durability>,
         /// Create the topic already sealed.
         #[arg(long)]
         closed: bool,
@@ -164,10 +160,6 @@ pub enum StreamCommand {
         retention_ms: Option<String>,
         #[arg(long, value_name = "BYTES|none")]
         retention_bytes: Option<String>,
-        /// Acknowledge a write once it is in the node's WAL, or only once it
-        /// is in object storage.
-        #[arg(long, value_name = "wal|object")]
-        durability: Option<Durability>,
     },
     /// Print a stream's position and metadata.
     Head {
@@ -244,7 +236,6 @@ pub async fn run(endpoint: &Target, command: StreamCommand) -> Result<i32, Clien
             expires_at,
             retention_ms,
             retention_bytes,
-            durability,
             closed,
         } => {
             let options = CreateOptions {
@@ -253,7 +244,6 @@ pub async fn run(endpoint: &Target, command: StreamCommand) -> Result<i32, Clien
                 expires_at,
                 retention_ms,
                 retention_bytes,
-                durability,
                 closed,
                 ..CreateOptions::new(content_type)
             };
@@ -282,14 +272,12 @@ pub async fn run(endpoint: &Target, command: StreamCommand) -> Result<i32, Clien
             partitions,
             retention_ms,
             retention_bytes,
-            durability,
         } => {
             let update = ConfigUpdate {
                 stream,
                 retention_ms: alter_value(retention_ms, "--retention-ms")?,
                 retention_bytes: alter_value(retention_bytes, "--retention-bytes")?,
                 partitions,
-                durability,
             };
             print_config(&client.update_config(&update).await?);
         }
@@ -452,7 +440,6 @@ fn print_config(config: &TopicConfig) {
     println!("partitions={}", config.partitions);
     println!("retention.ms={}", or_dash(config.retention_ms));
     println!("retention.bytes={}", or_dash(config.retention_bytes));
-    println!("durability={}", config.durability.name());
     println!(
         "kafka_topic={}",
         config.kafka_topic.as_deref().unwrap_or("-")

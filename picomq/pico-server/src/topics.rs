@@ -87,7 +87,6 @@ impl Topics {
             closed: false,
             closed_by: None,
             retention: command.retention,
-            durability: command.durability,
         };
 
         let stored = self
@@ -340,7 +339,7 @@ impl Topics {
             ));
         }
         let log = partition_log(&topic, partition)?;
-        let append = self.service.begin_append(&log, topic.durability).await?;
+        let append = self.service.begin_append(&log).await?;
         let next = append.next_offset();
 
         let decision = command
@@ -356,9 +355,6 @@ impl Topics {
                 }
                 _ => topic,
             };
-            if matches!(decision, ProducerDecision::Duplicate { .. }) {
-                append.upload().await?;
-            }
             return producer_reject(&topic, next, decision, &command);
         }
         if topic.closed {
@@ -446,9 +442,7 @@ impl Topics {
         let log = partition_log(&topic, partition)?;
         self.touch(&topic).await?;
 
-        self.service
-            .submit_batch_append(&log, payload, topic.durability)
-            .await
+        self.service.submit_batch_append(&log, payload).await
     }
 
     pub async fn finish_batch(
@@ -681,11 +675,7 @@ impl Topics {
         records: Vec<LogRecord>,
     ) -> Result<(), ServiceError> {
         let log = partition_log(topic, 0)?;
-        self.service
-            .begin_append(&log, topic.durability)
-            .await?
-            .commit(records, None, None, None)
-            .await?;
+        self.service.append_records(&log, records).await?;
 
         Ok(())
     }
@@ -944,7 +934,6 @@ fn config_matches(topic: &Topic, command: &CreateCommand) -> bool {
         && topic.expires_at_ms == command.expires_at_ms
         && topic.closed == command.closed
         && topic.retention == command.retention
-        && topic.durability == command.durability
 }
 
 fn producer_reject(

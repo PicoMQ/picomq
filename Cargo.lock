@@ -3096,7 +3096,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "s3stream"
 version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?rev=6495defeca0437c6c00d49a59b810a5a579aa050#6495defeca0437c6c00d49a59b810a5a579aa050"
+source = "git+https://github.com/PicoMQ/s3stream?rev=28df4068df58bf65026a0a7d9e31c5734b0e82b2#28df4068df58bf65026a0a7d9e31c5734b0e82b2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3112,7 +3112,7 @@ dependencies = [
 [[package]]
 name = "s3stream-codec"
 version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?rev=6495defeca0437c6c00d49a59b810a5a579aa050#6495defeca0437c6c00d49a59b810a5a579aa050"
+source = "git+https://github.com/PicoMQ/s3stream?rev=28df4068df58bf65026a0a7d9e31c5734b0e82b2#28df4068df58bf65026a0a7d9e31c5734b0e82b2"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3122,7 +3122,7 @@ dependencies = [
 [[package]]
 name = "s3stream-core"
 version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?rev=6495defeca0437c6c00d49a59b810a5a579aa050#6495defeca0437c6c00d49a59b810a5a579aa050"
+source = "git+https://github.com/PicoMQ/s3stream?rev=28df4068df58bf65026a0a7d9e31c5734b0e82b2#28df4068df58bf65026a0a7d9e31c5734b0e82b2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3140,7 +3140,7 @@ dependencies = [
 [[package]]
 name = "s3stream-object"
 version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?rev=6495defeca0437c6c00d49a59b810a5a579aa050#6495defeca0437c6c00d49a59b810a5a579aa050"
+source = "git+https://github.com/PicoMQ/s3stream?rev=28df4068df58bf65026a0a7d9e31c5734b0e82b2#28df4068df58bf65026a0a7d9e31c5734b0e82b2"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3158,7 +3158,7 @@ dependencies = [
 [[package]]
 name = "s3stream-wal"
 version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?rev=6495defeca0437c6c00d49a59b810a5a579aa050#6495defeca0437c6c00d49a59b810a5a579aa050"
+source = "git+https://github.com/PicoMQ/s3stream?rev=28df4068df58bf65026a0a7d9e31c5734b0e82b2#28df4068df58bf65026a0a7d9e31c5734b0e82b2"
 dependencies = [
  "async-trait",
  "bytes",

@@ -73,7 +73,6 @@ export default function TopicView() {
           { label: 'Stored', value: format.bytes(shown.storedBytes) },
           { label: 'Retention time', value: format.limit(shown.retentionMs, format.duration) },
           { label: 'Retention size', value: format.limit(shown.retentionBytes, format.bytes) },
-          { label: 'Durability', value: shown.durability === 'object' ? 'object storage' : 'WAL' },
           { label: 'Kafka topic', value: shown.kafkaTopic ?? 'none' },
           { label: 'Owners', value: owners(shown) },
         ]}

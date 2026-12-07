@@ -1,6 +1,5 @@
 use async_trait::async_trait;
 use bytes::Bytes;
-use picomq_protocol::Durability;
 use picomq_protocol::config::{ConfigUpdate, TopicConfig};
 
 use crate::error::Result;
@@ -44,7 +43,6 @@ pub struct CreateOptions {
     pub expires_at: Option<String>,
     pub retention_ms: Option<u64>,
     pub retention_bytes: Option<u64>,
-    pub durability: Option<Durability>,
     pub closed: bool,
 }
 

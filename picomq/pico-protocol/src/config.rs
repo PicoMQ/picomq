@@ -2,7 +2,6 @@ use bytes::Bytes;
 use http::Method;
 use serde_json::{Map, Value, json};
 
-use crate::durability::Durability;
 use crate::error::CodecError;
 use crate::json::{json_body, json_request, object, string};
 use crate::wire::{WireRequest, stream_path};
@@ -15,7 +14,6 @@ pub struct TopicConfig {
     pub partitions: u32,
     pub retention_ms: Option<u64>,
     pub retention_bytes: Option<u64>,
-    pub durability: Durability,
 }
 
 impl TopicConfig {
@@ -25,7 +23,6 @@ impl TopicConfig {
             "partitions": self.partitions,
             "retentionMs": self.retention_ms,
             "retentionBytes": self.retention_bytes,
-            "durability": self.durability.name(),
         }))
     }
 
@@ -36,7 +33,6 @@ impl TopicConfig {
             partitions: partitions_of(&node)?.unwrap_or(1),
             retention_ms: limit_of(&node, "retentionMs")?.flatten(),
             retention_bytes: limit_of(&node, "retentionBytes")?.flatten(),
-            durability: durability_of(&node)?.unwrap_or_default(),
         })
     }
 }
@@ -61,7 +57,6 @@ pub struct ConfigUpdate {
     pub retention_ms: Option<Option<u64>>,
     pub retention_bytes: Option<Option<u64>>,
     pub partitions: Option<u32>,
-    pub durability: Option<Durability>,
 }
 
 impl ConfigUpdate {
@@ -75,9 +70,6 @@ impl ConfigUpdate {
         }
         if let Some(partitions) = self.partitions {
             body.insert("partitions".into(), json!(partitions));
-        }
-        if let Some(durability) = self.durability {
-            body.insert("durability".into(), json!(durability.name()));
         }
         let path = format!("{STREAMS_PATH_PREFIX}{}", stream_path(&self.stream));
         json_request(Method::PATCH, path, body, &[200])
@@ -96,7 +88,6 @@ impl ConfigUpdate {
             retention_ms: limit_of(&node, "retentionMs")?,
             retention_bytes: limit_of(&node, "retentionBytes")?,
             partitions: partitions_of(&node)?,
-            durability: durability_of(&node)?,
         })
     }
 }
@@ -109,18 +100,6 @@ fn limit_of(node: &Map<String, Value>, key: &str) -> Result<Option<Option<u64>>,
             .as_u64()
             .map(|limit| Some(Some(limit)))
             .ok_or_else(|| CodecError::new(format!("{key} must be a positive integer or null"))),
-    }
-}
-
-fn durability_of(node: &Map<String, Value>) -> Result<Option<Durability>, CodecError> {
-    match node.get("durability") {
-        None => Ok(None),
-        Some(value) => value
-            .as_str()
-            .unwrap_or_default()
-            .parse::<Durability>()
-            .map(Some)
-            .map_err(|error| CodecError::new(error.to_string())),
     }
 }
 
@@ -146,7 +125,6 @@ mod tests {
             partitions: 3,
             retention_ms: Some(60_000),
             retention_bytes: None,
-            durability: Durability::Object,
         };
 
         assert_eq!(TopicConfig::decode(&config.encode()).unwrap(), config);
@@ -159,7 +137,6 @@ mod tests {
             retention_ms: Some(Some(1_000)),
             retention_bytes: Some(None),
             partitions: Some(4),
-            durability: Some(Durability::Object),
         };
 
         let wire = update.encode();
@@ -187,8 +164,6 @@ mod tests {
             r#"{"kafkaTopic": "x"}"#,
             r#"{"retentionMs": -1}"#,
             r#"{"partitions": 1.5}"#,
-            r#"{"durability": "disk"}"#,
-            r#"{"durability": 1}"#,
             "[]",
         ] {
             assert!(

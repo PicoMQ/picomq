@@ -3,17 +3,14 @@ use std::fmt;
 use bytes::{BufMut, Bytes, BytesMut};
 use picomq_common::now_ms;
 
-use crate::Durability;
 use crate::codec::{
-    corrupt, expect_end, get_bytes, get_i64, get_opt_i64, get_opt_u64, get_str, get_u8, get_u32,
-    get_version, put_opt_i64, put_opt_u64, put_str,
+    expect_end, expect_version, get_bytes, get_i64, get_opt_i64, get_opt_u64, get_str, get_u8,
+    get_u32, put_opt_i64, put_opt_u64, put_str,
 };
 use crate::error::{ErrorKind, ServiceError};
 use crate::retention::Retention;
 
-const VERSION: u8 = 4;
-const OLDEST_VERSION: u8 = 3;
-const DURABILITY_VERSION: u8 = 4;
+const VERSION: u8 = 3;
 const MAX_KAFKA_NAME_LEN: usize = 249;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +111,6 @@ pub struct Topic {
     pub closed: bool,
     pub closed_by: Option<ClosedBy>,
     pub retention: Retention,
-    pub durability: Durability,
 }
 
 impl Topic {
@@ -159,16 +155,12 @@ impl Topic {
         }
         put_opt_u64(&mut buf, self.retention.ms);
         put_opt_u64(&mut buf, self.retention.bytes);
-        buf.put_u8(match self.durability {
-            Durability::Wal => 0,
-            Durability::Object => 1,
-        });
         buf.freeze()
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, ServiceError> {
         let mut buf = bytes;
-        let version = get_version(&mut buf, OLDEST_VERSION, VERSION, "topic")?;
+        expect_version(&mut buf, VERSION, "topic")?;
 
         let id = TopicId(get_bytes(&mut buf)?);
         let name = TopicName::parse(&get_str(&mut buf)?)?;
@@ -190,15 +182,6 @@ impl Topic {
             ms: get_opt_u64(&mut buf)?,
             bytes: get_opt_u64(&mut buf)?,
         };
-        let durability = if version < DURABILITY_VERSION {
-            Durability::Wal
-        } else {
-            match get_u8(&mut buf)? {
-                0 => Durability::Wal,
-                1 => Durability::Object,
-                other => return Err(corrupt(&format!("unknown topic durability {other}"))),
-            }
-        };
         expect_end(buf, "topic")?;
 
         Ok(Self {
@@ -212,7 +195,6 @@ impl Topic {
             closed,
             closed_by,
             retention,
-            durability,
         })
     }
 }
@@ -250,7 +232,6 @@ mod tests {
                 ms: Some(86_400_000),
                 bytes: Some(1 << 30),
             },
-            durability: Durability::Object,
         }
     }
 
@@ -311,36 +292,11 @@ mod tests {
                 expires_at_ms: Some(999),
                 closed: false,
                 closed_by: None,
-                durability: Durability::Wal,
                 ..topic()
             },
         ] {
             assert_eq!(Topic::decode(&value.encode()).unwrap(), value);
         }
-    }
-
-    #[test]
-    fn a_version_3_topic_decodes_with_wal_durability() {
-        let current = Topic {
-            durability: Durability::Wal,
-            ..topic()
-        };
-        let mut version_3 = current.encode().to_vec();
-        version_3[0] = 3;
-        version_3.pop();
-
-        assert_eq!(Topic::decode(&version_3).unwrap(), current);
-    }
-
-    #[test]
-    fn an_unknown_version_or_durability_is_refused() {
-        let mut newer = topic().encode().to_vec();
-        newer[0] = VERSION + 1;
-        let mut unknown = topic().encode().to_vec();
-        *unknown.last_mut().unwrap() = 9;
-
-        assert!(Topic::decode(&newer).is_err());
-        assert!(Topic::decode(&unknown).is_err());
     }
 
     #[test]

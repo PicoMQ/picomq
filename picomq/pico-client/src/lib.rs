@@ -15,7 +15,6 @@ pub use ds::DsClient;
 pub use error::{ClientError, ErrorKind, Result};
 pub use group::{Assignment, GroupConfig, GroupMember};
 pub use pico::PicoClient;
-pub use picomq_protocol::Durability;
 pub use picomq_protocol::config::{ConfigUpdate, TopicConfig};
 pub use picomq_protocol::groups::{
     CommittedOffset, GroupDescription, JoinRequest, JoinResponse, MemberDescription, MemberFence,

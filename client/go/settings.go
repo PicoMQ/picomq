@@ -12,7 +12,6 @@ type configBody struct {
 	Partitions     uint32  `json:"partitions"`
 	RetentionMs    *uint64 `json:"retentionMs"`
 	RetentionBytes *uint64 `json:"retentionBytes"`
-	Durability     string  `json:"durability"`
 }
 
 func (o CreateOptions) headers(prefix string) http.Header {
@@ -32,9 +31,6 @@ func (o CreateOptions) headers(prefix string) http.Header {
 	}
 	if o.RetentionBytes > 0 {
 		headers.Set(prefix+"-Retention-Bytes", strconv.FormatUint(o.RetentionBytes, 10))
-	}
-	if o.Durability != "" {
-		headers.Set(prefix+"-Durability", string(o.Durability))
 	}
 	if o.Closed {
 		headers.Set(prefix+"-Closed", "true")
@@ -62,9 +58,6 @@ func (u ConfigUpdate) body() map[string]any {
 	if u.Partitions > 0 {
 		body["partitions"] = u.Partitions
 	}
-	if u.Durability != "" {
-		body["durability"] = string(u.Durability)
-	}
 	return body
 }
 
@@ -90,7 +83,6 @@ func decodeConfig(data []byte) (TopicConfig, error) {
 	if body.RetentionBytes != nil {
 		config.RetentionBytes = *body.RetentionBytes
 	}
-	config.Durability = Durability(body.Durability)
 	return config, nil
 }
 

@@ -3,7 +3,6 @@ use bytes::Bytes;
 use http::{HeaderMap, Method};
 use serde_json::{Map, Value, json};
 
-use crate::durability::Durability;
 use crate::error::{CodecError, ErrorKind, WireError};
 use crate::mime::{is_json, mime_of};
 use crate::wire::{
@@ -25,7 +24,6 @@ pub const H_STREAM_SEQ: &str = "Stream-Seq";
 pub const H_STREAM_PARTITIONS: &str = "Stream-Partitions";
 pub const H_STREAM_RETENTION_MS: &str = "Stream-Retention-Ms";
 pub const H_STREAM_RETENTION_BYTES: &str = "Stream-Retention-Bytes";
-pub const H_STREAM_DURABILITY: &str = "Stream-Durability";
 pub const H_PRODUCER_ID: &str = "Producer-Id";
 pub const H_PRODUCER_EPOCH: &str = "Producer-Epoch";
 pub const H_PRODUCER_SEQ: &str = "Producer-Seq";
@@ -177,7 +175,6 @@ pub struct CreateRequest<'a> {
     pub partitions: Option<u32>,
     pub retention_ms: Option<u64>,
     pub retention_bytes: Option<u64>,
-    pub durability: Option<Durability>,
     pub initial_body: Bytes,
 }
 
@@ -192,7 +189,6 @@ impl<'a> CreateRequest<'a> {
             partitions: None,
             retention_ms: None,
             retention_bytes: None,
-            durability: None,
             initial_body: Bytes::new(),
         }
     }
@@ -206,7 +202,6 @@ impl<'a> CreateRequest<'a> {
             .header_opt(H_STREAM_PARTITIONS, self.partitions)
             .header_opt(H_STREAM_RETENTION_MS, self.retention_ms)
             .header_opt(H_STREAM_RETENTION_BYTES, self.retention_bytes)
-            .header_opt(H_STREAM_DURABILITY, self.durability.map(Durability::name))
             .body(self.initial_body.clone())
     }
 }

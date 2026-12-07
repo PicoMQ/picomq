@@ -27,7 +27,6 @@ pub mod topic;
 pub mod topics;
 pub mod transfer;
 pub mod types;
-mod upload;
 pub mod waiter;
 pub mod wal;
 
@@ -44,7 +43,6 @@ pub use node::{NodeConfig, PicoNode};
 pub use ownership::{MetadataOwnershipService, OwnershipService};
 pub use page::Page;
 pub use partition::Partition;
-pub use picomq_protocol::Durability;
 pub use producers::ProducerDecision;
 pub use record::{LogRecord, StreamRecord};
 pub use release::Released;
