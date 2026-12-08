@@ -3524,6 +3524,53 @@ async fn a_disk_wal_node_cut_off_from_metadata_pauses_writes_until_a_heartbeat_l
     node.close().await;
 }
 
+struct SlowHeartbeats {
+    sink: LocalSink,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl CommandSink for SlowHeartbeats {
+    async fn propose(&self, command: MetadataCommand) -> Result<Proposed, MetadataError> {
+        if matches!(command, MetadataCommand::Heartbeat { .. }) {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.sink.propose(command).await
+    }
+
+    async fn sync(&self) -> Result<(), MetadataError> {
+        self.sink.sync().await
+    }
+}
+
+#[tokio::test]
+async fn a_disk_wal_node_keeps_acknowledging_when_a_heartbeat_takes_longer_than_its_interval() {
+    let (sink, views) = LocalSink::new();
+    let slow = SlowHeartbeats {
+        sink,
+        delay: Duration::from_millis(120),
+    };
+    let nodes = DiskNodes::over(Arc::new(slow), views);
+    let node = nodes.start(1).await.unwrap();
+    create_partitioned(&node, "/slow-metadata").await;
+
+    let mut refused = Vec::new();
+    for index in 0..15 {
+        let appended = node
+            .topics()
+            .append("/slow-metadata", 0, append(&[b"value"], "text/plain"))
+            .await;
+        if let Err(error) = appended {
+            refused.push((index, error.message));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(refused.is_empty(), "{refused:?}");
+
+    node.close().await;
+}
+
 #[tokio::test]
 async fn a_node_with_an_object_wal_keeps_acknowledging_through_a_metadata_outage() {
     let (sink, views) = LocalSink::new();

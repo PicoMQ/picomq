@@ -11,6 +11,8 @@ use picomq_metadata::Proposer;
 
 use super::{Wal, node_and_epoch};
 
+const NAMESPACE: &str = "_kafka_";
+
 /// A WAL in object storage, fenced by a reservation object. A node writes
 /// only while the reservation still names its epoch, and a takeover rewrites
 /// it.
@@ -51,19 +53,12 @@ impl ObjectWal {
         open_mode: OpenMode,
     ) -> Result<ObjectWalConfig, StreamError> {
         let mut config = ObjectWalConfig::from_uri_or_defaults(location)?;
+        config.namespace = NAMESPACE.to_owned();
         config.cluster_id = self.cluster_id.clone();
         config.node_id = node_id;
         config.epoch = epoch;
         config.open_mode = open_mode;
         Ok(config)
-    }
-
-    fn reservation(
-        &self,
-        storage: &Arc<dyn ObjectStorageTrait>,
-        config: &ObjectWalConfig,
-    ) -> ObjectReservationService {
-        ObjectReservationService::new(storage.clone(), self.cluster_id.clone(), config.bucket_id)
     }
 }
 
@@ -84,7 +79,7 @@ impl Wal for ObjectWal {
     async fn open(&self, node: Proposer) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
         let (node_id, epoch) = node_and_epoch(node);
         let mut config = self.config(&self.location, node_id, epoch, OpenMode::ReadWrite)?;
-        let reservation = self.reservation(&self.storage, &config);
+        let reservation = ObjectReservationService::new(self.storage.clone(), &config);
         reservation.acquire(node_id, epoch, false).await?;
 
         config.reservation_service = Arc::new(reservation);
@@ -105,7 +100,7 @@ impl Wal for ObjectWal {
         } = request;
         let storage = self.storage_for(wal_config)?;
         let mut config = self.config(wal_config, *node_id, *node_epoch, OpenMode::Recovery)?;
-        let reservation = self.reservation(&storage, &config);
+        let reservation = ObjectReservationService::new(storage.clone(), &config);
 
         let visible = reservation.verify(*node_id, *node_epoch, false).await?
             || reservation.verify(*node_id, *node_epoch, true).await?;
