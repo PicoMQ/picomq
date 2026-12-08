@@ -167,13 +167,7 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
     buf.put_u8(command.type_code());
     match command {
         MetadataCommand::FenceNode { proposer, .. }
-        | MetadataCommand::ReleaseNode { proposer, .. } => match proposer {
-            Some(proposer) => {
-                buf.put_u8(1);
-                put_proposer(buf, *proposer);
-            }
-            None => buf.put_u8(0),
-        },
+        | MetadataCommand::ReleaseNode { proposer, .. } => put_optional_proposer(buf, *proposer),
         _ => {
             if let Some(proposer) = command.proposer() {
                 put_proposer(buf, proposer);
@@ -468,7 +462,7 @@ fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, Cod
             proposer: get_proposer(buf)?,
         },
         23 => MetadataCommand::FenceNode {
-            proposer: get_operator_or_proposer(buf, version)?,
+            proposer: get_optional_proposer(buf, version)?,
             node_id: get_i32(buf)?,
             node_epoch: get_i64(buf)?,
             heartbeats: get_u64(buf)?,
@@ -479,7 +473,7 @@ fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, Cod
             slots: get_u32(buf)?,
         },
         25 => MetadataCommand::ReleaseNode {
-            proposer: get_operator_or_proposer(buf, version)?,
+            proposer: get_optional_proposer(buf, version)?,
             node_id: get_i32(buf)?,
             node_epoch: get_i64(buf)?,
         },
@@ -678,7 +672,17 @@ fn get_proposer(buf: &mut &[u8]) -> Result<Proposer, CodecError> {
     Ok(Proposer::new(get_i32(buf)?, get_i64(buf)?))
 }
 
-fn get_operator_or_proposer(buf: &mut &[u8], version: u8) -> Result<Option<Proposer>, CodecError> {
+fn put_optional_proposer(buf: &mut BytesMut, proposer: Option<Proposer>) {
+    match proposer {
+        Some(proposer) => {
+            buf.put_u8(1);
+            put_proposer(buf, proposer);
+        }
+        None => buf.put_u8(0),
+    }
+}
+
+fn get_optional_proposer(buf: &mut &[u8], version: u8) -> Result<Option<Proposer>, CodecError> {
     if version < OPERATOR_VERSION {
         return Ok(Some(get_proposer(buf)?));
     }

@@ -3065,7 +3065,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fenced_node_releases_no_node() {
+    fn a_fenced_node_cannot_propose_a_release() {
         let mut state = setup();
         let stream_id = create(&mut state, NODE_2, EPOCH_2);
         open(&mut state, NODE_2, EPOCH_2, stream_id, 0).unwrap();
