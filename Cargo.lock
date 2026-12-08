@@ -3098,7 +3098,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s3stream"
-version = "0.1.2"
+version = "0.2.0"
 source = "git+https://github.com/PicoMQ/s3stream?rev=0655106fc36252f9199dc745cbe5b17a9e601eb5#0655106fc36252f9199dc745cbe5b17a9e601eb5"
 dependencies = [
  "async-trait",
@@ -3114,7 +3114,7 @@ dependencies = [
 
 [[package]]
 name = "s3stream-codec"
-version = "0.1.2"
+version = "0.2.0"
 source = "git+https://github.com/PicoMQ/s3stream?rev=0655106fc36252f9199dc745cbe5b17a9e601eb5#0655106fc36252f9199dc745cbe5b17a9e601eb5"
 dependencies = [
  "bytes",
@@ -3124,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "s3stream-core"
-version = "0.1.2"
+version = "0.2.0"
 source = "git+https://github.com/PicoMQ/s3stream?rev=0655106fc36252f9199dc745cbe5b17a9e601eb5#0655106fc36252f9199dc745cbe5b17a9e601eb5"
 dependencies = [
  "async-trait",
@@ -3142,7 +3142,7 @@ dependencies = [
 
 [[package]]
 name = "s3stream-object"
-version = "0.1.2"
+version = "0.2.0"
 source = "git+https://github.com/PicoMQ/s3stream?rev=0655106fc36252f9199dc745cbe5b17a9e601eb5#0655106fc36252f9199dc745cbe5b17a9e601eb5"
 dependencies = [
  "async-trait",
@@ -3160,7 +3160,7 @@ dependencies = [
 
 [[package]]
 name = "s3stream-wal"
-version = "0.1.2"
+version = "0.2.0"
 source = "git+https://github.com/PicoMQ/s3stream?rev=0655106fc36252f9199dc745cbe5b17a9e601eb5#0655106fc36252f9199dc745cbe5b17a9e601eb5"
 dependencies = [
  "async-trait",
