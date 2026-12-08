@@ -32,7 +32,7 @@ pub struct MetadataNodeHandle {
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
     registered: Instant,
-    heartbeat_sent: Arc<AtomicU64>,
+    heartbeat_sent_nanos: Arc<AtomicU64>,
 }
 
 impl MetadataNodeHandle {
@@ -55,7 +55,7 @@ impl MetadataNodeHandle {
                 sink,
                 views,
                 registered,
-                heartbeat_sent: Arc::new(AtomicU64::new(0)),
+                heartbeat_sent_nanos: Arc::new(AtomicU64::new(0)),
             }),
             other => Err(MetadataError::Unexpected {
                 message: format!("unexpected register result {other:?}"),
@@ -150,24 +150,24 @@ impl MetadataNodeHandle {
     }
 
     pub async fn heartbeat(&self) -> Result<(), MetadataError> {
-        let sent = self.since_registered();
+        let sent = self.nanos_since_registered();
         self.sink
             .propose(MetadataCommand::Heartbeat {
                 proposer: self.proposer(),
             })
             .await?;
 
-        self.heartbeat_sent.fetch_max(sent, Ordering::AcqRel);
+        self.heartbeat_sent_nanos.fetch_max(sent, Ordering::AcqRel);
         Ok(())
     }
 
     pub fn silent_for(&self) -> Duration {
-        let sent = self.heartbeat_sent.load(Ordering::Acquire);
+        let sent = self.heartbeat_sent_nanos.load(Ordering::Acquire);
 
-        Duration::from_nanos(self.since_registered().saturating_sub(sent))
+        Duration::from_nanos(self.nanos_since_registered().saturating_sub(sent))
     }
 
-    fn since_registered(&self) -> u64 {
+    fn nanos_since_registered(&self) -> u64 {
         u64::try_from(self.registered.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 

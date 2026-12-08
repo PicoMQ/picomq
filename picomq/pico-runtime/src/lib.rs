@@ -61,9 +61,9 @@ pub enum RuntimeError {
         timeout: Duration,
     },
     #[error(
-        "set wal_upload_interval on the server config, not engine.wal_upload_interval_ms ({ms} ms)"
+        "set wal_upload_interval on the server config, not engine.wal_upload_interval_ms ({interval_ms} ms)"
     )]
-    EngineUploadInterval { ms: u64 },
+    EngineUploadInterval { interval_ms: u64 },
     #[error("disk WAL: {0}")]
     DiskWal(#[source] std::io::Error),
     #[error("tls: {0}")]
@@ -108,7 +108,7 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
     }
     if config.engine.wal_upload_interval_ms != 0 {
         return Err(RuntimeError::EngineUploadInterval {
-            ms: config.engine.wal_upload_interval_ms,
+            interval_ms: config.engine.wal_upload_interval_ms,
         });
     }
 

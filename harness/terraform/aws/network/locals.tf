@@ -25,6 +25,7 @@ locals {
       id              = i
       host            = local.hosts[i - 1]
       endpoint        = "http://${local.hosts[i - 1]}"
+      admin_name      = "pico-${i}"
       admin_host      = "pico-${i}.${local.admin_domain}"
       kafka_port      = local.ports.kafka + i - 1
       kafka_advertise = "${local.kafka_host}:${local.ports.kafka + i - 1}"

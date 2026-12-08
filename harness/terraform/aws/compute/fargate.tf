@@ -27,7 +27,7 @@ resource "aws_service_discovery_private_dns_namespace" "admin" {
 resource "aws_service_discovery_service" "admin" {
   for_each = local.fargate_nodes
 
-  name          = "pico-${each.key}"
+  name          = each.value.admin_name
   force_destroy = var.force_destroy
 
   dns_config {
@@ -35,7 +35,7 @@ resource "aws_service_discovery_service" "admin" {
     routing_policy = "MULTIVALUE"
 
     dns_records {
-      ttl  = 10
+      ttl  = local.admin_ttl
       type = "A"
     }
   }

@@ -49,6 +49,7 @@ variable "nodes" {
   type = map(object({
     id              = number
     endpoint        = string
+    admin_name      = string
     admin_host      = string
     kafka_advertise = string
     subnet_id       = string

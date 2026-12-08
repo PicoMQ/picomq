@@ -205,7 +205,7 @@ async fn an_upload_interval_set_on_the_engine_is_refused() {
 
     assert!(matches!(
         refused,
-        Err(RuntimeError::EngineUploadInterval { ms: 1_000 })
+        Err(RuntimeError::EngineUploadInterval { interval_ms: 1_000 })
     ));
 }
 

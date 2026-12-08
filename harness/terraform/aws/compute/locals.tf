@@ -4,6 +4,7 @@ locals {
 
   container = "picomq"
   routing   = length(var.nodes) == 1 ? "local" : "redirect"
+  admin_ttl = 10
 
   wal_path = "/dev/wal"
   wal_devices = {
