@@ -624,7 +624,7 @@ mod tests {
         let control = std::str::from_utf8(&sse_control_event(3, true, true))
             .unwrap()
             .to_owned();
-        let (head, rest) = control.split_once("\ndata: ").unwrap();
+        let (head, rest) = control.split_once("\ndata:").unwrap();
         assert_eq!(head, "event: control\nid: 3");
         let body: Value = serde_json::from_str(rest.strip_suffix("\n\n").unwrap()).unwrap();
         assert_eq!(
@@ -635,7 +635,7 @@ mod tests {
         assert!(
             std::str::from_utf8(&data)
                 .unwrap()
-                .starts_with("event: data\nid: 3\ndata: []")
+                .starts_with("event: data\nid: 3\ndata:[]")
         );
     }
 }

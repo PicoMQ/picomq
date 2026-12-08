@@ -392,7 +392,7 @@ async fn ds_binary_sse_base64() {
         .unwrap();
     assert_eq!(sse.headers()["Stream-SSE-Data-Encoding"], "base64");
     let body = sse.text().await.unwrap();
-    assert!(body.contains("data: AAEC/w=="));
+    assert!(body.contains("data:AAEC/w=="));
 }
 
 /// Conformance: the official `durable-streams` Rust client against our

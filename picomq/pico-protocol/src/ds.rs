@@ -501,20 +501,20 @@ mod tests {
         assert!(!text.base64);
         assert_eq!(
             std::str::from_utf8(&text.data_event(&payloads)).unwrap(),
-            "event: data\ndata: one\ndata: two\n\n"
+            "event: data\ndata:one\ndata:two\n\n"
         );
 
         let json = SseEncoder::new("application/json");
         assert_eq!(
             std::str::from_utf8(&json.data_event(&[Bytes::from_static(b"1")])).unwrap(),
-            "event: data\ndata: [1]\n\n"
+            "event: data\ndata:[1]\n\n"
         );
 
         let binary = SseEncoder::new("application/octet-stream");
         assert!(binary.base64);
         assert_eq!(
             std::str::from_utf8(&binary.data_event(&[Bytes::from_static(&[0xff])])).unwrap(),
-            "event: data\ndata: /w==\n\n"
+            "event: data\ndata:/w==\n\n"
         );
 
         let (head, body) = control_frame(&text.control_event("42", Some(7), true, false));
@@ -545,7 +545,7 @@ mod tests {
 
     fn control_frame(frame: &[u8]) -> (String, Value) {
         let text = std::str::from_utf8(frame).unwrap();
-        let (head, rest) = text.split_once("\ndata: ").unwrap();
+        let (head, rest) = text.split_once("\ndata:").unwrap();
         let body = rest.strip_suffix("\n\n").unwrap();
         (head.to_owned(), serde_json::from_str(body).unwrap())
     }
