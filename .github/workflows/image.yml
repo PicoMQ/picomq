@@ -17,6 +17,7 @@ permissions:
 env:
   IMAGE_NAME: ghcr.io/picomq/picomq
   PUSH: ${{ github.event_name != 'pull_request' }}
+  DIGESTS: /tmp/digests
 
 jobs:
   build:
@@ -59,27 +60,27 @@ jobs:
 
       - if: env.PUSH == 'true'
         run: |
-          mkdir -p /tmp/digests
+          mkdir -p "$DIGESTS"
           digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
+          touch "$DIGESTS/${digest#sha256:}"
 
       - if: env.PUSH == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: digest-${{ strategy.job-index }}
-          path: /tmp/digests/*
+          path: ${{ env.DIGESTS }}/*
           if-no-files-found: error
           retention-days: 1
 
-  push:
-    name: push
+  manifest:
+    name: manifest
     if: github.event_name != 'pull_request'
     needs: build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
         with:
-          path: /tmp/digests
+          path: ${{ env.DIGESTS }}
           pattern: digest-*
           merge-multiple: true
 
@@ -100,7 +101,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha,prefix=
 
-      - working-directory: /tmp/digests
+      - working-directory: ${{ env.DIGESTS }}
         run: |
           docker buildx imagetools create \
             $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
