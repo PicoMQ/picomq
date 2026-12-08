@@ -528,16 +528,11 @@ impl PicoFrontend {
                     seq = read.next_offset;
                     let closed_at_tail = read.closed && read.up_to_date;
                     let records = to_sequenced(&read.records);
-                    if tx
-                        .send(sse_data_event(&records, seq.record_offset()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let control =
-                        sse_control_event(seq.record_offset(), read.up_to_date, closed_at_tail);
-                    if tx.send(control).await.is_err() || closed_at_tail {
+                    let events = [
+                        sse_data_event(&records, seq.record_offset()),
+                        sse_control_event(seq.record_offset(), read.up_to_date, closed_at_tail),
+                    ];
+                    if tx.send(Bytes::from(events.concat())).await.is_err() || closed_at_tail {
                         return;
                     }
                     announced_caught_up = read.up_to_date;

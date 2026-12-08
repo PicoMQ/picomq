@@ -504,18 +504,18 @@ impl DsFrontend {
                         .iter()
                         .map(|r| r.record.value.clone().unwrap_or_default())
                         .collect();
-                    if tx.send(encoder.data_event(&payloads)).await.is_err() {
-                        return;
-                    }
                     offset = read.next_offset;
                     let closed_at_tail = read.closed && read.up_to_date;
-                    let control = encoder.control_event(
-                        &offset.value(),
-                        if closed_at_tail { None } else { Some(cursor) },
-                        read.up_to_date,
-                        closed_at_tail,
-                    );
-                    if tx.send(control).await.is_err() || closed_at_tail {
+                    let events = [
+                        encoder.data_event(&payloads),
+                        encoder.control_event(
+                            &offset.value(),
+                            if closed_at_tail { None } else { Some(cursor) },
+                            read.up_to_date,
+                            closed_at_tail,
+                        ),
+                    ];
+                    if tx.send(Bytes::from(events.concat())).await.is_err() || closed_at_tail {
                         return;
                     }
                     announced_caught_up = read.up_to_date;
