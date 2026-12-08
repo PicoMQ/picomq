@@ -99,27 +99,38 @@ pub async fn release_through_metadata(
     node_id: i32,
 ) -> Result<Released, ServiceError> {
     sink.sync().await?;
-    let row = registered(&views.load().state, node_id)?;
-    releasable(&row)?;
-    let node = Proposer::new(row.node_id, row.epoch);
+    let seen = registered(&views.load().state, node_id)?;
+    releasable(&seen)?;
+    tokio::time::sleep(seen.timeout).await;
 
-    if !row.fenced {
+    sink.sync().await?;
+    let now = registered(&views.load().state, node_id)?;
+    if (now.epoch, now.heartbeats) != (seen.epoch, seen.heartbeats) {
+        return Err(live(&seen));
+    }
+    if !now.fenced {
         sink.propose(MetadataCommand::FenceNode {
-            proposer: node,
+            proposer: None,
             node_id,
-            node_epoch: row.epoch,
-            heartbeats: row.heartbeats,
+            node_epoch: seen.epoch,
+            heartbeats: seen.heartbeats,
         })
         .await
-        .map_err(|error| returned(node, error))?;
+        .map_err(|error| {
+            if error.is_redundant() {
+                live(&seen)
+            } else {
+                error.into()
+            }
+        })?;
     }
-    tokio::time::sleep(row.timeout).await;
 
+    let node = Proposer::new(seen.node_id, seen.epoch);
     let proposed = sink
         .propose(MetadataCommand::ReleaseNode {
-            proposer: node,
+            proposer: None,
             node_id,
-            node_epoch: row.epoch,
+            node_epoch: seen.epoch,
         })
         .await
         .map_err(|error| returned(node, error))?;
@@ -132,11 +143,22 @@ pub async fn release_through_metadata(
 
     tracing::warn!(
         node_id,
-        epoch = row.epoch,
+        epoch = seen.epoch,
         streams,
         "node released through metadata, what was only in its WAL is given up"
     );
     Ok(Released { node, streams })
+}
+
+fn live(row: &NodeRow) -> ServiceError {
+    refused(
+        ErrorKind::Conflict,
+        format!(
+            "node {} heartbeated or started again within its node timeout of {} s, so it is live. Stop it, or release it from another node once it is fenced",
+            row.node_id,
+            row.timeout.as_secs()
+        ),
+    )
 }
 
 fn registered(state: &MetadataState, node_id: i32) -> Result<NodeRow, ServiceError> {
@@ -297,6 +319,32 @@ mod tests {
             .unwrap_err();
 
         assert_eq!(refused.kind, ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_heartbeats_during_the_wait_is_not_released() {
+        let (sink, views) = alone(&location(1));
+        let node = Proposer::new(1, views.load().state.nodes()[&1].epoch);
+        let sink = Arc::new(sink);
+        let beating = {
+            let sink = sink.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(SHORT / 5).await;
+                sink.propose(MetadataCommand::Heartbeat { proposer: node })
+                    .await
+                    .unwrap();
+            })
+        };
+
+        let refused = release_through_metadata(sink.as_ref(), &views, 1)
+            .await
+            .unwrap_err();
+        beating.await.unwrap();
+
+        assert_eq!(refused.kind, ErrorKind::Conflict);
+        let state = &views.load().state;
+        assert!(!state.nodes()[&1].fenced);
+        assert_eq!(state.opening_count(1), 1);
     }
 
     #[tokio::test]

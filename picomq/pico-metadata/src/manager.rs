@@ -177,7 +177,7 @@ impl MetadataNodeHandle {
         let proposed = self
             .sink
             .propose(MetadataCommand::ReleaseNode {
-                proposer: self.proposer(),
+                proposer: Some(self.proposer()),
                 node_id,
                 node_epoch,
             })
@@ -201,7 +201,7 @@ impl MetadataNodeHandle {
         match self
             .sink
             .propose(MetadataCommand::FenceNode {
-                proposer: self.proposer(),
+                proposer: Some(self.proposer()),
                 node_id,
                 node_epoch,
                 heartbeats,

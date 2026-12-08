@@ -46,7 +46,7 @@ pub fn register(state: &mut MetadataState, registration: Registration) -> Propos
 pub fn fence(state: &mut MetadataState, proposer: Proposer, node: Proposer) {
     let heartbeats = state.nodes()[&node.node_id].heartbeats;
     let fence = MetadataCommand::FenceNode {
-        proposer,
+        proposer: Some(proposer),
         node_id: node.node_id,
         node_epoch: node.node_epoch,
         heartbeats,

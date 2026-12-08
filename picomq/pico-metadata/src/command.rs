@@ -66,16 +66,18 @@ pub enum MetadataCommand {
 
     /// Fences `node_id` at `node_epoch` when its heartbeat count is still
     /// `heartbeats`, the count the proposer observed. A node that heartbeated
-    /// since, or moved to a new epoch, is not fenced.
+    /// since, or moved to a new epoch, is not fenced. A node fencing itself is
+    /// fenced whatever its count. Without a proposer the operator fences,
+    /// through the metadata log.
     FenceNode {
-        proposer: Proposer,
+        proposer: Option<Proposer>,
         node_id: i32,
         node_epoch: i64,
         heartbeats: u64,
     },
 
     ReleaseNode {
-        proposer: Proposer,
+        proposer: Option<Proposer>,
         node_id: i32,
         node_epoch: i64,
     },
@@ -274,15 +276,16 @@ impl MetadataCommand {
         }
     }
 
-    /// The node proposing this command. `None` only for `RegisterNode`, which
-    /// is how a node gets an identity.
+    /// The node proposing this command. `None` for `RegisterNode`, which is
+    /// how a node gets an identity, and for a fence or release the operator
+    /// proposes through the metadata log.
     pub fn proposer(&self) -> Option<Proposer> {
         match self {
             MetadataCommand::RegisterNode(_) => None,
+            MetadataCommand::FenceNode { proposer, .. }
+            | MetadataCommand::ReleaseNode { proposer, .. } => *proposer,
             MetadataCommand::SetNodeSlots { proposer, .. }
             | MetadataCommand::Heartbeat { proposer }
-            | MetadataCommand::FenceNode { proposer, .. }
-            | MetadataCommand::ReleaseNode { proposer, .. }
             | MetadataCommand::PlaceStream { proposer, .. }
             | MetadataCommand::CreateStream { proposer }
             | MetadataCommand::OpenStream { proposer, .. }

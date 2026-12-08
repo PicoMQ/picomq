@@ -91,7 +91,7 @@ A disk WAL is private to its node, so nobody can take it over, and its open stre
 | | |
 | --- | --- |
 | How | `pico admin release`, `POST /admin/nodes/{id}/release`, or the console, served by any other node |
-| With no other node running | `pico admin release --meta-url` releases through the metadata log. It fences the node first if it is live, then waits its node timeout |
+| With no other node running | `pico admin release --meta-url` releases through the metadata log, as the operator. It waits the node timeout and refuses a node that heartbeated or started again meanwhile |
 | Allowed | Once the node has been fenced for its node timeout, as the serving node saw it. Earlier requests answer `409` with the time left |
 | Effect | The `ReleaseNode` command closes the node's open streams at what is already in data objects. The next tick places them on live nodes |
 | Given up | Records that were only on the node's disk |
