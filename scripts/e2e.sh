@@ -62,7 +62,9 @@ compose() {
 }
 
 pull_released() {
-  [ "$1" != upgrade ] || docker pull --quiet "$PICO_RELEASED_IMAGE" >/dev/null
+  if [ "$1" = upgrade ]; then
+    docker pull --quiet "$PICO_RELEASED_IMAGE" >/dev/null
+  fi
 }
 
 first_image() {

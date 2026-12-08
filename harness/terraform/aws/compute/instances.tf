@@ -49,7 +49,7 @@ resource "aws_route53_record" "admin" {
   zone_id = var.zone_id
   name    = each.value.admin_host
   type    = "A"
-  ttl     = 60
+  ttl     = local.admin_ttl
   records = [module.instances.private_ips[each.key]]
 }
 

@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use s3stream::{
     Error as StreamError, FailoverRequest, ObjectReservationService, ObjectStorageTrait,
     ObjectStoreAdapter, ObjectWalConfig, ObjectWalService, OpenMode, ReservationService as _,
-    WriteAheadLogTrait,
+    WalError, WriteAheadLogTrait,
 };
 
 use picomq_metadata::Proposer;
@@ -53,6 +53,12 @@ impl ObjectWal {
         open_mode: OpenMode,
     ) -> Result<ObjectWalConfig, StreamError> {
         let mut config = ObjectWalConfig::from_uri_or_defaults(location)?;
+        if !config.namespace.is_empty() {
+            return Err(WalError::Refused(format!(
+                "{location} sets a namespace, but PicoMQ keeps its WAL objects under {NAMESPACE}. Remove the namespace parameter"
+            ))
+            .into());
+        }
         config.namespace = NAMESPACE.to_owned();
         config.cluster_id = self.cluster_id.clone();
         config.node_id = node_id;
@@ -118,7 +124,7 @@ impl Wal for ObjectWal {
 
 #[cfg(test)]
 mod tests {
-    use s3stream::{MemoryObjectStorage, WalError};
+    use s3stream::MemoryObjectStorage;
 
     use crate::testing::record;
     use crate::wal::takeover_request;
@@ -148,6 +154,16 @@ mod tests {
 
         let fenced = owned.append(record(1)).await.unwrap_err();
         assert!(matches!(fenced, WalError::Fenced { .. }), "{fenced}");
+    }
+
+    #[tokio::test]
+    async fn a_location_that_sets_a_namespace_is_refused() {
+        let location = "0@mem://wal?namespace=other";
+        let wal = ObjectWal::new("cluster", location, Arc::new(MemoryObjectStorage::new(0)));
+
+        let error = wal.open(NODE).await.err().unwrap();
+
+        assert!(error.to_string().contains("sets a namespace"), "{error}");
     }
 
     #[tokio::test]
