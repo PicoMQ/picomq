@@ -32,7 +32,7 @@ Spreading load across streams is the third lever, since every stream is an indep
 | `--wal-cache-size` | `200` MiB | Records not yet packed into committed objects. Readers up to this far behind the tail read from memory. |
 | `--block-cache-size` | `100` MiB | Pages of committed objects for cold reads, with readahead. |
 | `--wal-upload-threshold` | `100` MiB | How much WAL accumulates before being packed into committed objects. Clamped to `2/5` of the WAL cache, so `80` MiB with the defaults. |
-| `--wal-upload-interval-ms` | `0` (off) | Packs buffered WAL periodically even below the threshold. |
+| `--wal-upload-interval-ms` | `10000` on a disk WAL, `0` (off) on an object WAL | Packs buffered WAL periodically even below the threshold. |
 
 The WAL cache is the one to grow on nodes with many consumers slightly behind their producers, since a consumer that falls out of it drops to the block cache and, past that, to object store reads. The block cache matters for replay-heavy workloads, where a larger cache and its readahead keep sequential replays at object store throughput without repeated fetches.
 
@@ -46,6 +46,7 @@ A larger upload threshold produces fewer, larger committed objects, which reads 
 | --- | --- |
 | A crashed node's streams move sooner | A long GC pause, network blip, or slow disk never fences a healthy node |
 | A node that stalls briefly may be fenced, and restarts | Partitions on a dead node are unavailable for longer |
+| A disk WAL node may be [released](/docs/design/failover#release) sooner | A disk WAL node keeps acknowledging through longer metadata outages |
 
 The defaults, `5` and `30` seconds, favour staying up through stalls. A clean shutdown is unaffected by either, since the node hands off on its own. Every heartbeat is one metadata command, so a shorter interval adds load on the metadata database in proportion to the node count.
 

@@ -77,14 +77,16 @@ S3 credentials come from the standard `AWS_*` environment variables. Compatible 
 --storage=-2@s3://picomq?region=us-east-1&endpoint=http://rustfs:9000&pathStyle=true
 ```
 
-`--wal` selects where the write-ahead log lives.
+`--wal` selects where the write-ahead log lives. How the two kinds compare is in [Write-ahead log](/docs/design/wal#object-wal-or-disk-wal).
 
 | `--wal` | WAL location |
 | --- | --- |
 | absent | The data bucket, under the next bucket id |
 | `id@s3://...` | Its own bucket, for a different storage class or lifecycle rules |
+| `0@disk:///dev/...` | A disk of this node only, a raw device or a file. `?capacity=` creates a missing file of that size |
 
-When a node dies, another node takes over its WAL, so every node keeps its WAL in object storage the other nodes can reach. A `file://` WAL can only be taken over on the same host, so it suits a single node. See [Write-ahead log](/docs/design/wal#takeover).
+- **Object WAL.** Another node takes it over when its node dies, so every node must reach it. A `file://` WAL is taken over only on the same host, so it suits a single node.
+- **Disk WAL.** Private to its node, so give each node its own and start a replacement with the same id on the same disk. A node that holds open streams refuses to start on a different or unformatted WAL until it is [released](/docs/design/failover#release).
 
 ### S3 Express One Zone for the WAL
 

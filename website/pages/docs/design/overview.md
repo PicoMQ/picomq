@@ -1,12 +1,12 @@
 # Overview
 
-A PicoMQ deployment has three components. Nodes serve clients and hold only caches. An object store holds the data objects. A SQL database holds the metadata log that coordinates the nodes. The write-ahead log lives in either the object store or the SQL database.
+A PicoMQ deployment has three components. Nodes serve clients. An object store holds the data objects. A SQL database holds the metadata log that coordinates the nodes. The write-ahead log lives in the object store, or on a disk of each node.
 
 | Component | Holds | Options |
 | --- | --- | --- |
-| Node | Caches | `pico serve` process, or a background worker inside Postgres |
-| Object store | Data objects, WAL by default | S3 and compatible stores, local filesystem |
-| SQL database | Metadata log, optionally the WAL | Postgres, SQLite for a single node |
+| Node | Caches, and its WAL when that is on a disk | `pico serve` process, or a background worker inside Postgres |
+| Object store | Data objects, the WAL by default | S3 and compatible stores, local filesystem |
+| SQL database | Metadata log | Postgres, SQLite for a single node |
 
 ## Anatomy of a node
 
@@ -43,7 +43,7 @@ Each node runs the same stack. An HTTP listener speaks the Pico protocol or Dura
 <text x="108" y="274" text-anchor="middle" class="sub">WAL, objects, caches</text>
     <rect x="276" y="352" width="216" height="56" class="box"/>
 <text x="383" y="376" text-anchor="middle" class="label">SQL database</text>
-<text x="383" y="394" text-anchor="middle" class="sub">command log, lease, optional WAL</text>
+<text x="383" y="394" text-anchor="middle" class="sub">command log, lease</text>
     <rect x="0" y="352" width="216" height="56" class="box"/>
 <text x="108" y="376" text-anchor="middle" class="label">object storage</text>
 <text x="108" y="394" text-anchor="middle" class="sub">data objects, WAL by default</text>

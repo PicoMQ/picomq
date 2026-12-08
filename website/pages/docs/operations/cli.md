@@ -82,6 +82,7 @@ pico admin transfers
 pico admin stream /streams/orders --partition 0
 pico admin transfer /streams/orders --partition 0 --to-node 2 --wait
 pico admin set-slots 2 --slots 4
+pico admin release 3 --yes
 ```
 
 | Command | Does |
@@ -92,6 +93,7 @@ pico admin set-slots 2 --slots 4
 | `stream` | Shows one partition's owner, state, epoch, offsets, and stored bytes |
 | `transfer` | Starts a move, and with `--wait` polls until the partition settles on the target |
 | `set-slots` | Changes a node's placement weight |
+| `release` | [Releases](/docs/design/failover#release) a fenced disk WAL node. Refused without `--yes`, since it gives up records that were only on that node's disk |
 
 `stream` and `transfer` take `--partition` for topics with several partitions. `nodes` and `transfers` follow every page of the list.
 
@@ -114,6 +116,6 @@ It exercises the same client path as `append` and `read`, so the numbers reflect
 | The node stops because | It prints | Exit code |
 | --- | --- | --- |
 | `SIGTERM` or `Ctrl-C` | `shutting down` | `0` |
-| It was fenced, or its WAL was taken over | `this node left the cluster, shutting down` | `1` |
+| It was fenced, or its WAL was taken over or failed | `this node left the cluster, shutting down` | `1` |
 
-A stopped node's streams move to live nodes either way, see [Failover](/docs/design/failover#when-a-node-stops). A supervisor should restart a node that exits with `1`: it rejoins at a new epoch.
+Where a stopped node's streams go is in [Failover](/docs/design/failover#when-a-node-stops). A supervisor should restart a node that exits with `1`: it rejoins at a new epoch.

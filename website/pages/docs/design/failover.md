@@ -1,6 +1,6 @@
 # Failover
 
-A node that stops serving, by crashing, hanging, or losing its network, must not hold its streams hostage. Failover detects such a node, fences it so it can never write again, recovers what it had buffered, and moves its streams to live nodes. The lease holder runs it, see [Leases](/docs/design/leases), and every step goes through the metadata log.
+A node that stops serving, by crashing, hanging, or losing its network, must not hold its streams hostage. Failover detects such a node, fences it so it can never write again, and moves its streams to live nodes once what it had buffered is safe. The lease holder runs it, see [Leases](/docs/design/leases), and every step goes through the metadata log.
 
 ## Liveness
 
@@ -72,9 +72,10 @@ On each tick the holder walks every fenced node's streams and moves them on.
 | Closed | Placed on the least loaded live node at once |
 | In a pending transfer | Completed to the transfer target, see [Transfers](/docs/design/transfers) |
 | Deleted, with its index entry already gone | Destroyed |
-| Open | Recovered first, then placed on the next tick |
+| Open, with an object WAL | Recovered first, then placed on the next tick |
+| Open, with a disk WAL | Kept until the node returns or is [released](#release) |
 
-An open stream may have acknowledged records that exist only in the dead node's WAL. The holder therefore takes over that WAL before the stream moves:
+An open stream may have acknowledged records that exist only in the dead node's WAL. When that WAL is in object storage, the holder takes it over before the stream moves:
 
 1. It opens the WAL as the dead node, which fences the dead node's writer. How each backend fences is in [Write-ahead log](/docs/design/wal).
 2. It replays the WAL and uploads the records that were not yet in data objects.
@@ -83,12 +84,28 @@ An open stream may have acknowledged records that exist only in the dead node's 
 
 Until step 3, requests for such a stream get a retryable error: HTTP `503`, or Kafka `NOT_LEADER_OR_FOLLOWER`. No acknowledged record is lost, and nothing is written under the dead node's epoch after the takeover.
 
+## Release
+
+A disk WAL is private to its node, so nobody can take it over, and its open streams wait for the node to return and replay its disk. When the node is gone for good, an operator releases it.
+
+| | |
+| --- | --- |
+| How | `pico admin release`, `POST /admin/nodes/{id}/release`, or the console, served by any other node |
+| Allowed | Once the node has been fenced for its node timeout, as the serving node saw it. Earlier requests answer `409` with the time left |
+| Effect | The `ReleaseNode` command closes the node's open streams at what is already in data objects. The next tick places them on live nodes |
+| Given up | Records that were only on the node's disk |
+| If the node returns | It starts at a new epoch and recovers nothing of the streams it gave up |
+
+- **Nothing acknowledged after the cutoff is lost.** A disk WAL node stops acknowledging once it has gone one node timeout without a heartbeat, see [Metadata outages](#metadata-outages). By the time a release is allowed it acknowledges nothing more.
+- **Never automatic.** A release gives up acknowledged records, so it waits for an operator. To automate it, alert on a node that stays fenced longer than you can wait and run `pico admin release` from there.
+
 ## When a node stops
 
 | Trigger | How the node notices |
 | --- | --- |
 | Its row is fenced, or replaced by a newer registration | Its view |
 | Its WAL is taken over | Its next WAL write fails as fenced |
+| Its WAL fails, such as a disk write error | The WAL refuses every later write |
 | `SIGTERM` or `Ctrl-C` | The signal, followed by a clean shutdown |
 
 A fenced node stops and exits so a supervisor can restart it. The restart registers at a new epoch and the node rejoins empty. [Docker](/docs/operations/deployment/docker) covers what the runtime does.
@@ -107,12 +124,22 @@ A clean shutdown hands off without waiting for the node timeout.
 | | Clean stop | Crash or partition |
 | --- | --- | --- |
 | Detected by | The node fencing itself | Missed heartbeats |
-| Streams move after | About a second | The node timeout, then WAL recovery |
-| Buffered records | Flushed by the node | Recovered from its WAL by the lease holder |
+| Streams move after | About a second | With an object WAL, the node timeout and WAL recovery. With a disk WAL, the node's return or a release |
+| Buffered records | Flushed by the node | Recovered from its WAL, by the lease holder or by the returning node |
 
 ## Metadata outages
 
-If the metadata store is unreachable, nodes keep serving the streams they hold. The engine's own metadata commands, such as committing objects, retry with backoff until the store is back, and acknowledged appends stay durable in the WAL meanwhile. Operations that change metadata directly, such as creating a topic or issuing a token, fail with `503 unavailable`, or Kafka `NOT_LEADER_OR_FOLLOWER`, and the client retries. Nobody is fenced, because no heartbeats land, the lease holder's included.
+A node that cannot reach the metadata store keeps the streams it holds.
+
+| | Object WAL node | Disk WAL node |
+| --- | --- | --- |
+| Reads | Served | Served |
+| Appends | Acknowledged, durable in the WAL | Acknowledged until it has gone one node timeout without a heartbeat, then `503 unavailable` until a heartbeat lands |
+| Committing objects | Retried with backoff until the store is back | The same |
+| Creating a topic, issuing a token, other metadata changes | `503 unavailable`, or Kafka `NOT_LEADER_OR_FOLLOWER`, and the client retries | The same |
+
+- **Nobody is fenced** during an outage, because no heartbeats land, the lease holder's included.
+- **The disk WAL rule bounds a release.** The node measures the timeout on its own clock from when it sent its last successful heartbeat, so it stops acknowledging before anyone may release it. This assumes clocks that drift little and keep running while a node is paused.
 
 ## Why it is safe
 
@@ -122,4 +149,5 @@ The lease decides who runs failover, not whether failover is correct. Two overla
 - A fenced node's commands are rejected by apply.
 - A new owner opens a stream at a higher epoch, which fences writes at the old one.
 - A taken over WAL rejects its original writer, which then stops.
+- A disk WAL node that cannot heartbeat stops acknowledging before it can be released.
 - A holder that is not live itself does not run failover.

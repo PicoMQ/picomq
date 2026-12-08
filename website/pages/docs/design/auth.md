@@ -21,7 +21,7 @@ A scope may also have an absolute expiry. An expired token fails on its next use
 | `stream` | streams | `read`, `head`, `list` | `create`, `append`, `trim`, `close`, `delete` |
 | `tokens` | token ids | `list_tokens` | `issue_token`, `revoke_token` |
 | `group` | consumer groups | `consume`, `describe_group` | `delete_group` |
-| `admin` | nothing, they act on the whole cluster | `cluster_read`, `node_read` | `transfer_stream`, `update_node_slots` |
+| `admin` | nothing, they act on the whole cluster | `cluster_read`, `node_read` | `transfer_stream`, `update_node_slots`, `release_node` |
 
 Every operation is checked against the set its row names, so `consume` on the group `billing-eu` needs a group matcher that covers `billing-eu`.
 
