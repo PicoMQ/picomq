@@ -59,6 +59,9 @@ module "compute" {
   force_destroy           = var.force_destroy
   nodes                   = module.network.nodes
   ports                   = module.network.ports
+  vpc_id                  = module.network.vpc_id
+  zone_id                 = module.network.zone_id
+  admin_domain            = module.network.admin_domain
   node_security_group     = module.network.node_security_group
   node_target_group_arns  = module.network.node_target_group_arns
   kafka_target_group_arns = module.network.kafka_target_group_arns

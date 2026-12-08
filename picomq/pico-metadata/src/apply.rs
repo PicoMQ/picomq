@@ -151,7 +151,6 @@ fn register_node(
     let stored = stored.as_ref();
 
     let wal = kept(wal, stored.map(|node| &node.wal));
-    check_wal_recovered(state, stored, &wal)?;
 
     let epoch = match stored {
         Some(node) => node_epoch.max(node.epoch + 1),
@@ -175,24 +174,6 @@ fn register_node(
         },
     );
     Ok(MetadataResult::Id(epoch as u64))
-}
-
-fn check_wal_recovered(
-    state: &MetadataState,
-    stored: Option<&NodeRow>,
-    wal: &str,
-) -> Result<(), MetadataError> {
-    let Some(node) = stored.filter(|node| node.wal != wal) else {
-        return Ok(());
-    };
-    if state.opening_count(node.node_id) == 0 {
-        return Ok(());
-    }
-
-    Err(MetadataError::WalNotRecovered {
-        node_id: node.node_id,
-        wal: node.wal.clone(),
-    })
 }
 
 fn set_node_slots(
@@ -2921,14 +2902,6 @@ mod tests {
     const WAL_ONE: &str = "2@s3://wal/one";
     const WAL_TWO: &str = "2@s3://wal/two";
 
-    fn holding_an_open_stream(state: &mut MetadataState) -> (i64, u64) {
-        let epoch = registered(state, WAL_ONE).unwrap();
-        let stream_id = create(state, NODE_1, epoch);
-        open(state, NODE_1, epoch, stream_id, 0).unwrap();
-
-        (epoch, stream_id)
-    }
-
     #[test]
     fn a_registration_that_names_no_wal_keeps_the_stored_one() {
         let mut state = MetadataState::new();
@@ -3042,49 +3015,6 @@ mod tests {
         let again = release(&mut state, releaser, NODE_1, EPOCH_1);
 
         assert_eq!(again, Ok(MetadataResult::Count(0)));
-    }
-
-    #[test]
-    fn another_wal_is_rejected_while_the_node_holds_open_streams() {
-        let mut state = MetadataState::new();
-        holding_an_open_stream(&mut state);
-
-        let moved = registered(&mut state, WAL_TWO);
-
-        assert_eq!(
-            moved,
-            Err(MetadataError::WalNotRecovered {
-                node_id: NODE_1,
-                wal: WAL_ONE.into(),
-            })
-        );
-    }
-
-    #[test]
-    fn the_same_wal_is_accepted_while_the_node_holds_open_streams() {
-        let mut state = MetadataState::new();
-        let (epoch, _) = holding_an_open_stream(&mut state);
-
-        assert_eq!(registered(&mut state, WAL_ONE), Ok(epoch + 1));
-    }
-
-    #[test]
-    fn no_named_wal_is_accepted_while_the_node_holds_open_streams() {
-        let mut state = MetadataState::new();
-        let (epoch, _) = holding_an_open_stream(&mut state);
-
-        assert_eq!(registered(&mut state, ""), Ok(epoch + 1));
-    }
-
-    #[test]
-    fn another_wal_is_accepted_once_the_streams_are_closed() {
-        let mut state = MetadataState::new();
-        let (epoch, stream_id) = holding_an_open_stream(&mut state);
-        close(&mut state, NODE_1, epoch, stream_id, 0).unwrap();
-
-        registered(&mut state, WAL_TWO).unwrap();
-
-        assert_eq!(state.nodes[&NODE_1].wal, WAL_TWO);
     }
 
     #[test]

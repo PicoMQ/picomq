@@ -130,7 +130,7 @@ fn check(row: &NodeRow, local: Proposer, fenced_for: Duration) -> Result<(), Ser
     }
     if row.timeout.is_zero() {
         return Err(refused(
-            ErrorKind::Conflict,
+            ErrorKind::BadRequest,
             format!(
                 "node {node_id} announced no node timeout, so nothing says when it stopped acknowledging"
             ),
@@ -231,7 +231,7 @@ mod tests {
 
         let (kind, message) = refusal(&fenced, TIMEOUT);
 
-        assert_eq!(kind, ErrorKind::Conflict);
+        assert_eq!(kind, ErrorKind::BadRequest);
         assert!(message.contains("announced no node timeout"), "{message}");
     }
 

@@ -2,6 +2,7 @@ resource "aws_lb" "kafka" {
   name               = "${var.project}-kafka"
   internal           = true
   load_balancer_type = "network"
+  security_groups    = [aws_security_group.kafka.id]
   subnets            = local.private_subnet_ids
 
   enable_cross_zone_load_balancing = true

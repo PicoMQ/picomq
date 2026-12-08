@@ -196,6 +196,20 @@ async fn liveness_settings_are_validated() {
 }
 
 #[tokio::test]
+async fn an_upload_interval_set_on_the_engine_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut misplaced = config(dir.path(), HttpProtocol::Pico, 1);
+    misplaced.engine.wal_upload_interval_ms = 1_000;
+
+    let refused = picomq_runtime::start(misplaced).await;
+
+    assert!(matches!(
+        refused,
+        Err(RuntimeError::EngineUploadInterval { ms: 1_000 })
+    ));
+}
+
+#[tokio::test]
 async fn auth_off_refuses_non_loopback_binds() {
     let dir = tempfile::tempdir().unwrap();
     let mut refused = config(dir.path(), HttpProtocol::Pico, 1);

@@ -123,23 +123,7 @@ impl PicoNode {
         wal: Arc<dyn Wal>,
     ) -> Result<Self, ServiceError> {
         sink.sync().await?;
-        let recorded = views.load().state.opening_count(config.node_id) > 0;
-        if recorded
-            && !wal
-                .formatted(Proposer::new(config.node_id, config.node_epoch))
-                .await?
-        {
-            return Err(ServiceError::with_message(
-                crate::ErrorKind::Conflict,
-                None,
-                false,
-                format!(
-                    "node {} holds open streams whose records were in its WAL, and {} is not formatted. Release the node, then start it again",
-                    config.node_id,
-                    wal.location()
-                ),
-            ));
-        }
+        check_wal(&views, &config, wal.as_ref()).await?;
 
         let silence_limit =
             (WalKind::of(&wal.location()) == WalKind::Disk).then_some(config.node_timeout);
@@ -488,10 +472,10 @@ impl PicoNode {
     pub async fn close(&self) {
         self.transfer_watcher.abort();
         self.deleted_cleanup.abort();
-        self.liveness.abort();
         self.release_watch.abort();
         self.service.shutdown().await;
         self.engine.shutdown().await;
+        self.liveness.abort();
 
         let node = self.handle.proposer();
         let Some(heartbeats) = self
@@ -560,6 +544,45 @@ async fn heartbeat(handle: MetadataNodeHandle, timeout: Duration) {
         Ok(Err(error)) => tracing::warn!(%error, "heartbeat failed"),
         Err(_) => tracing::warn!("heartbeat timed out"),
     }
+}
+
+async fn check_wal(
+    views: &ViewPublisher,
+    config: &NodeConfig,
+    wal: &dyn Wal,
+) -> Result<(), ServiceError> {
+    let node_id = config.node_id;
+    let view = views.load();
+    let Some(row) = view.state.nodes().get(&node_id) else {
+        return Ok(());
+    };
+    if view.state.opening_count(node_id) == 0 {
+        return Ok(());
+    }
+
+    let location = wal.location();
+    let refused = if row.wal != location {
+        format!(
+            "node {node_id} holds open streams whose records are in its WAL at {}. Start it with that WAL, or once its streams are closed",
+            row.wal
+        )
+    } else if !wal
+        .formatted(Proposer::new(node_id, config.node_epoch))
+        .await?
+    {
+        format!(
+            "node {node_id} holds open streams whose records were in its WAL, and {location} is not formatted. Release the node, then start it again"
+        )
+    } else {
+        return Ok(());
+    };
+
+    Err(ServiceError::with_message(
+        crate::ErrorKind::Conflict,
+        None,
+        false,
+        refused,
+    ))
 }
 
 struct FenceHandler(watch::Sender<bool>);

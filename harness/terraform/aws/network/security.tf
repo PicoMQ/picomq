@@ -31,6 +31,35 @@ resource "aws_security_group" "http" {
   }
 }
 
+resource "aws_security_group" "kafka" {
+  name_prefix = "${var.project}-kafka-"
+  description = "Internal load balancer for PicoMQ Kafka traffic"
+  vpc_id      = local.vpc_id
+
+  ingress {
+    description = "Kafka from allowed networks"
+    from_port   = local.ports.kafka
+    to_port     = local.ports.kafka + var.node_count - 1
+    protocol    = "tcp"
+    cidr_blocks = local.allowed_cidrs
+  }
+
+  egress {
+    from_port   = 0
+    to_port     = 0
+    protocol    = "-1"
+    cidr_blocks = ["0.0.0.0/0"]
+  }
+
+  tags = {
+    Name = "${var.project}-kafka"
+  }
+
+  lifecycle {
+    create_before_destroy = true
+  }
+}
+
 resource "aws_security_group" "node" {
   name_prefix = "${var.project}-node-"
   description = "PicoMQ nodes"
@@ -61,11 +90,11 @@ resource "aws_security_group" "node" {
   }
 
   ingress {
-    description = "Kafka from allowed networks"
-    from_port   = local.ports.kafka
-    to_port     = local.ports.kafka
-    protocol    = "tcp"
-    cidr_blocks = local.allowed_cidrs
+    description     = "Kafka from the load balancer"
+    from_port       = local.ports.kafka
+    to_port         = local.ports.kafka
+    protocol        = "tcp"
+    security_groups = [aws_security_group.kafka.id]
   }
 
   egress {
