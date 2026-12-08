@@ -21,7 +21,7 @@ With auth off the console opens directly. With `--auth required` it asks for a t
 | Topic | Messages, Partitions, and Configuration tabs | Produce, trim a partition, grow partitions, change retention, delete |
 | Groups | Groups with state, member count, and coordinator | |
 | Group | Offsets with lag, and members with their assignments | Reset offsets, delete a topic's offsets, delete the group |
-| Nodes | Nodes with their open and closed logs and slots, and a page per node with live charts | Edit slots |
+| Nodes | Nodes with their open and closed logs and slots, and a page per node with live charts | Edit slots, [release](/docs/design/failover#release) a fenced disk WAL node after typing its name |
 | Transfers | Partitions moving between nodes | Move a partition |
 | Tokens | Tokens with their scope, issuer, and expiry | Issue, revoke |
 

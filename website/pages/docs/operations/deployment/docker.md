@@ -33,9 +33,9 @@ Routing shapes what sits in front of the nodes. Clients are redirected to a stre
 
 One image is published to GitHub Container Registry for every release.
 
-| Image | Tags | Contents |
-| --- | --- | --- |
-| `ghcr.io/picomq/picomq` | `latest`, version, major.minor, commit SHA | The `pico` binary with the console embedded |
+| Image | Tags | Platforms | Contents |
+| --- | --- | --- | --- |
+| `ghcr.io/picomq/picomq` | `latest`, version, major.minor, commit SHA | `linux/amd64`, `linux/arm64` | The `pico` binary with the console embedded |
 
 The repository has two compose harnesses. `harness/aio` is self-contained, starting Postgres and RustFS alongside one or two nodes, auth off by default (`PICO_AUTH=required` in `.env` turns it on with a known dev bootstrap token). `harness/byo` has the same layout against an existing Postgres and object store, configured through `.env`, runs with auth required, and refuses to start without a bootstrap token.
 
@@ -44,6 +44,7 @@ cd harness/aio && cp .env.example .env
 docker compose up --build                            # 1 node
 docker compose -f compose.lite.yml up --build        # 1 node, SQLite and local files, no Postgres or RustFS
 docker compose -f compose.cluster.yml up --build     # 2 nodes
+docker compose -f compose.cluster.yml -f compose.disk.yml up --build   # 2 nodes, each with a disk WAL on its own volume
 PICO_CERTS=./certs docker compose -f compose.cluster.yml -f compose.tls.yml up --build   # 2 nodes with TLS
 ```
 
@@ -62,18 +63,16 @@ Restarting a node is safe at any moment. Acknowledged data is durable in the WAL
 | The node | Its streams | Clients see |
 | --- | --- | --- |
 | Gets `SIGTERM` | Move to live nodes about a second after the drain | Live reads end with `503`, other requests are redirected |
-| Crashes or loses its network | Move after `--node-timeout-sec`, once its WAL is recovered | Retryable errors until then |
+| Crashes or loses its network, with an object WAL | Move after `--node-timeout-sec`, once its WAL is taken over | Retryable errors until then |
+| Crashes or loses its network, with a disk WAL | Stay until it restarts on its disk, or is [released](/docs/design/failover#release) | Retryable errors until then |
 | Is fenced while still running | Move as for a crash. The node exits with code `1` | The same |
 
 A node that exits with code `1` should be restarted by the orchestrator, and rejoins at a new epoch.
 
-Upgrades are rolling restarts, one node at a time, waiting for `/ready` between nodes. Moving chosen streams first with a transfer is still possible, but no longer needed for a clean handoff.
+- **Rolling upgrades.** Restart one node at a time, waiting for `/ready` between nodes. Moving chosen streams first with a [transfer](/docs/operations/cli#admin-commands) is possible, but not needed for a clean handoff.
+- **Stop-all upgrades.** When the release notes say the metadata format changed, as from 0.1 to 0.2, stop every node, upgrade, then start them. Older nodes cannot read the new format.
 
-```bash
-pico admin transfer /streams/orders --to-node 2 --wait
-```
-
-If the metadata database becomes unreachable, nodes keep serving the streams they hold and nobody is fenced. Creates and other metadata changes return `503` until it is back.
+If the metadata database becomes unreachable, nodes keep the streams they hold and nobody is fenced. What each WAL kind still acknowledges meanwhile is in [Failover](/docs/design/failover#metadata-outages).
 
 ## Growing the cluster
 

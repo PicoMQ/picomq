@@ -807,6 +807,42 @@ paths:
           $ref: "#/components/responses/AdminForbidden"
         "404":
           $ref: "#/components/responses/AdminNotFound"
+  /admin/nodes/{id}/release:
+    servers: [{ url: "http://127.0.0.1:9090" }]
+    parameters:
+      - $ref: "#/components/parameters/NodeId"
+    post:
+      tags: [admin-cluster]
+      summary: Release a fenced disk WAL node
+      description: Needs release_node. Closes the node's open streams at what is already in data objects, giving up records that were only on its disk. Served by any node other than the one released.
+      operationId: releaseNode
+      responses:
+        "200":
+          description: The node was released.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  nodeId: { type: integer }
+                  nodeEpoch: { type: integer }
+                  streams: { type: integer, description: Open streams that were closed }
+        "400":
+          description: The node is the serving node, keeps its WAL in object storage, or registered no node timeout.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessageError" }
+        "401":
+          $ref: "#/components/responses/AdminUnauthenticated"
+        "403":
+          $ref: "#/components/responses/AdminForbidden"
+        "404":
+          $ref: "#/components/responses/AdminNotFound"
+        "409":
+          description: The node is live, has not been fenced for its node timeout yet, or returned before it was released. The message says how long to wait.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessageError" }
   /admin/nodes/{id}/metrics:
     servers: [{ url: "http://127.0.0.1:9090" }]
     parameters:
@@ -1804,6 +1840,8 @@ components:
         placedCount: { type: integer }
         local: { type: boolean }
         fenced: { type: boolean }
+        walKind: { type: string, enum: [object, disk] }
+        timeoutMs: { type: integer, description: The node timeout the node registered with }
     Topic:
       type: object
       properties:
