@@ -125,20 +125,15 @@ impl SseEncoder {
     pub fn data_event(&self, payloads: &[Bytes]) -> Bytes {
         let mut out = String::from("event: data\n");
         if self.base64 {
-            out.push_str("data: ");
-            out.push_str(&base64::engine::general_purpose::STANDARD.encode(concatenated(payloads)));
-            out.push('\n');
+            let encoded = base64::engine::general_purpose::STANDARD.encode(concatenated(payloads));
+            crate::sse::push_data(&mut out, &encoded);
         } else {
             let text = if self.json {
                 String::from_utf8_lossy(&encode_json_array(payloads)).into_owned()
             } else {
                 String::from_utf8_lossy(&concatenated(payloads)).into_owned()
             };
-            for line in crate::sse::lines(&text) {
-                out.push_str("data: ");
-                out.push_str(line);
-                out.push('\n');
-            }
+            crate::sse::push_data(&mut out, &text);
         }
         out.push('\n');
         Bytes::from(out)
@@ -161,7 +156,10 @@ impl SseEncoder {
             node.insert("streamClosed".into(), json!(true));
         }
         let json = serde_json::to_string(&Value::Object(node)).expect("json encode");
-        Bytes::from(format!("event: control\ndata: {json}\n\n"))
+        let mut out = String::from("event: control\n");
+        crate::sse::push_data(&mut out, &json);
+        out.push('\n');
+        Bytes::from(out)
     }
 }
 
