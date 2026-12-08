@@ -971,8 +971,13 @@ impl Append<'_> {
         OffsetToken::of_record_offset(self.stream.next_offset())
     }
 
-    pub(crate) fn confirmation(self) -> Confirmation {
-        Confirmation::of(&self.stream)
+    pub(crate) async fn confirm(self) -> Result<(), ServiceError> {
+        let service = self.service;
+        let confirmation = Confirmation::of(&self.stream);
+        drop(self);
+
+        confirmation.wait().await?;
+        service.check_silence()
     }
 
     pub fn producer_decision(&self, producer: &Producer) -> ProducerDecision {

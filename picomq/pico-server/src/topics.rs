@@ -356,7 +356,7 @@ impl Topics {
                 _ => topic,
             };
             if matches!(decision, ProducerDecision::Duplicate { .. }) {
-                append.confirmation().wait().await?;
+                append.confirm().await?;
             }
             return producer_reject(&topic, next, decision, &command);
         }
