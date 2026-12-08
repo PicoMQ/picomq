@@ -73,15 +73,15 @@ impl Release {
     }
 
     pub(crate) async fn release(&self, node_id: i32) -> Result<Released, ServiceError> {
-        let row = registered(&self.views.load().state, node_id)?;
+        let row = require_node(&self.views.load().state, node_id)?;
         let node = Proposer::new(row.node_id, row.epoch);
-        check(&row, self.handle.proposer(), self.fenced_for(node))?;
+        validate_release(&row, self.handle.proposer(), self.fenced_for(node))?;
 
         let streams = self
             .handle
             .release_node(node_id, row.epoch)
             .await
-            .map_err(|error| returned(node, error))?;
+            .map_err(|error| map_release_error(node, error))?;
 
         tracing::warn!(
             node_id,
@@ -99,30 +99,38 @@ pub async fn release_through_metadata(
     node_id: i32,
 ) -> Result<Released, ServiceError> {
     sink.sync().await?;
-    let seen = registered(&views.load().state, node_id)?;
-    releasable(&seen)?;
+    let seen = require_node(&views.load().state, node_id)?;
+    validate_disk_wal_node(&seen)?;
     tokio::time::sleep(seen.timeout).await;
 
     sink.sync().await?;
-    let now = registered(&views.load().state, node_id)?;
+    let now = require_node(&views.load().state, node_id)?;
     if (now.epoch, now.heartbeats) != (seen.epoch, seen.heartbeats) {
-        return Err(live(&seen));
+        return Err(node_is_live(&seen));
     }
     if !now.fenced {
-        sink.propose(MetadataCommand::FenceNode {
-            proposer: None,
-            node_id,
-            node_epoch: seen.epoch,
-            heartbeats: seen.heartbeats,
-        })
-        .await
-        .map_err(|error| {
-            if error.is_redundant() {
-                live(&seen)
-            } else {
-                error.into()
+        match sink
+            .propose(MetadataCommand::FenceNode {
+                proposer: None,
+                node_id,
+                node_epoch: seen.epoch,
+                heartbeats: seen.heartbeats,
+            })
+            .await
+        {
+            Ok(_) => {}
+            Err(error) if error.is_redundant() => {
+                sink.sync().await?;
+                let after = require_node(&views.load().state, node_id)?;
+                if !(after.fenced
+                    && after.epoch == seen.epoch
+                    && after.heartbeats == seen.heartbeats)
+                {
+                    return Err(node_is_live(&seen));
+                }
             }
-        })?;
+            Err(error) => return Err(error.into()),
+        }
     }
 
     let node = Proposer::new(seen.node_id, seen.epoch);
@@ -133,7 +141,7 @@ pub async fn release_through_metadata(
             node_epoch: seen.epoch,
         })
         .await
-        .map_err(|error| returned(node, error))?;
+        .map_err(|error| map_release_error(node, error))?;
     let MetadataResult::Count(streams) = proposed.result else {
         return Err(refused(
             ErrorKind::Internal,
@@ -150,7 +158,7 @@ pub async fn release_through_metadata(
     Ok(Released { node, streams })
 }
 
-fn live(row: &NodeRow) -> ServiceError {
+fn node_is_live(row: &NodeRow) -> ServiceError {
     refused(
         ErrorKind::Conflict,
         format!(
@@ -161,7 +169,7 @@ fn live(row: &NodeRow) -> ServiceError {
     )
 }
 
-fn registered(state: &MetadataState, node_id: i32) -> Result<NodeRow, ServiceError> {
+fn require_node(state: &MetadataState, node_id: i32) -> Result<NodeRow, ServiceError> {
     state.nodes().get(&node_id).cloned().ok_or_else(|| {
         refused(
             ErrorKind::NotFound,
@@ -170,7 +178,7 @@ fn registered(state: &MetadataState, node_id: i32) -> Result<NodeRow, ServiceErr
     })
 }
 
-fn returned(node: Proposer, error: MetadataError) -> ServiceError {
+fn map_release_error(node: Proposer, error: MetadataError) -> ServiceError {
     if !error.is_redundant() {
         return error.into();
     }
@@ -185,7 +193,11 @@ fn refused(kind: ErrorKind, message: String) -> ServiceError {
     ServiceError::with_message(kind, None, false, message)
 }
 
-fn check(row: &NodeRow, local: Proposer, fenced_for: Duration) -> Result<(), ServiceError> {
+fn validate_release(
+    row: &NodeRow,
+    local: Proposer,
+    fenced_for: Duration,
+) -> Result<(), ServiceError> {
     let node_id = row.node_id;
 
     if node_id == local.node_id {
@@ -200,9 +212,11 @@ fn check(row: &NodeRow, local: Proposer, fenced_for: Duration) -> Result<(), Ser
             format!("node {node_id} is live, only a fenced node is released"),
         ));
     }
-    releasable(row)?;
+    validate_disk_wal_node(row)?;
     if fenced_for < row.timeout {
-        let wait = (row.timeout - fenced_for).as_secs() + 1;
+        let wait = picomq_common::millis(row.timeout - fenced_for)
+            .div_ceil(1000)
+            .max(1);
         return Err(refused(
             ErrorKind::Conflict,
             format!(
@@ -216,7 +230,7 @@ fn check(row: &NodeRow, local: Proposer, fenced_for: Duration) -> Result<(), Ser
     Ok(())
 }
 
-fn releasable(row: &NodeRow) -> Result<(), ServiceError> {
+fn validate_disk_wal_node(row: &NodeRow) -> Result<(), ServiceError> {
     let node_id = row.node_id;
 
     if WalKind::of(&row.wal) != WalKind::Disk {
@@ -375,16 +389,56 @@ mod tests {
     }
 
     fn refusal(row: &NodeRow, fenced_for: Duration) -> (ErrorKind, String) {
-        let refused = check(row, LOCAL, fenced_for).unwrap_err();
+        let refused = validate_release(row, LOCAL, fenced_for).unwrap_err();
 
         (refused.kind, refused.message)
+    }
+
+    #[tokio::test]
+    async fn release_through_metadata_succeeds_if_fenced_concurrently_without_heartbeat() {
+        use async_trait::async_trait;
+        use picomq_metadata::sink::Proposed;
+
+        struct RacingFence {
+            inner: LocalSink,
+            raced: std::sync::atomic::AtomicBool,
+        }
+
+        #[async_trait]
+        impl CommandSink for RacingFence {
+            async fn propose(&self, command: MetadataCommand) -> Result<Proposed, MetadataError> {
+                if matches!(command, MetadataCommand::FenceNode { .. })
+                    && !self.raced.swap(true, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let _ = self.inner.propose(command.clone()).await?;
+                }
+                self.inner.propose(command).await
+            }
+
+            async fn sync(&self) -> Result<(), MetadataError> {
+                self.inner.sync().await
+            }
+        }
+
+        let (inner, views) = alone(&location(1));
+        let sink = RacingFence {
+            inner,
+            raced: std::sync::atomic::AtomicBool::new(false),
+        };
+
+        let released = release_through_metadata(&sink, &views, 1).await.unwrap();
+
+        assert_eq!(released.streams, 1);
+        let state = &views.load().state;
+        assert!(state.nodes()[&1].fenced);
+        assert_eq!(state.opening_count(1), 0);
     }
 
     #[test]
     fn a_fenced_disk_wal_node_is_released_once_fenced_for_its_node_timeout() {
         let fenced = row(&location(2), TIMEOUT, true);
 
-        assert!(check(&fenced, LOCAL, TIMEOUT).is_ok());
+        assert!(validate_release(&fenced, LOCAL, TIMEOUT).is_ok());
     }
 
     #[test]
@@ -393,6 +447,10 @@ mod tests {
 
         let (kind, message) = refusal(&fenced, TIMEOUT - Duration::from_secs(10));
 
+        assert_eq!(kind, ErrorKind::Conflict);
+        assert!(message.contains("Release it in 10 s"), "{message}");
+
+        let (kind, message) = refusal(&fenced, TIMEOUT - Duration::from_millis(10_001));
         assert_eq!(kind, ErrorKind::Conflict);
         assert!(message.contains("Release it in 11 s"), "{message}");
     }
@@ -432,7 +490,7 @@ mod tests {
         let fenced = row(&location(2), TIMEOUT, true);
         let itself = Proposer::new(2, fenced.epoch);
 
-        let refused = check(&fenced, itself, TIMEOUT).unwrap_err();
+        let refused = validate_release(&fenced, itself, TIMEOUT).unwrap_err();
 
         assert_eq!(refused.kind, ErrorKind::BadRequest);
     }

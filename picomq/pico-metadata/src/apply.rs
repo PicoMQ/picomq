@@ -150,8 +150,6 @@ fn register_node(
     let stored = state.nodes.get(&node_id).cloned();
     let stored = stored.as_ref();
 
-    let wal = kept(wal, stored.map(|node| &node.wal));
-
     let epoch = match stored {
         Some(node) => node_epoch.max(node.epoch + 1),
         None => node_epoch,
@@ -167,7 +165,7 @@ fn register_node(
                 protocol_addresses,
                 stored.map(|node| &node.protocol_addresses),
             ),
-            wal,
+            wal: kept(wal, stored.map(|node| &node.wal)),
             timeout,
             heartbeats: stored.map_or(0, |node| node.heartbeats),
             fenced: false,
@@ -209,7 +207,7 @@ fn fence_node(
     node_epoch: i64,
     heartbeats: u64,
 ) -> Result<MetadataResult, MetadataError> {
-    let leaving = proposer == Some(Proposer::new(node_id, node_epoch));
+    let self_fence = proposer == Some(Proposer::new(node_id, node_epoch));
     match state.nodes.get_mut(&node_id) {
         None => Err(MetadataError::NodeEpochMismatch {
             node_id,
@@ -218,7 +216,7 @@ fn fence_node(
         Some(node)
             if node.fenced
                 || node.epoch != node_epoch
-                || (!leaving && node.heartbeats != heartbeats) =>
+                || (!self_fence && node.heartbeats != heartbeats) =>
         {
             Err(MetadataError::Redundant {
                 message: format!(

@@ -12,19 +12,19 @@ use tokio::sync::watch;
 use crate::leadership;
 use crate::wal::{self, Wal, WalKind};
 
-pub(crate) struct Factory {
+pub(crate) struct TakeoverFactory {
     handle: MetadataNodeHandle,
     wal: Arc<dyn Wal>,
 }
 
-impl Factory {
+impl TakeoverFactory {
     pub(crate) fn new(handle: MetadataNodeHandle, wal: Arc<dyn Wal>) -> Self {
         Self { handle, wal }
     }
 }
 
 #[async_trait]
-impl FailoverFactory for Factory {
+impl FailoverFactory for TakeoverFactory {
     fn get_stream_manager(&self, node_id: u32, _epoch: u64) -> Arc<dyn StreamManagerTrait> {
         Arc::new(self.handle.stream_manager_of(node_id as i32))
     }
@@ -57,7 +57,7 @@ impl Takeover {
                 continue;
             }
 
-            for row in due(&view.state, local) {
+            for row in takeover_candidates(&view.state, local) {
                 if !*leadership.borrow() {
                     break;
                 }
@@ -72,7 +72,7 @@ impl Takeover {
     }
 }
 
-fn due(state: &MetadataState, local: Proposer) -> Vec<&NodeRow> {
+fn takeover_candidates(state: &MetadataState, local: Proposer) -> Vec<&NodeRow> {
     state
         .nodes()
         .values()
@@ -100,8 +100,8 @@ mod tests {
         proposer
     }
 
-    fn due_nodes(state: &MetadataState, local: Proposer) -> Vec<i32> {
-        due(state, local)
+    fn candidate_ids(state: &MetadataState, local: Proposer) -> Vec<i32> {
+        takeover_candidates(state, local)
             .into_iter()
             .map(|row| row.node_id)
             .collect()
@@ -113,7 +113,7 @@ mod tests {
         let local = live(&mut state, 1, OBJECT_WAL);
         fenced_with_open_stream(&mut state, 2, OBJECT_WAL);
 
-        assert_eq!(due_nodes(&state, local), [2]);
+        assert_eq!(candidate_ids(&state, local), [2]);
     }
 
     #[test]
@@ -122,7 +122,7 @@ mod tests {
         let local = live(&mut state, 1, &location(1));
         fenced_with_open_stream(&mut state, 2, OBJECT_WAL);
 
-        assert_eq!(due_nodes(&state, local), [2]);
+        assert_eq!(candidate_ids(&state, local), [2]);
     }
 
     #[test]
@@ -131,7 +131,7 @@ mod tests {
         let local = live(&mut state, 1, &location(1));
         fenced_with_open_stream(&mut state, 2, &location(2));
 
-        assert!(due_nodes(&state, local).is_empty());
+        assert!(candidate_ids(&state, local).is_empty());
     }
 
     #[test]
@@ -141,7 +141,7 @@ mod tests {
         let idle = live(&mut state, 2, OBJECT_WAL);
         fence(&mut state, idle, idle);
 
-        assert!(due_nodes(&state, local).is_empty());
+        assert!(candidate_ids(&state, local).is_empty());
     }
 
     #[test]
@@ -151,7 +151,7 @@ mod tests {
         let busy = live(&mut state, 2, OBJECT_WAL);
         open_stream(&mut state, busy);
 
-        assert!(due_nodes(&state, local).is_empty());
+        assert!(candidate_ids(&state, local).is_empty());
     }
 
     #[test]
@@ -160,6 +160,6 @@ mod tests {
         let local = fenced_with_open_stream(&mut state, 1, OBJECT_WAL);
         live(&mut state, 2, OBJECT_WAL);
 
-        assert!(due_nodes(&state, local).is_empty());
+        assert!(candidate_ids(&state, local).is_empty());
     }
 }

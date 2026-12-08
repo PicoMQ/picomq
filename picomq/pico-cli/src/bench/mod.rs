@@ -13,7 +13,8 @@
 mod http;
 mod kafka;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -169,7 +170,61 @@ pub async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, ClientError>
     }
 }
 
-pub(crate) async fn report_progress(
+pub(crate) struct Workload {
+    pub(crate) writers: Vec<tokio::task::JoinHandle<()>>,
+    pub(crate) readers: Vec<tokio::task::JoinHandle<()>>,
+    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) failure: Arc<Failure>,
+    pub(crate) write: Arc<Counters>,
+    pub(crate) read: Arc<Counters>,
+    pub(crate) deadline: Instant,
+}
+
+impl Workload {
+    pub(crate) async fn measure(
+        self,
+        args: &BenchArgs,
+        latency: &mut SyncHistogram<u64>,
+    ) -> Duration {
+        if args.warmup > 0 {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(args.warmup)) => {
+                    self.write.reset();
+                    self.read.reset();
+                    latency.refresh_timeout(Duration::from_millis(200));
+                    latency.reset();
+                    note(format!("warmup of {}s discarded", args.warmup));
+                }
+                () = self.failure.wait() => {}
+            }
+        }
+
+        let measured_from = Instant::now();
+        if !self.failure.occurred() {
+            tokio::select! {
+                () = report_progress(latency, &self.write, &self.read, measured_from, self.deadline, args) => {}
+                () = self.failure.wait() => {}
+            }
+        }
+
+        if self.failure.occurred() {
+            for writer in &self.writers {
+                writer.abort();
+            }
+        }
+        for writer in self.writers {
+            let _ = writer.await;
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        for reader in self.readers {
+            let _ = reader.await;
+        }
+
+        measured_from.elapsed()
+    }
+}
+
+async fn report_progress(
     latency: &mut SyncHistogram<u64>,
     write: &Counters,
     read: &Counters,

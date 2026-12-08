@@ -123,7 +123,7 @@ impl PicoNode {
         wal: Arc<dyn Wal>,
     ) -> Result<Self, ServiceError> {
         sink.sync().await?;
-        check_wal_holds_open_streams(&views, &config, wal.as_ref()).await?;
+        verify_wal_for_open_streams(&views, &config, wal.as_ref()).await?;
 
         let silence_limit =
             (WalKind::of(&wal.location()) == WalKind::Disk).then_some(config.node_timeout);
@@ -154,6 +154,11 @@ impl PicoNode {
             Ok(engine) => Arc::new(engine),
             Err(error) => {
                 liveness.abort();
+                let node = handle.proposer();
+                if let Err(fence_error) = handle.fence_node(node.node_id, node.node_epoch, 0).await
+                {
+                    tracing::warn!(%fence_error, "could not fence node after startup failure");
+                }
                 return Err(error);
             }
         };
@@ -248,7 +253,10 @@ impl PicoNode {
             .write_ahead_log(log)
             .stream_manager(Arc::new(handle.stream_manager()))
             .object_manager(Arc::new(handle.object_manager()))
-            .failover_factory(Arc::new(takeover::Factory::new(handle.clone(), wal)))
+            .failover_factory(Arc::new(takeover::TakeoverFactory::new(
+                handle.clone(),
+                wal,
+            )))
             .storage_failure_handler(Arc::new(FenceHandler(fenced.clone())))
             .build()
             .await?)
@@ -545,7 +553,7 @@ async fn send_heartbeat(handle: MetadataNodeHandle, timeout: Duration) {
     }
 }
 
-async fn check_wal_holds_open_streams(
+async fn verify_wal_for_open_streams(
     views: &ViewPublisher,
     config: &NodeConfig,
     wal: &dyn Wal,

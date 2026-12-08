@@ -165,15 +165,6 @@ pub fn decode_result(bytes: &[u8]) -> Result<MetadataResult, CodecError> {
 
 fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
     buf.put_u8(command.type_code());
-    match command {
-        MetadataCommand::FenceNode { proposer, .. }
-        | MetadataCommand::ReleaseNode { proposer, .. } => put_optional_proposer(buf, *proposer),
-        _ => {
-            if let Some(proposer) = command.proposer() {
-                put_proposer(buf, proposer);
-            }
-        }
-    }
 
     match command {
         MetadataCommand::RegisterNode(Registration {
@@ -193,124 +184,176 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
             put_str(buf, wal);
             buf.put_u64_le(picomq_common::millis(*timeout));
         }
-        MetadataCommand::SetNodeSlots { node_id, slots, .. } => {
+        MetadataCommand::SetNodeSlots {
+            proposer,
+            node_id,
+            slots,
+        } => {
+            put_proposer(buf, *proposer);
             buf.put_i32_le(*node_id);
             buf.put_u32_le(*slots);
         }
-        MetadataCommand::Heartbeat { .. } | MetadataCommand::CreateStream { .. } => {}
+        MetadataCommand::Heartbeat { proposer } | MetadataCommand::CreateStream { proposer } => {
+            put_proposer(buf, *proposer);
+        }
         MetadataCommand::FenceNode {
+            proposer,
             node_id,
             node_epoch,
             heartbeats,
-            ..
         } => {
+            put_optional_proposer(buf, *proposer);
             buf.put_i32_le(*node_id);
             buf.put_i64_le(*node_epoch);
             buf.put_u64_le(*heartbeats);
         }
         MetadataCommand::ReleaseNode {
+            proposer,
             node_id,
             node_epoch,
-            ..
         } => {
+            put_optional_proposer(buf, *proposer);
             buf.put_i32_le(*node_id);
             buf.put_i64_le(*node_epoch);
         }
         MetadataCommand::OpenStream {
-            stream_id, epoch, ..
+            proposer,
+            stream_id,
+            epoch,
         }
         | MetadataCommand::CloseStream {
-            stream_id, epoch, ..
+            proposer,
+            stream_id,
+            epoch,
         }
         | MetadataCommand::DeleteStream {
-            stream_id, epoch, ..
+            proposer,
+            stream_id,
+            epoch,
         }
         | MetadataCommand::CompleteTransfer {
-            stream_id, epoch, ..
+            proposer,
+            stream_id,
+            epoch,
         } => {
+            put_proposer(buf, *proposer);
             buf.put_u64_le(*stream_id);
             buf.put_i64_le(*epoch);
         }
         MetadataCommand::TrimStream {
+            proposer,
             stream_id,
             epoch,
             new_start_offset,
-            ..
         } => {
+            put_proposer(buf, *proposer);
             buf.put_u64_le(*stream_id);
             buf.put_i64_le(*epoch);
             buf.put_u64_le(*new_start_offset);
         }
         MetadataCommand::PrepareObject {
+            proposer,
             count,
             ttl_ms,
             now_ms,
-            ..
         } => {
+            put_proposer(buf, *proposer);
             buf.put_u32_le(*count);
             buf.put_i64_le(*ttl_ms);
             buf.put_i64_le(*now_ms);
         }
         MetadataCommand::CommitStreamSetObject {
-            request, now_ms, ..
+            proposer,
+            request,
+            now_ms,
         } => {
+            put_proposer(buf, *proposer);
             buf.put_i64_le(*now_ms);
             put_commit_request(buf, request);
         }
         MetadataCommand::CompactStreamObject {
-            request, now_ms, ..
+            proposer,
+            request,
+            now_ms,
         } => {
+            put_proposer(buf, *proposer);
             buf.put_i64_le(*now_ms);
             put_compact_request(buf, request);
         }
-        MetadataCommand::ExpirePreparedObjects { now_ms, .. } => {
+        MetadataCommand::ExpirePreparedObjects { proposer, now_ms } => {
+            put_proposer(buf, *proposer);
             buf.put_i64_le(*now_ms);
         }
-        MetadataCommand::CleanDestroyedObjects { object_ids, .. } => {
+        MetadataCommand::CleanDestroyedObjects {
+            proposer,
+            object_ids,
+        } => {
+            put_proposer(buf, *proposer);
             buf.put_u32_le(object_ids.len() as u32);
             for id in object_ids {
                 buf.put_u64_le(*id);
             }
         }
-        MetadataCommand::PutKv { key, value, .. }
-        | MetadataCommand::PutKvIfAbsent { key, value, .. } => {
+        MetadataCommand::PutKv {
+            proposer,
+            key,
+            value,
+        }
+        | MetadataCommand::PutKvIfAbsent {
+            proposer,
+            key,
+            value,
+        } => {
+            put_proposer(buf, *proposer);
             put_str(buf, key);
             put_blob(buf, value);
         }
-        MetadataCommand::DeleteKv { key, .. } => {
+        MetadataCommand::DeleteKv { proposer, key } => {
+            put_proposer(buf, *proposer);
             put_str(buf, key);
         }
-        MetadataCommand::DeleteKvIfMatches { key, expected, .. } => {
+        MetadataCommand::DeleteKvIfMatches {
+            proposer,
+            key,
+            expected,
+        } => {
+            put_proposer(buf, *proposer);
             put_str(buf, key);
             put_blob(buf, expected);
         }
         MetadataCommand::PutKvIfMatches {
+            proposer,
             key,
             expected,
             value,
-            ..
         } => {
+            put_proposer(buf, *proposer);
             put_str(buf, key);
             put_blob(buf, expected);
             put_blob(buf, value);
         }
         MetadataCommand::TransferStream {
+            proposer,
             stream_id,
             from_node,
             to_node,
-            ..
         } => {
+            put_proposer(buf, *proposer);
             buf.put_u64_le(*stream_id);
             buf.put_i32_le(*from_node);
             buf.put_i32_le(*to_node);
         }
-        MetadataCommand::CreateStreams { count, .. }
-        | MetadataCommand::AllocateProducerIds { count, .. } => {
+        MetadataCommand::CreateStreams { proposer, count }
+        | MetadataCommand::AllocateProducerIds { proposer, count } => {
+            put_proposer(buf, *proposer);
             buf.put_u32_le(*count);
         }
         MetadataCommand::PlaceStream {
-            stream_id, node_id, ..
+            proposer,
+            stream_id,
+            node_id,
         } => {
+            put_proposer(buf, *proposer);
             buf.put_u64_le(*stream_id);
             match node_id {
                 Some(node_id) => {
@@ -440,7 +483,8 @@ fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, Cod
             stream_id: get_u64(buf)?,
             node_id: match get_u8(buf)? {
                 0 => None,
-                _ => Some(get_i32(buf)?),
+                1 => Some(get_i32(buf)?),
+                other => return Err(CodecError::Corrupt(format!("place stream tag {other}"))),
             },
         },
         19 => MetadataCommand::DeleteKvIfMatches {
@@ -687,10 +731,13 @@ fn get_optional_proposer(buf: &mut &[u8], version: u8) -> Result<Option<Proposer
         return Ok(Some(get_proposer(buf)?));
     }
 
-    Ok(match get_u8(buf)? {
-        0 => None,
-        _ => Some(get_proposer(buf)?),
-    })
+    match get_u8(buf)? {
+        0 => Ok(None),
+        1 => Ok(Some(get_proposer(buf)?)),
+        other => Err(CodecError::Corrupt(format!(
+            "optional proposer tag {other}"
+        ))),
+    }
 }
 
 fn put_blob(buf: &mut BytesMut, value: &[u8]) {
@@ -1061,6 +1108,41 @@ mod tests {
             decode_result(&bytes),
             Err(CodecError::UnknownResult(4))
         ));
+
+        // Option tags must be 0 or 1, never silently treated as Some.
+        for command in [
+            MetadataCommand::FenceNode {
+                proposer: Some(Proposer::new(1, 10)),
+                node_id: 8,
+                node_epoch: 200,
+                heartbeats: 7,
+            },
+            MetadataCommand::ReleaseNode {
+                proposer: Some(Proposer::new(1, 10)),
+                node_id: 8,
+                node_epoch: 200,
+            },
+        ] {
+            let mut bytes = encode_command(&command).to_vec();
+            bytes[2] = 2;
+            assert!(matches!(
+                decode_command(&bytes),
+                Err(CodecError::Corrupt(_))
+            ));
+        }
+
+        let mut place = encode_command(&MetadataCommand::PlaceStream {
+            proposer: Proposer::new(1, 10),
+            stream_id: 43,
+            node_id: Some(2),
+        })
+        .to_vec();
+        // version (1) + type_code (1) + proposer (4 + 8) + stream_id (8) = index 22
+        place[22] = 2;
+        assert!(matches!(
+            decode_command(&place),
+            Err(CodecError::Corrupt(_))
+        ));
     }
 
     #[test]
@@ -1178,6 +1260,20 @@ mod tests {
                         }
                     }
                 ),
+            (
+                any::<i32>(),
+                any::<i64>(),
+                any::<i32>(),
+                any::<i64>(),
+                any::<bool>()
+            )
+                .prop_map(|(by, by_epoch, node_id, node_epoch, operator)| {
+                    MetadataCommand::ReleaseNode {
+                        proposer: (!operator).then_some(Proposer::new(by, by_epoch)),
+                        node_id,
+                        node_epoch,
+                    }
+                }),
             (any::<i32>(), any::<i64>(), any::<i32>(), any::<u32>()).prop_map(
                 |(by, by_epoch, node_id, slots)| MetadataCommand::SetNodeSlots {
                     proposer: Proposer::new(by, by_epoch),

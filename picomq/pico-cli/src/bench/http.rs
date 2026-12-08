@@ -10,7 +10,7 @@ use picomq_client::{
     ClientError, CreateOptions, DsClient, Live, PicoClient, Protocol, ReadLimits, StreamApi,
 };
 
-use super::{BenchArgs, Counters, Failure, Schedule, emit, report_progress};
+use super::{BenchArgs, Counters, Failure, Schedule, Workload, emit};
 use crate::io::note;
 use crate::stream::Target;
 
@@ -196,35 +196,16 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
             .collect()
     };
 
-    if args.warmup > 0 {
-        tokio::time::sleep(Duration::from_secs(args.warmup)).await;
-        write.reset();
-        read.reset();
-        latency.refresh_timeout(Duration::from_millis(200));
-        latency.reset();
-        note(format!("warmup of {}s discarded", args.warmup));
-    }
-
-    let measured_from = Instant::now();
-    tokio::select! {
-        () = report_progress(&mut latency, &write, &read, measured_from, deadline, &args) => {}
-        () = failure.wait() => {}
-    }
-
-    if failure.occurred() {
-        for writer in &writers {
-            writer.abort();
-        }
-    }
-    for writer in writers {
-        let _ = writer.await;
-    }
-    stop.store(true, Ordering::Relaxed);
-    for reader in readers {
-        let _ = reader.await;
-    }
-
-    let elapsed = measured_from.elapsed();
+    let workload = Workload {
+        writers,
+        readers,
+        stop,
+        failure: failure.clone(),
+        write: write.clone(),
+        read: read.clone(),
+        deadline,
+    };
+    let elapsed = workload.measure(&args, &mut latency).await;
     latency.refresh_timeout(Duration::from_millis(500));
     let failed = failure.take();
     if let Some(error) = &failed {
