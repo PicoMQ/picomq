@@ -452,7 +452,7 @@ impl Topics {
         &self,
         submitted: SubmittedBatchAppend,
     ) -> Result<AppendBatchResult, ServiceError> {
-        let written = submitted.duplicate.is_none().then(|| {
+        let written = submitted.first_copy.is_none().then(|| {
             submitted
                 .batches
                 .iter()

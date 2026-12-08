@@ -341,7 +341,7 @@ impl S3StreamService {
                     base_offset,
                     log_start_offset,
                     notify_offset: 0,
-                    duplicate: Some(Confirmation::of(&stream)),
+                    first_copy: Some(Confirmation::of(&stream)),
                     pending: None,
                     batches: Vec::new(),
                     checkpoint: false,
@@ -387,7 +387,7 @@ impl S3StreamService {
             base_offset,
             log_start_offset,
             notify_offset,
-            duplicate: None,
+            first_copy: None,
             pending: Some(pending),
             batches,
             checkpoint,
@@ -415,8 +415,8 @@ impl S3StreamService {
                 tracing::warn!(%error, log = %submitted.key, "producer checkpoint not written, replay covers it");
             }
         }
-        if let Some(first) = &submitted.duplicate {
-            first.wait().await?;
+        if let Some(first_copy) = &submitted.first_copy {
+            first_copy.wait().await?;
         }
         self.forget_sessions(submitted.stream_id, &submitted.expired)
             .await;
@@ -424,7 +424,7 @@ impl S3StreamService {
 
         Ok(AppendBatchResult {
             base_offset: submitted.base_offset,
-            duplicate: submitted.duplicate.is_some(),
+            duplicate: submitted.first_copy.is_some(),
             log_start_offset: submitted.log_start_offset,
         })
     }
