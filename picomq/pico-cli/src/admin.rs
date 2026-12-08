@@ -78,6 +78,10 @@ pub enum AdminCommand {
         /// Confirms that the writes still only on that node's disk may be lost.
         #[arg(long)]
         yes: bool,
+        /// Release through the metadata log instead of a running node, when no
+        /// other node runs. Fences the node first and waits its node timeout.
+        #[arg(long)]
+        meta_url: Option<String>,
     },
 }
 
@@ -229,16 +233,24 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                 return print_json(&body);
             }
         }
-        AdminCommand::Release { node, yes } => {
+        AdminCommand::Release {
+            node,
+            yes,
+            meta_url,
+        } => {
             if !yes {
                 return Err(format!(
                     "releasing node {node} gives up the writes it acknowledged and had not uploaded. Pass --yes to go ahead"
                 ));
             }
 
-            let body = api
-                .post(&format!("/admin/nodes/{node}/release"), &Value::Null)
-                .await?;
+            let body = match meta_url {
+                Some(meta_url) => release_through_metadata(&meta_url, node).await?,
+                None => {
+                    api.post(&format!("/admin/nodes/{node}/release"), &Value::Null)
+                        .await?
+                }
+            };
             note(format!(
                 "node={} epoch={} streams={}",
                 body["nodeId"], body["nodeEpoch"], body["streams"]
@@ -350,6 +362,23 @@ async fn await_transfer(
         }
         tokio::time::sleep(TRANSFER_WAIT_POLL).await;
     }
+}
+
+async fn release_through_metadata(meta_url: &str, node: i32) -> Result<Value, String> {
+    let backend =
+        picomq_runtime::MetaBackend::parse(meta_url).map_err(|error| error.to_string())?;
+    note(format!(
+        "fencing node {node} if it is live, then waiting its node timeout before releasing it"
+    ));
+    let released = picomq_runtime::release_node(&backend, node)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    Ok(serde_json::json!({
+        "nodeId": released.node.node_id,
+        "nodeEpoch": released.node.node_epoch,
+        "streams": released.streams,
+    }))
 }
 
 fn print_json(body: &Value) -> Result<i32, String> {

@@ -93,7 +93,7 @@ pico admin release 3 --yes
 | `stream` | Shows one partition's owner, state, epoch, offsets, and stored bytes |
 | `transfer` | Starts a move, and with `--wait` polls until the partition settles on the target |
 | `set-slots` | Changes a node's placement weight |
-| `release` | [Releases](/docs/design/failover#release) a fenced disk WAL node. Refused without `--yes`, since it gives up records that were only on that node's disk |
+| `release` | [Releases](/docs/design/failover#release) a fenced disk WAL node. Refused without `--yes`, since it gives up records that were only on that node's disk. `--meta-url` releases through the metadata log when no other node runs |
 
 `stream` and `transfer` take `--partition` for topics with several partitions. `nodes` and `transfers` follow every page of the list.
 

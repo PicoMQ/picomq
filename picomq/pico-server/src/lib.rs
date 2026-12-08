@@ -46,7 +46,7 @@ pub use page::Page;
 pub use partition::Partition;
 pub use producers::ProducerDecision;
 pub use record::{LogRecord, StreamRecord};
-pub use release::Released;
+pub use release::{Released, release_through_metadata};
 pub use retention::Retention;
 pub use service::S3StreamService;
 pub use streams::Streams;

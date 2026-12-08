@@ -36,7 +36,9 @@ fn apply_inner(
     state: &mut MetadataState,
     command: &MetadataCommand,
 ) -> Result<MetadataResult, MetadataError> {
-    if let Some(proposer) = command.proposer() {
+    if let Some(proposer) = command.proposer()
+        && !releases_itself(command)
+    {
         check_proposer(state, proposer)?;
     }
 
@@ -270,6 +272,17 @@ fn kept<T: Clone + Default + PartialEq>(given: T, stored: Option<&T>) -> T {
         Some(stored) if given == T::default() => stored.clone(),
         _ => given,
     }
+}
+
+fn releases_itself(command: &MetadataCommand) -> bool {
+    matches!(
+        command,
+        MetadataCommand::ReleaseNode {
+            proposer,
+            node_id,
+            node_epoch,
+        } if *proposer == Proposer::new(*node_id, *node_epoch)
+    )
 }
 
 fn check_proposer(state: &MetadataState, proposer: Proposer) -> Result<(), MetadataError> {
@@ -3000,6 +3013,50 @@ mod tests {
 
         assert!(matches!(live, Err(MetadataError::Redundant { .. })));
         assert!(matches!(stale, Err(MetadataError::Redundant { .. })));
+        assert_eq!(state.streams[&stream_id].state, StreamState::Opened);
+    }
+
+    #[test]
+    fn a_fenced_node_releases_itself() {
+        let mut state = setup();
+        let stream_id = create(&mut state, NODE_1, EPOCH_1);
+        open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
+        fence(&mut state, NODE_1, EPOCH_1).unwrap();
+        let itself = Proposer::new(NODE_1, EPOCH_1);
+
+        let released = release(&mut state, itself, NODE_1, EPOCH_1);
+
+        assert_eq!(released, Ok(MetadataResult::Count(1)));
+        assert_eq!(state.streams[&stream_id].state, StreamState::Closed);
+    }
+
+    #[test]
+    fn a_live_node_does_not_release_itself() {
+        let mut state = setup();
+        let stream_id = create(&mut state, NODE_1, EPOCH_1);
+        open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
+        let itself = Proposer::new(NODE_1, EPOCH_1);
+
+        let released = release(&mut state, itself, NODE_1, EPOCH_1);
+
+        assert!(matches!(released, Err(MetadataError::Redundant { .. })));
+        assert_eq!(state.streams[&stream_id].state, StreamState::Opened);
+    }
+
+    #[test]
+    fn a_fenced_node_releases_no_other_node() {
+        let mut state = setup();
+        let stream_id = create(&mut state, NODE_2, EPOCH_2);
+        open(&mut state, NODE_2, EPOCH_2, stream_id, 0).unwrap();
+        fence(&mut state, NODE_1, EPOCH_1).unwrap();
+        fence(&mut state, NODE_2, EPOCH_2).unwrap();
+
+        let released = release(&mut state, Proposer::new(NODE_1, EPOCH_1), NODE_2, EPOCH_2);
+
+        assert!(matches!(
+            released,
+            Err(MetadataError::NodeEpochMismatch { .. })
+        ));
         assert_eq!(state.streams[&stream_id].state, StreamState::Opened);
     }
 

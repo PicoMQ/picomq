@@ -1,7 +1,10 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use picomq_metadata::{MetadataNodeHandle, MetadataState, NodeRow, Proposer, ViewPublisher};
+use picomq_metadata::{
+    CommandSink, MetadataCommand, MetadataError, MetadataNodeHandle, MetadataResult, MetadataState,
+    NodeRow, Proposer, ViewPublisher,
+};
 
 use crate::elapsed::Elapsed;
 use crate::error::{ErrorKind, ServiceError};
@@ -70,26 +73,15 @@ impl Release {
     }
 
     pub(crate) async fn release(&self, node_id: i32) -> Result<Released, ServiceError> {
-        let view = self.views.load();
-        let Some(row) = view.state.nodes().get(&node_id) else {
-            return Err(refused(
-                ErrorKind::NotFound,
-                format!("node {node_id} is not registered"),
-            ));
-        };
+        let row = registered(&self.views.load().state, node_id)?;
         let node = Proposer::new(row.node_id, row.epoch);
-        check(row, self.handle.proposer(), self.fenced_for(node))?;
+        check(&row, self.handle.proposer(), self.fenced_for(node))?;
 
-        let streams = match self.handle.release_node(node_id, row.epoch).await {
-            Ok(streams) => streams,
-            Err(error) if error.is_redundant() => {
-                return Err(refused(
-                    ErrorKind::Conflict,
-                    format!("node {node_id} returned before it was released"),
-                ));
-            }
-            Err(error) => return Err(error.into()),
-        };
+        let streams = self
+            .handle
+            .release_node(node_id, row.epoch)
+            .await
+            .map_err(|error| returned(node, error))?;
 
         tracing::warn!(
             node_id,
@@ -99,6 +91,72 @@ impl Release {
         );
         Ok(Released { node, streams })
     }
+}
+
+pub async fn release_through_metadata(
+    sink: &dyn CommandSink,
+    views: &ViewPublisher,
+    node_id: i32,
+) -> Result<Released, ServiceError> {
+    sink.sync().await?;
+    let row = registered(&views.load().state, node_id)?;
+    releasable(&row)?;
+    let node = Proposer::new(row.node_id, row.epoch);
+
+    if !row.fenced {
+        sink.propose(MetadataCommand::FenceNode {
+            proposer: node,
+            node_id,
+            node_epoch: row.epoch,
+            heartbeats: row.heartbeats,
+        })
+        .await
+        .map_err(|error| returned(node, error))?;
+    }
+    tokio::time::sleep(row.timeout).await;
+
+    let proposed = sink
+        .propose(MetadataCommand::ReleaseNode {
+            proposer: node,
+            node_id,
+            node_epoch: row.epoch,
+        })
+        .await
+        .map_err(|error| returned(node, error))?;
+    let MetadataResult::Count(streams) = proposed.result else {
+        return Err(refused(
+            ErrorKind::Internal,
+            format!("unexpected release result {:?}", proposed.result),
+        ));
+    };
+
+    tracing::warn!(
+        node_id,
+        epoch = row.epoch,
+        streams,
+        "node released through metadata, what was only in its WAL is given up"
+    );
+    Ok(Released { node, streams })
+}
+
+fn registered(state: &MetadataState, node_id: i32) -> Result<NodeRow, ServiceError> {
+    state.nodes().get(&node_id).cloned().ok_or_else(|| {
+        refused(
+            ErrorKind::NotFound,
+            format!("node {node_id} is not registered"),
+        )
+    })
+}
+
+fn returned(node: Proposer, error: MetadataError) -> ServiceError {
+    if !error.is_redundant() {
+        return error.into();
+    }
+
+    refused(
+        ErrorKind::Conflict,
+        format!("node {} returned before it was released", node.node_id),
+    )
 }
 
 fn refused(kind: ErrorKind, message: String) -> ServiceError {
@@ -120,6 +178,25 @@ fn check(row: &NodeRow, local: Proposer, fenced_for: Duration) -> Result<(), Ser
             format!("node {node_id} is live, only a fenced node is released"),
         ));
     }
+    releasable(row)?;
+    if fenced_for < row.timeout {
+        let wait = (row.timeout - fenced_for).as_secs() + 1;
+        return Err(refused(
+            ErrorKind::Conflict,
+            format!(
+                "node {node_id} may still acknowledge writes: its node timeout is {} s and this node has seen it fenced for {} s. Release it in {wait} s",
+                row.timeout.as_secs(),
+                fenced_for.as_secs()
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+fn releasable(row: &NodeRow) -> Result<(), ServiceError> {
+    let node_id = row.node_id;
+
     if WalKind::of(&row.wal) != WalKind::Disk {
         return Err(refused(
             ErrorKind::BadRequest,
@@ -136,26 +213,15 @@ fn check(row: &NodeRow, local: Proposer, fenced_for: Duration) -> Result<(), Ser
             ),
         ));
     }
-    if fenced_for < row.timeout {
-        let wait = (row.timeout - fenced_for).as_secs() + 1;
-        return Err(refused(
-            ErrorKind::Conflict,
-            format!(
-                "node {node_id} may still acknowledge writes: its node timeout is {} s and this node has seen it fenced for {} s. Release it in {wait} s",
-                row.timeout.as_secs(),
-                fenced_for.as_secs()
-            ),
-        ));
-    }
 
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use picomq_metadata::Registration;
+    use picomq_metadata::{LocalSink, Registration};
 
-    use crate::testing::{OBJECT_WAL, fence, location, register, registration};
+    use crate::testing::{OBJECT_WAL, fence, location, open_stream, register, registration};
 
     use super::*;
 
@@ -180,6 +246,84 @@ mod tests {
         }
 
         state.nodes()[&2].clone()
+    }
+
+    const SHORT: Duration = Duration::from_millis(50);
+
+    fn alone(wal: &str) -> (LocalSink, Arc<ViewPublisher>) {
+        let mut state = MetadataState::new();
+        let node = register(
+            &mut state,
+            Registration {
+                timeout: SHORT,
+                ..registration(1, wal)
+            },
+        );
+        open_stream(&mut state, node);
+
+        LocalSink::with_state(state, 0)
+    }
+
+    #[tokio::test]
+    async fn a_lone_node_is_fenced_and_released_through_metadata() {
+        let (sink, views) = alone(&location(1));
+
+        let released = release_through_metadata(&sink, &views, 1).await.unwrap();
+
+        assert_eq!(released.streams, 1);
+        let state = &views.load().state;
+        assert!(state.nodes()[&1].fenced);
+        assert_eq!(state.opening_count(1), 0);
+    }
+
+    #[tokio::test]
+    async fn a_node_with_an_object_wal_is_not_released_through_metadata() {
+        let (sink, views) = alone(OBJECT_WAL);
+
+        let refused = release_through_metadata(&sink, &views, 1)
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.kind, ErrorKind::BadRequest);
+        assert!(!views.load().state.nodes()[&1].fenced);
+    }
+
+    #[tokio::test]
+    async fn an_unknown_node_is_not_released_through_metadata() {
+        let (sink, views) = alone(&location(1));
+
+        let refused = release_through_metadata(&sink, &views, 9)
+            .await
+            .unwrap_err();
+
+        assert_eq!(refused.kind, ErrorKind::NotFound);
+    }
+
+    #[tokio::test]
+    async fn a_node_that_returns_during_the_wait_is_not_released() {
+        let (sink, views) = alone(&location(1));
+        let sink = Arc::new(sink);
+        let returning = {
+            let sink = sink.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(SHORT / 5).await;
+                let registration = Registration {
+                    timeout: SHORT,
+                    ..registration(1, &location(1))
+                };
+                sink.propose(MetadataCommand::RegisterNode(registration))
+                    .await
+                    .unwrap();
+            })
+        };
+
+        let refused = release_through_metadata(sink.as_ref(), &views, 1)
+            .await
+            .unwrap_err();
+        returning.await.unwrap();
+
+        assert_eq!(refused.kind, ErrorKind::Conflict);
+        assert_eq!(views.load().state.opening_count(1), 1);
     }
 
     fn refusal(row: &NodeRow, fenced_for: Duration) -> (ErrorKind, String) {
