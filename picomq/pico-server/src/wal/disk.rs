@@ -1,3 +1,5 @@
+use std::io;
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -22,12 +24,18 @@ impl DiskWal {
         }
     }
 
-    fn service(&self, node: Proposer) -> Result<DiskWalService, WalError> {
+    fn config(&self, node: Proposer) -> Result<DiskWalConfig, WalError> {
         let (node_id, epoch) = node_and_epoch(node);
         let mut config = DiskWalConfig::from_uri(&self.location)?;
         config.cluster_id = self.cluster_id.clone();
         config.node_id = node_id;
         config.epoch = epoch;
+
+        Ok(config)
+    }
+
+    fn service(&self, node: Proposer) -> Result<DiskWalService, WalError> {
+        let config = self.config(node)?;
 
         DiskWalService::open(self.host.as_ref(), config).map_err(WalError::from)
     }
@@ -40,7 +48,14 @@ impl Wal for DiskWal {
     }
 
     async fn formatted(&self, node: Proposer) -> Result<bool, StreamError> {
-        Ok(self.service(node)?.formatted().await?)
+        let config = self.config(node)?;
+        let device = match self.host.open_exclusive(Path::new(&config.path)) {
+            Ok(device) => device,
+            Err(missing) if missing.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(WalError::from(error).into()),
+        };
+
+        Ok(DiskWalService::new(device, config).formatted().await?)
     }
 
     async fn format(&self, node: Proposer) -> Result<(), StreamError> {
@@ -155,6 +170,20 @@ mod tests {
             .await;
 
         assert!(taken.is_ok());
+    }
+
+    #[tokio::test]
+    async fn checking_formatted_does_not_create_a_missing_device() {
+        let host = Arc::new(s3stream::disk::MemoryHost::default());
+        let wal = DiskWal::new(
+            CLUSTER,
+            "0@disk:///missing/wal?capacity=65536",
+            host.clone(),
+        );
+
+        assert!(!wal.formatted(node(1)).await.unwrap());
+        let opened = host.open_exclusive(Path::new("/missing/wal"));
+        assert_eq!(opened.err().unwrap().kind(), io::ErrorKind::NotFound);
     }
 
     #[tokio::test]

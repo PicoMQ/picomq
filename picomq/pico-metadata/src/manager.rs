@@ -57,9 +57,7 @@ impl MetadataNodeHandle {
                 registered,
                 heartbeat_sent_nanos: Arc::new(AtomicU64::new(0)),
             }),
-            other => Err(MetadataError::Unexpected {
-                message: format!("unexpected register result {other:?}"),
-            }),
+            other => Err(unexpected_result(other)),
         }
     }
 
@@ -114,9 +112,7 @@ impl MetadataNodeHandle {
             .result
         {
             MetadataResult::Id(node_id) => Ok(node_id as i32),
-            other => Err(MetadataError::Unexpected {
-                message: format!("unexpected place result {other:?}"),
-            }),
+            other => Err(unexpected_result(other)),
         }
     }
 
@@ -132,9 +128,7 @@ impl MetadataNodeHandle {
             .result
         {
             MetadataResult::Id(first) => Ok(first),
-            other => Err(MetadataError::Unexpected {
-                message: format!("unexpected allocate result {other:?}"),
-            }),
+            other => Err(unexpected_result(other)),
         }
     }
 
@@ -185,9 +179,7 @@ impl MetadataNodeHandle {
 
         match proposed.result {
             MetadataResult::Count(streams) => Ok(streams),
-            other => Err(MetadataError::Unexpected {
-                message: format!("unexpected release result {other:?}"),
-            }),
+            other => Err(unexpected_result(other)),
         }
     }
 

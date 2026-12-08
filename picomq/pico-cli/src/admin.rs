@@ -86,25 +86,10 @@ pub enum AdminCommand {
 }
 
 pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
-    let token = match args.token {
-        Some(token) => Some(token),
-        None => match std::env::var("PICO_TOKEN") {
-            Ok(token) => Some(token),
-            Err(_) => crate::auth::lookup(&crate::auth::profile_name(None)?)?,
-        },
-    };
-    let api = Api {
-        base: args.admin_endpoint.trim_end_matches('/').to_owned(),
-        http: picomq_client::http_client(&ClientConfig {
-            ca_certificate: flags.ca_certificate()?,
-            ..Default::default()
-        })
-        .map_err(|error| error.to_string())?,
-        token,
-    };
+    let connect = || Api::connect(&args.admin_endpoint, args.token.as_deref(), flags);
     match args.command {
         AdminCommand::Cluster => {
-            let body = api.get("/admin/cluster").await?;
+            let body = connect()?.get("/admin/cluster").await?;
             if args.json {
                 return print_json(&body);
             }
@@ -127,7 +112,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             );
         }
         AdminCommand::Nodes => {
-            let nodes = api.every("/admin/nodes").await?;
+            let nodes = connect()?.every("/admin/nodes").await?;
             if args.json {
                 return print_json(&Value::Array(nodes));
             }
@@ -152,7 +137,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             }
         }
         AdminCommand::Transfers => {
-            let transfers = api.every("/admin/transfers").await?;
+            let transfers = connect()?.every("/admin/transfers").await?;
             if args.json {
                 return print_json(&Value::Array(transfers));
             }
@@ -170,7 +155,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             }
         }
         AdminCommand::Stream { stream, partition } => {
-            let body = api.get(&partition_path(&stream, partition)).await?;
+            let body = connect()?.get(&partition_path(&stream, partition)).await?;
             if args.json {
                 return print_json(&body);
             }
@@ -199,6 +184,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             partition,
             wait,
         } => {
+            let api = connect()?;
             let mut request = serde_json::json!({ "topic": stream, "toNode": to_node });
             if let Some(partition) = partition {
                 request["partition"] = partition.into();
@@ -222,7 +208,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             }
         }
         AdminCommand::SetSlots { node, slots } => {
-            let body = api
+            let body = connect()?
                 .post(
                     &format!("/admin/nodes/{node}"),
                     &serde_json::json!({ "slots": slots }),
@@ -247,7 +233,8 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             let body = match meta_url {
                 Some(meta_url) => release_through_metadata(&meta_url, node).await?,
                 None => {
-                    api.post(&format!("/admin/nodes/{node}/release"), &Value::Null)
+                    connect()?
+                        .post(&format!("/admin/nodes/{node}/release"), &Value::Null)
                         .await?
                 }
             };
@@ -270,6 +257,28 @@ struct Api {
 }
 
 impl Api {
+    fn connect(
+        admin_endpoint: &str,
+        token: Option<&str>,
+        flags: &Endpoint,
+    ) -> Result<Self, String> {
+        let token = match token {
+            Some(token) => Some(token.to_owned()),
+            None => match std::env::var("PICO_TOKEN") {
+                Ok(token) => Some(token),
+                Err(_) => crate::auth::lookup(&crate::auth::profile_name(None)?)?,
+            },
+        };
+        Ok(Self {
+            base: admin_endpoint.trim_end_matches('/').to_owned(),
+            http: picomq_client::http_client(&ClientConfig {
+                ca_certificate: flags.ca_certificate()?,
+                ..Default::default()
+            })
+            .map_err(|error| error.to_string())?,
+            token,
+        })
+    }
     fn credentialed(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.token {
             Some(token) => request.bearer_auth(token),

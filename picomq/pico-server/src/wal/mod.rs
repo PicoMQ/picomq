@@ -34,14 +34,18 @@ impl WalKind {
 }
 
 pub(crate) fn same_wal(location: &str, other: &str) -> bool {
-    let place = |location: &str| {
+    let identity = |location: &str| {
         IdUri::parse(location)
-            .map(|uri| (uri.id, uri.protocol, uri.path))
+            .map(|uri| {
+                let endpoint = uri.extension_str("endpoint").map(str::to_owned);
+                let region = uri.extension_str("region").map(str::to_owned);
+                (uri.id, uri.protocol, uri.path, endpoint, region)
+            })
             .ok()
     };
 
-    match (place(location), place(other)) {
-        (Some(place), Some(other)) => place == other,
+    match (identity(location), identity(other)) {
+        (Some(left), Some(right)) => left == right,
         _ => location == other,
     }
 }
@@ -91,6 +95,14 @@ mod tests {
         assert!(same_wal(
             "2@s3://bucket/wal",
             "2@s3://bucket/wal?batchInterval=5"
+        ));
+        assert!(!same_wal(
+            "2@s3://bucket/wal?endpoint=http://a:9000",
+            "2@s3://bucket/wal?endpoint=http://b:9000"
+        ));
+        assert!(!same_wal(
+            "2@s3://bucket/wal?region=us-east-1",
+            "2@s3://bucket/wal?region=eu-west-1"
         ));
         assert!(!same_wal("0@disk:///dev/wal", "0@disk:///dev/other"));
         assert!(!same_wal("2@s3://bucket/wal", "3@s3://bucket/wal"));

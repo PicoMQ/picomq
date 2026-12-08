@@ -119,26 +119,36 @@ impl Streams {
             Some(stream) => stream,
             None => {
                 let _open = self.open_lock.lock().await;
-                self.check_running()?;
-                let options = OpenStreamOptions {
-                    epoch: self.next_epoch(stream_id),
-                    ..Default::default()
-                };
-                match self.client.open_stream(stream_id, options).await {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        self.epochs.lock().unwrap().remove(&stream_id);
-                        return match self.open_error(stream_id, error) {
-                            error if error.kind == ErrorKind::NotFound => Ok(()),
-                            error => Err(error),
-                        };
+                if let Some(stream) = self.open.lock().unwrap().remove(&stream_id) {
+                    stream
+                } else {
+                    self.check_running()?;
+                    let options = OpenStreamOptions {
+                        epoch: self.next_epoch(stream_id),
+                        ..Default::default()
+                    };
+                    match self.client.open_stream(stream_id, options).await {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            self.epochs.lock().unwrap().remove(&stream_id);
+                            return match self.open_error(stream_id, error) {
+                                error if error.kind == ErrorKind::NotFound => Ok(()),
+                                error => Err(error),
+                            };
+                        }
                     }
                 }
             }
         };
 
         if let Err(error) = stream.destroy().await {
-            self.hold(stream);
+            let _open = self.open_lock.lock().await;
+            if self.stopping.load(Ordering::SeqCst) {
+                drop(_open);
+                let _ = stream.close().await;
+            } else {
+                self.hold(stream);
+            }
             return Err(error.into());
         }
 
