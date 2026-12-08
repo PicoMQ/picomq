@@ -55,7 +55,7 @@ output "repository_url" {
 }
 
 output "admin_endpoints" {
-  value = module.compute.admin_endpoints
+  value = { for key, node in module.network.nodes : key => node.admin_endpoint }
 }
 
 output "node_instance_ids" {

@@ -19,7 +19,7 @@ locals {
         PICO_LISTEN             = "0.0.0.0:${var.ports.http}"
         PICO_ADMIN_LISTEN       = "0.0.0.0:${var.ports.admin}"
         PICO_HTTP_ADDRESS       = node.endpoint
-        PICO_ADMIN_ADDRESS      = "http://${node.admin_host}:${var.ports.admin}"
+        PICO_ADMIN_ADDRESS      = node.admin_endpoint
         PICO_KAFKA_LISTEN       = "0.0.0.0:${var.ports.kafka}"
         PICO_KAFKA_ADVERTISE    = node.kafka_advertise
         PICO_ROUTING            = local.routing

@@ -50,6 +50,7 @@ run "a_node_attaches_its_wal_volume" {
       endpoint        = "http://pico-${i}.picomq.internal"
       admin_name      = "pico-${i}"
       admin_host      = "pico-${i}.admin.picomq.internal"
+      admin_endpoint  = "http://pico-${i}.admin.picomq.internal:9090"
       kafka_advertise = "kafka.picomq.internal:${9091 + i}"
       subnet_id       = "subnet-1"
     } }
@@ -91,6 +92,7 @@ run "a_node_without_a_wal_volume_attaches_none" {
       endpoint        = "http://pico-${i}.picomq.internal"
       admin_name      = "pico-${i}"
       admin_host      = "pico-${i}.admin.picomq.internal"
+      admin_endpoint  = "http://pico-${i}.admin.picomq.internal:9090"
       kafka_advertise = "kafka.picomq.internal:${9091 + i}"
       subnet_id       = "subnet-1"
     } }
