@@ -869,7 +869,7 @@ async fn a_fenced_disk_wal_node_is_released_once_fenced_for_its_node_timeout() {
     shared
         .sink
         .propose(MetadataCommand::FenceNode {
-            proposer: first.node.metadata().proposer(),
+            proposer: Some(first.node.metadata().proposer()),
             node_id: 6,
             node_epoch: epoch as i64,
             heartbeats,

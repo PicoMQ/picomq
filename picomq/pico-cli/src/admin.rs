@@ -79,7 +79,7 @@ pub enum AdminCommand {
         #[arg(long)]
         yes: bool,
         /// Release through the metadata log instead of a running node, when no
-        /// other node runs. Fences the node first and waits its node timeout.
+        /// other node runs. Refused if the node heartbeats within its node timeout.
         #[arg(long)]
         meta_url: Option<String>,
     },
@@ -368,7 +368,7 @@ async fn release_through_metadata(meta_url: &str, node: i32) -> Result<Value, St
     let backend =
         picomq_runtime::MetaBackend::parse(meta_url).map_err(|error| error.to_string())?;
     note(format!(
-        "fencing node {node} if it is live, then waiting its node timeout before releasing it"
+        "checking that node {node} stays silent for its node timeout, then releasing it"
     ));
     let released = picomq_runtime::release_node(&backend, node)
         .await

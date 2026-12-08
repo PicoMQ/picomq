@@ -428,7 +428,7 @@ mod tests {
         apply(
             &mut state,
             &MetadataCommand::FenceNode {
-                proposer: Proposer::new(1, 10),
+                proposer: Some(Proposer::new(1, 10)),
                 node_id: 2,
                 node_epoch: 20,
                 heartbeats: 0,

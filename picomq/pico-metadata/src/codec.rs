@@ -18,6 +18,7 @@ use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 pub const CODEC_VERSION: u8 = 1;
 
 const TIMEOUT_VERSION: u8 = 1;
+const OPERATOR_VERSION: u8 = 1;
 
 /// Decode failures (corrupt entry, unknown version/type).
 #[derive(Debug, thiserror::Error)]
@@ -164,9 +165,20 @@ pub fn decode_result(bytes: &[u8]) -> Result<MetadataResult, CodecError> {
 
 fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
     buf.put_u8(command.type_code());
-    if let Some(proposer) = command.proposer() {
-        buf.put_i32_le(proposer.node_id);
-        buf.put_i64_le(proposer.node_epoch);
+    match command {
+        MetadataCommand::FenceNode { proposer, .. }
+        | MetadataCommand::ReleaseNode { proposer, .. } => match proposer {
+            Some(proposer) => {
+                buf.put_u8(1);
+                put_proposer(buf, *proposer);
+            }
+            None => buf.put_u8(0),
+        },
+        _ => {
+            if let Some(proposer) = command.proposer() {
+                put_proposer(buf, proposer);
+            }
+        }
     }
 
     match command {
@@ -456,7 +468,7 @@ fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, Cod
             proposer: get_proposer(buf)?,
         },
         23 => MetadataCommand::FenceNode {
-            proposer: get_proposer(buf)?,
+            proposer: get_operator_or_proposer(buf, version)?,
             node_id: get_i32(buf)?,
             node_epoch: get_i64(buf)?,
             heartbeats: get_u64(buf)?,
@@ -467,7 +479,7 @@ fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, Cod
             slots: get_u32(buf)?,
         },
         25 => MetadataCommand::ReleaseNode {
-            proposer: get_proposer(buf)?,
+            proposer: get_operator_or_proposer(buf, version)?,
             node_id: get_i32(buf)?,
             node_epoch: get_i64(buf)?,
         },
@@ -657,8 +669,24 @@ fn get_str(buf: &mut &[u8]) -> Result<String, CodecError> {
     Ok(s)
 }
 
+fn put_proposer(buf: &mut BytesMut, proposer: Proposer) {
+    buf.put_i32_le(proposer.node_id);
+    buf.put_i64_le(proposer.node_epoch);
+}
+
 fn get_proposer(buf: &mut &[u8]) -> Result<Proposer, CodecError> {
     Ok(Proposer::new(get_i32(buf)?, get_i64(buf)?))
+}
+
+fn get_operator_or_proposer(buf: &mut &[u8], version: u8) -> Result<Option<Proposer>, CodecError> {
+    if version < OPERATOR_VERSION {
+        return Ok(Some(get_proposer(buf)?));
+    }
+
+    Ok(match get_u8(buf)? {
+        0 => None,
+        _ => Some(get_proposer(buf)?),
+    })
 }
 
 fn put_blob(buf: &mut BytesMut, value: &[u8]) {
@@ -820,13 +848,24 @@ mod tests {
                 proposer: Proposer::new(7, 100),
             },
             MetadataCommand::FenceNode {
-                proposer: Proposer::new(1, 10),
+                proposer: Some(Proposer::new(1, 10)),
+                node_id: 8,
+                node_epoch: 200,
+                heartbeats: 7,
+            },
+            MetadataCommand::FenceNode {
+                proposer: None,
                 node_id: 8,
                 node_epoch: 200,
                 heartbeats: 7,
             },
             MetadataCommand::ReleaseNode {
-                proposer: Proposer::new(1, 10),
+                proposer: Some(Proposer::new(1, 10)),
+                node_id: 8,
+                node_epoch: 200,
+            },
+            MetadataCommand::ReleaseNode {
+                proposer: None,
                 node_id: 8,
                 node_epoch: 200,
             },
@@ -968,6 +1007,28 @@ mod tests {
     }
 
     #[test]
+    fn a_version_0_fence_decodes_with_its_proposer() {
+        let mut written = vec![0u8, 23];
+        written.extend(1i32.to_le_bytes());
+        written.extend(10i64.to_le_bytes());
+        written.extend(8i32.to_le_bytes());
+        written.extend(200i64.to_le_bytes());
+        written.extend(7u64.to_le_bytes());
+
+        let command = decode_command(&written).unwrap();
+
+        assert_eq!(
+            command,
+            MetadataCommand::FenceNode {
+                proposer: Some(Proposer::new(1, 10)),
+                node_id: 8,
+                node_epoch: 200,
+                heartbeats: 7,
+            }
+        );
+    }
+
+    #[test]
     fn a_command_is_written_at_the_current_version() {
         assert_eq!(encode_command(&all_commands()[0])[0], CODEC_VERSION);
         assert_eq!(encode_batch(&all_commands())[0], CODEC_VERSION);
@@ -1100,16 +1161,19 @@ mod tests {
                 any::<i64>(),
                 any::<i32>(),
                 any::<i64>(),
-                any::<u64>()
+                any::<u64>(),
+                any::<bool>()
             )
-                .prop_map(|(by, by_epoch, node_id, node_epoch, heartbeats)| {
-                    MetadataCommand::FenceNode {
-                        proposer: Proposer::new(by, by_epoch),
-                        node_id,
-                        node_epoch,
-                        heartbeats,
+                .prop_map(
+                    |(by, by_epoch, node_id, node_epoch, heartbeats, operator)| {
+                        MetadataCommand::FenceNode {
+                            proposer: (!operator).then_some(Proposer::new(by, by_epoch)),
+                            node_id,
+                            node_epoch,
+                            heartbeats,
+                        }
                     }
-                }),
+                ),
             (any::<i32>(), any::<i64>(), any::<i32>(), any::<u32>()).prop_map(
                 |(by, by_epoch, node_id, slots)| MetadataCommand::SetNodeSlots {
                     proposer: Proposer::new(by, by_epoch),

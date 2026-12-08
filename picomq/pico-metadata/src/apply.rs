@@ -36,9 +36,7 @@ fn apply_inner(
     state: &mut MetadataState,
     command: &MetadataCommand,
 ) -> Result<MetadataResult, MetadataError> {
-    if let Some(proposer) = command.proposer()
-        && !releases_itself(command)
-    {
+    if let Some(proposer) = command.proposer() {
         check_proposer(state, proposer)?;
     }
 
@@ -206,12 +204,12 @@ fn heartbeat(state: &mut MetadataState, node_id: i32) -> Result<MetadataResult, 
 /// heartbeats.
 fn fence_node(
     state: &mut MetadataState,
-    proposer: Proposer,
+    proposer: Option<Proposer>,
     node_id: i32,
     node_epoch: i64,
     heartbeats: u64,
 ) -> Result<MetadataResult, MetadataError> {
-    let leaving = proposer == Proposer::new(node_id, node_epoch);
+    let leaving = proposer == Some(Proposer::new(node_id, node_epoch));
     match state.nodes.get_mut(&node_id) {
         None => Err(MetadataError::NodeEpochMismatch {
             node_id,
@@ -272,17 +270,6 @@ fn kept<T: Clone + Default + PartialEq>(given: T, stored: Option<&T>) -> T {
         Some(stored) if given == T::default() => stored.clone(),
         _ => given,
     }
-}
-
-fn releases_itself(command: &MetadataCommand) -> bool {
-    matches!(
-        command,
-        MetadataCommand::ReleaseNode {
-            proposer,
-            node_id,
-            node_epoch,
-        } if *proposer == Proposer::new(*node_id, *node_epoch)
-    )
 }
 
 fn check_proposer(state: &MetadataState, proposer: Proposer) -> Result<(), MetadataError> {
@@ -2557,21 +2544,21 @@ mod tests {
                 node.clone().prop_map(|(n, e)| MetadataCommand::Heartbeat {
                     proposer: Proposer::new(n, e),
                 }),
-                (node.clone(), node.clone(), 0u64..4).prop_map(|((p, pe), (n, e), h)| {
-                    MetadataCommand::FenceNode {
-                        proposer: Proposer::new(p, pe),
+                (node.clone(), node.clone(), 0u64..4, any::<bool>()).prop_map(
+                    |((p, pe), (n, e), h, operator)| MetadataCommand::FenceNode {
+                        proposer: (!operator).then_some(Proposer::new(p, pe)),
                         node_id: n,
                         node_epoch: e,
                         heartbeats: h,
                     }
-                }),
-                (node.clone(), node.clone()).prop_map(|((p, pe), (n, e))| {
-                    MetadataCommand::ReleaseNode {
-                        proposer: Proposer::new(p, pe),
+                ),
+                (node.clone(), node.clone(), any::<bool>()).prop_map(
+                    |((p, pe), (n, e), operator)| MetadataCommand::ReleaseNode {
+                        proposer: (!operator).then_some(Proposer::new(p, pe)),
                         node_id: n,
                         node_epoch: e,
                     }
-                }),
+                ),
                 (node.clone(), stream_id.clone(), epoch.clone()).prop_map(|((n, ne), s, e)| {
                     MetadataCommand::OpenStream {
                         proposer: Proposer::new(n, ne),
@@ -2841,7 +2828,7 @@ mod tests {
         apply(
             state,
             &MetadataCommand::FenceNode {
-                proposer,
+                proposer: Some(proposer),
                 node_id,
                 node_epoch,
                 heartbeats,
@@ -2963,7 +2950,7 @@ mod tests {
 
     fn release(
         state: &mut MetadataState,
-        proposer: Proposer,
+        proposer: Option<Proposer>,
         node_id: i32,
         node_epoch: i64,
     ) -> Result<MetadataResult, MetadataError> {
@@ -2990,7 +2977,12 @@ mod tests {
         open(&mut state, NODE_2, EPOCH_2, elsewhere, 0).unwrap();
         fence(&mut state, NODE_1, EPOCH_1).unwrap();
 
-        let released = release(&mut state, Proposer::new(NODE_2, EPOCH_2), NODE_1, EPOCH_1);
+        let released = release(
+            &mut state,
+            Some(Proposer::new(NODE_2, EPOCH_2)),
+            NODE_1,
+            EPOCH_1,
+        );
 
         assert_eq!(released, Ok(MetadataResult::Count(2)));
         for stream_id in held {
@@ -3005,7 +2997,7 @@ mod tests {
         let mut state = setup();
         let stream_id = create(&mut state, NODE_1, EPOCH_1);
         open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
-        let releaser = Proposer::new(NODE_2, EPOCH_2);
+        let releaser = Some(Proposer::new(NODE_2, EPOCH_2));
 
         let live = release(&mut state, releaser, NODE_1, EPOCH_1);
         fence(&mut state, NODE_1, EPOCH_1).unwrap();
@@ -3017,44 +3009,88 @@ mod tests {
     }
 
     #[test]
-    fn a_fenced_node_releases_itself() {
+    fn the_operator_fences_and_releases_a_silent_node() {
         let mut state = setup();
         let stream_id = create(&mut state, NODE_1, EPOCH_1);
         open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
-        fence(&mut state, NODE_1, EPOCH_1).unwrap();
-        let itself = Proposer::new(NODE_1, EPOCH_1);
+        let heartbeats = state.nodes[&NODE_1].heartbeats;
 
-        let released = release(&mut state, itself, NODE_1, EPOCH_1);
+        apply(
+            &mut state,
+            &MetadataCommand::FenceNode {
+                proposer: None,
+                node_id: NODE_1,
+                node_epoch: EPOCH_1,
+                heartbeats,
+            },
+        )
+        .unwrap();
+        let released = release(&mut state, None, NODE_1, EPOCH_1);
 
+        assert!(state.nodes[&NODE_1].fenced);
         assert_eq!(released, Ok(MetadataResult::Count(1)));
         assert_eq!(state.streams[&stream_id].state, StreamState::Closed);
     }
 
     #[test]
-    fn a_live_node_does_not_release_itself() {
+    fn the_operator_does_not_fence_a_node_that_heartbeated() {
+        let mut state = setup();
+        let seen = state.nodes[&NODE_1].heartbeats;
+        heartbeat(&mut state, NODE_1, EPOCH_1).unwrap();
+
+        let fenced = apply(
+            &mut state,
+            &MetadataCommand::FenceNode {
+                proposer: None,
+                node_id: NODE_1,
+                node_epoch: EPOCH_1,
+                heartbeats: seen,
+            },
+        );
+
+        assert!(matches!(fenced, Err(MetadataError::Redundant { .. })));
+        assert!(!state.nodes[&NODE_1].fenced);
+    }
+
+    #[test]
+    fn the_operator_does_not_release_a_live_node() {
         let mut state = setup();
         let stream_id = create(&mut state, NODE_1, EPOCH_1);
         open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
-        let itself = Proposer::new(NODE_1, EPOCH_1);
 
-        let released = release(&mut state, itself, NODE_1, EPOCH_1);
+        let released = release(&mut state, None, NODE_1, EPOCH_1);
 
         assert!(matches!(released, Err(MetadataError::Redundant { .. })));
         assert_eq!(state.streams[&stream_id].state, StreamState::Opened);
     }
 
     #[test]
-    fn a_fenced_node_releases_no_other_node() {
+    fn a_fenced_node_releases_no_node() {
         let mut state = setup();
         let stream_id = create(&mut state, NODE_2, EPOCH_2);
         open(&mut state, NODE_2, EPOCH_2, stream_id, 0).unwrap();
         fence(&mut state, NODE_1, EPOCH_1).unwrap();
         fence(&mut state, NODE_2, EPOCH_2).unwrap();
 
-        let released = release(&mut state, Proposer::new(NODE_1, EPOCH_1), NODE_2, EPOCH_2);
+        let itself = release(
+            &mut state,
+            Some(Proposer::new(NODE_1, EPOCH_1)),
+            NODE_1,
+            EPOCH_1,
+        );
+        let other = release(
+            &mut state,
+            Some(Proposer::new(NODE_1, EPOCH_1)),
+            NODE_2,
+            EPOCH_2,
+        );
 
         assert!(matches!(
-            released,
+            itself,
+            Err(MetadataError::NodeEpochMismatch { .. })
+        ));
+        assert!(matches!(
+            other,
             Err(MetadataError::NodeEpochMismatch { .. })
         ));
         assert_eq!(state.streams[&stream_id].state, StreamState::Opened);
@@ -3066,7 +3102,7 @@ mod tests {
         let stream_id = create(&mut state, NODE_1, EPOCH_1);
         open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
         fence(&mut state, NODE_1, EPOCH_1).unwrap();
-        let releaser = Proposer::new(NODE_2, EPOCH_2);
+        let releaser = Some(Proposer::new(NODE_2, EPOCH_2));
         release(&mut state, releaser, NODE_1, EPOCH_1).unwrap();
 
         let again = release(&mut state, releaser, NODE_1, EPOCH_1);
@@ -3547,7 +3583,7 @@ mod tests {
         let fenced = Proposer::new(NODE_1, EPOCH_1);
         for command in [
             MetadataCommand::FenceNode {
-                proposer: fenced,
+                proposer: Some(fenced),
                 node_id: NODE_2,
                 node_epoch: EPOCH_2,
                 heartbeats: state.nodes[&NODE_2].heartbeats,
@@ -3578,7 +3614,7 @@ mod tests {
         let stale = apply(
             &mut state,
             &MetadataCommand::FenceNode {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
+                proposer: Some(Proposer::new(NODE_1, EPOCH_1)),
                 node_id: NODE_2,
                 node_epoch: EPOCH_2,
                 heartbeats: seen,
@@ -3600,7 +3636,7 @@ mod tests {
         apply(
             &mut state,
             &MetadataCommand::FenceNode {
-                proposer: Proposer::new(NODE_2, EPOCH_2),
+                proposer: Some(Proposer::new(NODE_2, EPOCH_2)),
                 node_id: NODE_2,
                 node_epoch: EPOCH_2,
                 heartbeats: seen,
