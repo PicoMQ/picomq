@@ -41,8 +41,8 @@ repository = "https://github.com/PicoMQ/picomq"
 
 [workspace.dependencies]
 flate2 = "1.1.11"
-s3stream = { git = "https://github.com/PicoMQ/s3stream", rev = "3f45eca17921ce32f97fc5077467df9af963e62f" }
-s3stream-wal = { git = "https://github.com/PicoMQ/s3stream", rev = "3f45eca17921ce32f97fc5077467df9af963e62f" }
+s3stream = { git = "https://github.com/PicoMQ/s3stream", rev = "070bbce98e6473c972492cea100e7194f6c38b6d" }
+s3stream-wal = { git = "https://github.com/PicoMQ/s3stream", rev = "070bbce98e6473c972492cea100e7194f6c38b6d" }
 picomq-common = { path = "picomq/pico-common" }
 picomq-protocol = { path = "picomq/pico-protocol", version = "0.1.3" }
 picomq-auth = { path = "picomq/pico-auth" }
