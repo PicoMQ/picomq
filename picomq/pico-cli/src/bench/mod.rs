@@ -111,6 +111,47 @@ impl Counters {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Failure {
+    error: std::sync::Mutex<Option<ClientError>>,
+    recorded: tokio::sync::Notify,
+}
+
+impl Failure {
+    pub(crate) fn record(&self, error: ClientError) {
+        let mut slot = self.slot();
+        if slot.is_none() {
+            *slot = Some(error);
+        }
+        drop(slot);
+        self.recorded.notify_waiters();
+    }
+
+    pub(crate) fn occurred(&self) -> bool {
+        self.slot().is_some()
+    }
+
+    pub(crate) async fn wait(&self) {
+        loop {
+            let recorded = self.recorded.notified();
+            tokio::pin!(recorded);
+            recorded.as_mut().enable();
+            if self.occurred() {
+                return;
+            }
+            recorded.await;
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<ClientError> {
+        self.slot().take()
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<ClientError>> {
+        self.error.lock().expect("bench failure poisoned")
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Schedule {
     pub(crate) started: Instant,
