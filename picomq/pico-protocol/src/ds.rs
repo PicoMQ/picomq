@@ -125,7 +125,7 @@ impl SseEncoder {
     pub fn data_event(&self, payloads: &[Bytes]) -> Bytes {
         let mut out = String::from("event: data\n");
         if self.base64 {
-            out.push_str("data:");
+            out.push_str("data: ");
             out.push_str(&base64::engine::general_purpose::STANDARD.encode(concatenated(payloads)));
             out.push('\n');
         } else {
@@ -135,7 +135,7 @@ impl SseEncoder {
                 String::from_utf8_lossy(&concatenated(payloads)).into_owned()
             };
             for line in crate::sse::lines(&text) {
-                out.push_str("data:");
+                out.push_str("data: ");
                 out.push_str(line);
                 out.push('\n');
             }
@@ -161,7 +161,7 @@ impl SseEncoder {
             node.insert("streamClosed".into(), json!(true));
         }
         let json = serde_json::to_string(&Value::Object(node)).expect("json encode");
-        Bytes::from(format!("event: control\ndata:{json}\n\n"))
+        Bytes::from(format!("event: control\ndata: {json}\n\n"))
     }
 }
 
@@ -503,20 +503,20 @@ mod tests {
         assert!(!text.base64);
         assert_eq!(
             std::str::from_utf8(&text.data_event(&payloads)).unwrap(),
-            "event: data\ndata:one\ndata:two\n\n"
+            "event: data\ndata: one\ndata: two\n\n"
         );
 
         let json = SseEncoder::new("application/json");
         assert_eq!(
             std::str::from_utf8(&json.data_event(&[Bytes::from_static(b"1")])).unwrap(),
-            "event: data\ndata:[1]\n\n"
+            "event: data\ndata: [1]\n\n"
         );
 
         let binary = SseEncoder::new("application/octet-stream");
         assert!(binary.base64);
         assert_eq!(
             std::str::from_utf8(&binary.data_event(&[Bytes::from_static(&[0xff])])).unwrap(),
-            "event: data\ndata:/w==\n\n"
+            "event: data\ndata: /w==\n\n"
         );
 
         let (head, body) = control_frame(&text.control_event("42", Some(7), true, false));
@@ -533,9 +533,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_line_that_starts_with_a_space_keeps_it_after_the_field_separator() {
+        let text = SseEncoder::new("text/plain");
+
+        let event = text.data_event(&[Bytes::from_static(b" hello")]);
+
+        assert_eq!(
+            std::str::from_utf8(&event).unwrap(),
+            "event: data\ndata:  hello\n\n"
+        );
+    }
+
     fn control_frame(frame: &[u8]) -> (String, Value) {
         let text = std::str::from_utf8(frame).unwrap();
-        let (head, rest) = text.split_once("\ndata:").unwrap();
+        let (head, rest) = text.split_once("\ndata: ").unwrap();
         let body = rest.strip_suffix("\n\n").unwrap();
         (head.to_owned(), serde_json::from_str(body).unwrap())
     }

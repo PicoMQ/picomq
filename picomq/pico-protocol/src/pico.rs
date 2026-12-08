@@ -195,7 +195,7 @@ pub fn sse_data_event(records: &[SequencedRecord], next_seq: u64) -> Bytes {
     let json = String::from_utf8(json.to_vec()).expect("json is utf-8");
     let mut out = format!("event: data\nid: {next_seq}\n");
     for line in crate::sse::lines(&json) {
-        out.push_str("data:");
+        out.push_str("data: ");
         out.push_str(line);
         out.push('\n');
     }
@@ -211,7 +211,7 @@ pub fn sse_control_event(next_seq: u64, up_to_date: bool, closed: bool) -> Bytes
         node.insert("closed".into(), json!(true));
     }
     let json = serde_json::to_string(&Value::Object(node)).expect("json encode");
-    Bytes::from(format!("event: control\nid: {next_seq}\ndata:{json}\n\n"))
+    Bytes::from(format!("event: control\nid: {next_seq}\ndata: {json}\n\n"))
 }
 
 #[derive(Debug, Clone)]
@@ -625,7 +625,7 @@ mod tests {
         let control = std::str::from_utf8(&sse_control_event(3, true, true))
             .unwrap()
             .to_owned();
-        let (head, rest) = control.split_once("\ndata:").unwrap();
+        let (head, rest) = control.split_once("\ndata: ").unwrap();
         assert_eq!(head, "event: control\nid: 3");
         let body: Value = serde_json::from_str(rest.strip_suffix("\n\n").unwrap()).unwrap();
         assert_eq!(
@@ -636,7 +636,7 @@ mod tests {
         assert!(
             std::str::from_utf8(&data)
                 .unwrap()
-                .starts_with("event: data\nid: 3\ndata:[]")
+                .starts_with("event: data\nid: 3\ndata: []")
         );
     }
 }
