@@ -64,6 +64,8 @@ pub enum RuntimeError {
         "set wal_upload_interval on the server config, not engine.wal_upload_interval_ms ({interval_ms} ms)"
     )]
     EngineUploadInterval { interval_ms: u64 },
+    #[error("release: {0}")]
+    Release(#[source] picomq_server::ServiceError),
     #[error("disk WAL: {0}")]
     DiskWal(#[source] std::io::Error),
     #[error("tls: {0}")]
@@ -346,6 +348,18 @@ fn open_wal(config: &ServerConfig) -> Result<Arc<dyn Wal>, RuntimeError> {
 
 fn open_bucket(uri: &str) -> Result<Arc<dyn ObjectStorageTrait>, RuntimeError> {
     Ok(Arc::new(open_adapter(uri)?))
+}
+
+pub async fn release_node(
+    backend: &MetaBackend,
+    node_id: i32,
+) -> Result<picomq_server::Released, RuntimeError> {
+    let store = open_store(backend).await?;
+    let (sink, views) = SqlSink::open(store, SqlSinkConfig::default()).await?;
+
+    picomq_server::release_through_metadata(&sink, &views, node_id)
+        .await
+        .map_err(RuntimeError::Release)
 }
 
 async fn open_store(backend: &MetaBackend) -> Result<Arc<dyn MetaStore>, RuntimeError> {

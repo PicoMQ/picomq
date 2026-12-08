@@ -285,6 +285,58 @@ async fn a_killed_node_with_a_disk_wal_keeps_its_stream_until_it_returns() {
     assert_eq!(owner_of(&client, &first.admin_url, &stream).await, 2);
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_lone_node_that_lost_its_disk_starts_again_once_released_through_metadata() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = dir.path().join("wal-1");
+    let wal = format!("0@disk://{}?capacity={}", disk.display(), 256u64 << 20);
+    let client = reqwest::Client::new();
+    let node = start_node(
+        dir.path(),
+        1,
+        &wal,
+        &[&LIVENESS[..], &["--wal-upload-interval-ms", "600000"]].concat(),
+    );
+    await_ready(&client, &node.admin_url).await;
+    let append = |base_url: &str, body: &'static str| {
+        client
+            .post(format!("{base_url}/lost"))
+            .header("Content-Type", "text/plain")
+            .body(body)
+            .send()
+    };
+    let created = client
+        .put(format!("{}/lost", node.base_url))
+        .header("Content-Type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let before = append(&node.base_url, "only on the disk").await.unwrap();
+    assert!(before.status().is_success(), "{}", before.status());
+
+    drop(node);
+    std::fs::remove_file(&disk).unwrap();
+    let meta_url = format!("sqlite:{}", dir.path().join("meta.db").display());
+    let released = common::pico_raw(
+        &common::no_config(),
+        &["admin", "release", "1", "--yes", "--meta-url", &meta_url],
+        None,
+    )
+    .ok();
+
+    assert!(released.stderr.contains("streams=1"), "{}", released.stderr);
+    let returned = start_node(dir.path(), 1, &wal, &LIVENESS);
+    await_ready(&client, &returned.admin_url).await;
+    let after = append(&returned.base_url, "after the release")
+        .await
+        .unwrap();
+    assert!(after.status().is_success(), "{}", after.status());
+    let bodies = await_bodies(&client, &returned.base_url, "lost").await;
+    assert_eq!(bodies, ["after the release"]);
+}
+
 #[tokio::test]
 async fn a_killed_node_fails_over_to_the_survivor() {
     let dir = tempfile::tempdir().unwrap();
