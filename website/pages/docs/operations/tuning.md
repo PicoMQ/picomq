@@ -4,7 +4,8 @@ The mental model for all tuning: append latency is bounded below by one WAL writ
 
 ## Append latency
 
-The WAL seals a batch when it reaches the size cap or when the batch interval lapses. A lone append on a quiet stream pays up to that interval on top of the write itself, so the batch interval is the dominant latency knob for low-throughput streams. It is set as a parameter on the WAL URI.
+- **Disk WAL.** There is no batch timer to tune. Each bulk is written as soon as the previous write completes, see [Write-ahead log](/docs/design/wal#disk-wal).
+- **Object WAL.** A batch is sealed at the size cap or when the batch interval lapses, so a lone append on a quiet stream pays up to that interval on top of the write itself. The interval is a parameter on the WAL URI.
 
 | Parameter | Default | Effect |
 | --- | --- | --- |

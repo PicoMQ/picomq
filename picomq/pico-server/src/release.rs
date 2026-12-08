@@ -54,7 +54,7 @@ impl Release {
                 .is_some_and(|row| row.fenced && row.epoch == node.node_epoch)
         });
         for row in state.nodes().values().filter(|row| row.fenced) {
-            fenced.elapsed(Proposer::new(row.node_id, row.epoch), clock);
+            fenced.track(Proposer::new(row.node_id, row.epoch), clock);
         }
     }
 

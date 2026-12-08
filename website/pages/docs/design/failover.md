@@ -96,7 +96,7 @@ A disk WAL is private to its node, so nobody can take it over, and its open stre
 | Given up | Records that were only on the node's disk |
 | If the node returns | It starts at a new epoch and recovers nothing of the streams it gave up |
 
-- **Nothing acknowledged after the cutoff is lost.** A disk WAL node stops acknowledging once it has gone one node timeout without a heartbeat, see [Metadata outages](#metadata-outages). By the time a release is allowed it acknowledges nothing more.
+- **Nothing acknowledged after the cutoff is lost.** By the time a release is allowed the node has stopped acknowledging, see [Metadata outages](#metadata-outages).
 - **Never automatic.** A release gives up acknowledged records, so it waits for an operator. To automate it, alert on a node that stays fenced longer than you can wait and run `pico admin release` from there.
 
 ## When a node stops

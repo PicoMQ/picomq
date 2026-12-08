@@ -20,6 +20,10 @@ impl<K: Eq + Hash + Copy> Elapsed<K> {
         self.since.retain(|key, _| tracked(key));
     }
 
+    pub(crate) fn track(&mut self, key: K, clock: u64) {
+        self.since.entry(key).or_insert(clock);
+    }
+
     pub(crate) fn elapsed(&mut self, key: K, clock: u64) -> u64 {
         let since = *self.since.entry(key).or_insert(clock);
 
@@ -41,7 +45,7 @@ mod tests {
     #[test]
     fn the_clock_elapses_from_when_a_key_was_first_seen() {
         let mut elapsed = Elapsed::new();
-        elapsed.elapsed("a", 10);
+        elapsed.track("a", 10);
 
         assert_eq!(elapsed.elapsed("a", 14), 4);
     }
@@ -49,7 +53,7 @@ mod tests {
     #[test]
     fn each_key_elapses_on_its_own() {
         let mut elapsed = Elapsed::new();
-        elapsed.elapsed("a", 10);
+        elapsed.track("a", 10);
 
         assert_eq!(elapsed.elapsed("b", 14), 0);
     }
@@ -57,7 +61,7 @@ mod tests {
     #[test]
     fn a_retained_key_keeps_elapsing() {
         let mut elapsed = Elapsed::new();
-        elapsed.elapsed("a", 10);
+        elapsed.track("a", 10);
 
         elapsed.retain(|key| *key == "a");
 
@@ -67,7 +71,7 @@ mod tests {
     #[test]
     fn a_key_that_is_not_retained_starts_again() {
         let mut elapsed = Elapsed::new();
-        elapsed.elapsed("b", 10);
+        elapsed.track("b", 10);
 
         elapsed.retain(|key| *key == "a");
 
@@ -77,7 +81,7 @@ mod tests {
     #[test]
     fn a_forgotten_key_starts_again() {
         let mut elapsed = Elapsed::new();
-        elapsed.elapsed("a", 10);
+        elapsed.track("a", 10);
 
         elapsed.forget();
 
@@ -87,7 +91,7 @@ mod tests {
     #[test]
     fn a_clock_that_goes_back_counts_as_nothing_elapsed() {
         let mut elapsed = Elapsed::new();
-        elapsed.elapsed("a", 10);
+        elapsed.track("a", 10);
 
         assert_eq!(elapsed.elapsed("a", 3), 0);
     }
