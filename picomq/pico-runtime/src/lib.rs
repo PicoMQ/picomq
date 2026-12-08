@@ -350,7 +350,7 @@ fn open_bucket(uri: &str) -> Result<Arc<dyn ObjectStorageTrait>, RuntimeError> {
     Ok(Arc::new(open_adapter(uri)?))
 }
 
-pub async fn release_node(
+pub async fn release_through_metadata(
     backend: &MetaBackend,
     node_id: i32,
 ) -> Result<picomq_server::Released, RuntimeError> {

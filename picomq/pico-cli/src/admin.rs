@@ -370,7 +370,7 @@ async fn release_through_metadata(meta_url: &str, node: i32) -> Result<Value, St
     note(format!(
         "checking that node {node} stays silent for its node timeout, then releasing it"
     ));
-    let released = picomq_runtime::release_node(&backend, node)
+    let released = picomq_runtime::release_through_metadata(&backend, node)
         .await
         .map_err(|error| error.to_string())?;
 
