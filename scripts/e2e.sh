@@ -18,7 +18,7 @@
 #             a paused Postgres, a whole cluster killed and a clean stop lose
 #             no acknowledged write and fence no healthy node
 #   disk      the chaos scenario with a disk WAL on both nodes, which adds
-#             the release of a fenced node
+#             the release of a fenced node, and the console's Release action
 #   upgrade   two nodes on the last release write, one is killed and one is
 #             stopped, and both start on this build with every record intact
 #   ds        two nodes, Durable Streams HTTP + Kafka, auth off
@@ -108,7 +108,7 @@ typescript_suite() {
 console_suite() {
   log "$1: console e2e"
   (cd "$ROOT/client/typescript" && npm ci --no-audit --no-fund && npm run build) &&
-    (cd "$ROOT/console/e2e" && npm ci --no-audit --no-fund && npx playwright install chromium && npm run live)
+    (cd "$ROOT/console/e2e" && npm ci --no-audit --no-fund && npx playwright install chromium && npm run live -- "${@:2}")
 }
 
 go_suite() {
@@ -159,7 +159,7 @@ chaos_on() {
 
 run_chaos() { chaos_on chaos; }
 
-run_disk() { chaos_on disk; }
+run_disk() { chaos_on disk && console_suite disk release.spec.ts; }
 
 UPGRADE_STREAMS=(/upgrade/a /upgrade/b /upgrade/c /upgrade/d)
 
