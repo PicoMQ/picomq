@@ -3150,6 +3150,10 @@ impl DiskNodes {
     }
 
     async fn start(&self, node_id: i32) -> Result<PicoNode, ServiceError> {
+        self.start_on(node_id, &location(node_id)).await
+    }
+
+    async fn start_on(&self, node_id: i32, wal: &str) -> Result<PicoNode, ServiceError> {
         let config = NodeConfig {
             node_id,
             node_epoch: 1,
@@ -3162,11 +3166,7 @@ impl DiskNodes {
             },
             ..Default::default()
         };
-        let wal = DiskWal::new(
-            &config.cluster_id,
-            &location(node_id),
-            self.disks.host(node_id),
-        );
+        let wal = DiskWal::new(&config.cluster_id, wal, self.disks.host(node_id));
 
         PicoNode::start(
             config,
@@ -3314,6 +3314,27 @@ async fn a_node_with_open_streams_does_not_start_on_a_disk_that_is_not_formatted
     let refused = nodes.start(2).await.err().unwrap();
 
     assert!(refused.to_string().contains("not formatted"), "{refused}");
+    assert_eq!(node1.node(2).unwrap().epoch, registered);
+
+    node1.close().await;
+}
+
+#[tokio::test]
+async fn a_node_with_open_streams_does_not_start_on_another_wal() {
+    let nodes = DiskNodes::new();
+    let node1 = nodes.start(1).await.unwrap();
+    let crashed = nodes.start(2).await.unwrap();
+    create_partitioned(&node1, "/moved-wal").await;
+    appended_on(&crashed, "/moved-wal").await;
+    let registered = node1.node(2).unwrap().epoch;
+
+    nodes.crash(2);
+    let refused = nodes.start_on(2, &location(9)).await.err().unwrap();
+
+    assert!(
+        refused.to_string().contains("Start it with that WAL"),
+        "{refused}"
+    );
     assert_eq!(node1.node(2).unwrap().epoch, registered);
 
     node1.close().await;

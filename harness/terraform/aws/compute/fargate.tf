@@ -13,6 +13,38 @@ resource "aws_ecs_cluster" "this" {
   }
 }
 
+resource "aws_service_discovery_private_dns_namespace" "admin" {
+  count = var.fargate ? 1 : 0
+
+  name = var.admin_domain
+  vpc  = var.vpc_id
+
+  tags = {
+    Name = "${var.project}-admin"
+  }
+}
+
+resource "aws_service_discovery_service" "admin" {
+  for_each = local.fargate_nodes
+
+  name          = "pico-${each.key}"
+  force_destroy = var.force_destroy
+
+  dns_config {
+    namespace_id   = aws_service_discovery_private_dns_namespace.admin[0].id
+    routing_policy = "MULTIVALUE"
+
+    dns_records {
+      ttl  = 10
+      type = "A"
+    }
+  }
+
+  tags = {
+    Name = "${var.project}-${each.key}"
+  }
+}
+
 resource "aws_ecs_task_definition" "node" {
   for_each = local.fargate_nodes
 
@@ -80,6 +112,10 @@ resource "aws_ecs_service" "node" {
     subnets          = [each.value.subnet_id]
     security_groups  = [var.node_security_group]
     assign_public_ip = false
+  }
+
+  service_registries {
+    registry_arn = aws_service_discovery_service.admin[each.key].arn
   }
 
   load_balancer {

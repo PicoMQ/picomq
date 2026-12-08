@@ -61,6 +61,10 @@ compose() {
   docker compose $(compose_files "$1") "${@:2}"
 }
 
+pull_released() {
+  [ "$1" != upgrade ] || docker pull --quiet "$PICO_RELEASED_IMAGE" >/dev/null
+}
+
 first_image() {
   case "$1" in
     upgrade) echo "$PICO_RELEASED_IMAGE" ;;
@@ -226,7 +230,7 @@ upgrade_into() {
   compose upgrade stop pico1 || return 1
 
   log "upgrade: starting $PICO_IMAGE"
-  compose upgrade up --detach --force-recreate --no-deps pico1 pico2 || return 1
+  compose upgrade up --detach --force-recreate --no-deps --no-build pico1 pico2 || return 1
   wait_ready "$ADMIN1" && wait_ready "$ADMIN2" || return 1
 
   wide="$(pico_from "$PICO_IMAGE" describe /upgrade/wide)" || return 1
@@ -299,7 +303,9 @@ run() {
 
   log "$scenario: starting stack"
   compose "$scenario" down --volumes --remove-orphans >/dev/null 2>&1 || true
-  PICO_IMAGE="$(first_image "$scenario")" compose "$scenario" up --detach --force-recreate --remove-orphans || status=$?
+  pull_released "$scenario" &&
+    PICO_IMAGE="$(first_image "$scenario")" compose "$scenario" up --detach --force-recreate --remove-orphans --no-build ||
+    status=$?
 
   if [ "$status" -eq 0 ]; then
     "run_$scenario" || status=$?

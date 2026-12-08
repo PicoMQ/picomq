@@ -43,6 +43,16 @@ resource "aws_volume_attachment" "wal" {
   stop_instance_before_detaching = true
 }
 
+resource "aws_route53_record" "admin" {
+  for_each = local.instance_nodes
+
+  zone_id = var.zone_id
+  name    = each.value.admin_host
+  type    = "A"
+  ttl     = 60
+  records = [module.instances.private_ips[each.key]]
+}
+
 resource "aws_lb_target_group_attachment" "node" {
   for_each = local.instance_nodes
 

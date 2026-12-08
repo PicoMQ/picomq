@@ -3,7 +3,8 @@
 //! Writes become proposed commands; reads run on the latest published view.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -30,7 +31,8 @@ pub struct MetadataNodeHandle {
     node_epoch: i64,
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
-    heartbeat_sent: Arc<Mutex<Instant>>,
+    registered: Instant,
+    heartbeat_sent: Arc<AtomicU64>,
 }
 
 impl MetadataNodeHandle {
@@ -41,7 +43,7 @@ impl MetadataNodeHandle {
         registration: Registration,
     ) -> Result<Self, MetadataError> {
         let node_id = registration.node_id;
-        let sent = Instant::now();
+        let registered = Instant::now();
         let proposed = sink
             .propose(MetadataCommand::RegisterNode(registration))
             .await?;
@@ -52,7 +54,8 @@ impl MetadataNodeHandle {
                 node_epoch: epoch as i64,
                 sink,
                 views,
-                heartbeat_sent: Arc::new(Mutex::new(sent)),
+                registered,
+                heartbeat_sent: Arc::new(AtomicU64::new(0)),
             }),
             other => Err(MetadataError::Unexpected {
                 message: format!("unexpected register result {other:?}"),
@@ -147,25 +150,25 @@ impl MetadataNodeHandle {
     }
 
     pub async fn heartbeat(&self) -> Result<(), MetadataError> {
-        let sent = Instant::now();
+        let sent = self.since_registered();
         self.sink
             .propose(MetadataCommand::Heartbeat {
                 proposer: self.proposer(),
             })
             .await?;
 
-        let mut last = self.heartbeat_sent.lock().expect("heartbeat time poisoned");
-        if sent > *last {
-            *last = sent;
-        }
+        self.heartbeat_sent.fetch_max(sent, Ordering::AcqRel);
         Ok(())
     }
 
     pub fn silent_for(&self) -> Duration {
-        self.heartbeat_sent
-            .lock()
-            .expect("heartbeat time poisoned")
-            .elapsed()
+        let sent = self.heartbeat_sent.load(Ordering::Acquire);
+
+        Duration::from_nanos(self.since_registered().saturating_sub(sent))
+    }
+
+    fn since_registered(&self) -> u64 {
+        u64::try_from(self.registered.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
     pub async fn release_node(&self, node_id: i32, node_epoch: i64) -> Result<u64, MetadataError> {

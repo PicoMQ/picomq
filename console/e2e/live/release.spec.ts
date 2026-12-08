@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 
 import { expect, test } from '@playwright/test'
 
-import { open, request } from './cluster'
+import { createTopic, open, produce, request, unique } from './cluster'
 
 const FAULTS = process.env.PICO_FAULTS
 const NODE_TIMEOUT_MS = Number(process.env.PICO_NODE_TIMEOUT_SEC ?? '30') * 1000
@@ -33,8 +33,14 @@ async function until(what: string, check: () => Promise<boolean>) {
 test('a fenced disk WAL node is released from its page', async ({ page }) => {
   test.skip(FAULTS === undefined, 'needs PICO_FAULTS to freeze a node')
   test.setTimeout(240_000)
+  const topic = `/${unique('e2e-release')}`
+  await createTopic(topic, 4)
+  for (const partition of [0, 1, 2, 3]) {
+    await produce(topic, partition, 'x')
+  }
   const before = await node(2)
-  test.skip(before.walKind !== 'disk', 'needs node 2 on a disk WAL')
+  expect(before.walKind).toBe('disk')
+  expect(before.openingCount).toBeGreaterThan(0)
 
   execFileSync(FAULTS!, ['pause', 'node-2'])
   try {

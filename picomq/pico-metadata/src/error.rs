@@ -42,9 +42,6 @@ pub enum MetadataError {
     #[error("no live node: {message}")]
     NoLiveNode { message: String },
 
-    #[error("node {node_id} holds open streams whose records are in its WAL at {wal}")]
-    WalNotRecovered { node_id: i32, wal: String },
-
     /// The metadata store could not be reached. The command may or may not
     /// have landed.
     #[error("metadata store unavailable: {message}")]
@@ -65,7 +62,6 @@ impl MetadataError {
             MetadataError::Redundant { .. } => 6,
             MetadataError::NoLiveNode { .. } => 7,
             MetadataError::Unavailable { .. } => 8,
-            MetadataError::WalNotRecovered { .. } => 9,
             MetadataError::Unexpected { .. } => 99,
         }
     }

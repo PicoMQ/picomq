@@ -14,7 +14,8 @@ locals {
   )
   zone_count = length(local.subnet_zones)
 
-  kafka_host = "kafka.${var.domain}"
+  kafka_host   = "kafka.${var.domain}"
+  admin_domain = "admin.${var.domain}"
   hosts = [
     for i in range(1, var.node_count + 1) : var.node_count == 1 ? var.domain : "pico-${i}.${var.domain}"
   ]
@@ -24,6 +25,7 @@ locals {
       id              = i
       host            = local.hosts[i - 1]
       endpoint        = "http://${local.hosts[i - 1]}"
+      admin_host      = "pico-${i}.${local.admin_domain}"
       kafka_port      = local.ports.kafka + i - 1
       kafka_advertise = "${local.kafka_host}:${local.ports.kafka + i - 1}"
       subnet_id       = local.private_subnet_ids[(i - 1) % local.zone_count]

@@ -116,14 +116,15 @@ impl Faults {
     }
 
     fn inject(&self, action: Action, target: Target) -> Fault {
-        self.run(action, &target);
-
-        Fault {
+        let fault = Fault {
             faults: self.clone(),
             action,
             target,
             undone: false,
-        }
+        };
+        self.run(action, &fault.target);
+
+        fault
     }
 }
 

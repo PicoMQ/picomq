@@ -25,6 +25,9 @@ variables {
   instance_type           = "m7i.large"
   force_destroy           = true
   ports                   = { http = 4437, admin = 9090, kafka = 9092 }
+  vpc_id                  = "vpc-0123456789abcdef0"
+  zone_id                 = "Z0123456789ABCDEFGHIJ"
+  admin_domain            = "admin.picomq.internal"
   node_security_group     = "sg-0123456789abcdef0"
   node_target_group_arns  = { for i in range(1, 4) : tostring(i) => "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/node-${i}/0123456789abcdef" }
   kafka_target_group_arns = { for i in range(1, 4) : tostring(i) => "arn:aws:elasticloadbalancing:us-east-1:111111111111:targetgroup/kafka-${i}/0123456789abcdef" }
@@ -45,6 +48,7 @@ run "a_node_attaches_its_wal_volume" {
     nodes = { for i in range(1, 4) : tostring(i) => {
       id              = i
       endpoint        = "http://pico-${i}.picomq.internal"
+      admin_host      = "pico-${i}.admin.picomq.internal"
       kafka_advertise = "kafka.picomq.internal:${9091 + i}"
       subnet_id       = "subnet-1"
     } }
@@ -63,6 +67,14 @@ run "a_node_attaches_its_wal_volume" {
     condition     = alltrue([for key in ["1", "2", "3"] : local.environment[key].PICO_WAL == "0@disk:///dev/wal"])
     error_message = "expected every node with a volume to keep its WAL on it"
   }
+  assert {
+    condition     = local.environment["2"].PICO_ADMIN_ADDRESS == "http://pico-2.admin.picomq.internal:9090"
+    error_message = "expected a node to advertise its admin name"
+  }
+  assert {
+    condition     = join(",", keys(aws_route53_record.admin)) == "1,2,3"
+    error_message = "expected an admin record for every instance node"
+  }
 }
 
 run "a_node_without_a_wal_volume_attaches_none" {
@@ -76,6 +88,7 @@ run "a_node_without_a_wal_volume_attaches_none" {
     nodes = { for i in range(1, 3) : tostring(i) => {
       id              = i
       endpoint        = "http://pico-${i}.picomq.internal"
+      admin_host      = "pico-${i}.admin.picomq.internal"
       kafka_advertise = "kafka.picomq.internal:${9091 + i}"
       subnet_id       = "subnet-1"
     } }

@@ -46,6 +46,14 @@ output "http_dns_name" {
   value = aws_lb.http.dns_name
 }
 
+output "zone_id" {
+  value = aws_route53_zone.this.zone_id
+}
+
+output "admin_domain" {
+  value = local.admin_domain
+}
+
 output "kafka_host" {
   value = local.kafka_host
 }

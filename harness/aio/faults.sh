@@ -47,4 +47,4 @@ done
 fault="$(handler "$scope" "$action")"
 declare -F "$fault" >/dev/null || usage
 
-"$fault" "${services[@]}"
+"$fault" ${services[@]+"${services[@]}"}

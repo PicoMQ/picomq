@@ -120,9 +120,6 @@ impl From<MetadataError> for ServiceError {
             MetadataError::Unavailable { .. } => {
                 Self::with_message(ErrorKind::Unavailable, None, false, error.to_string())
             }
-            MetadataError::WalNotRecovered { .. } => {
-                Self::with_message(ErrorKind::Conflict, None, false, error.to_string())
-            }
             other => other.to_stream_error().into(),
         }
     }
