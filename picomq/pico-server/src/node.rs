@@ -159,7 +159,12 @@ impl PicoNode {
         .await?;
 
         let fenced = watch::Sender::new(false);
-        let liveness = spawn_liveness(handle.clone(), config.heartbeat_interval, fenced.clone());
+        let liveness = spawn_liveness(
+            handle.clone(),
+            config.heartbeat_interval,
+            config.node_timeout,
+            fenced.clone(),
+        );
         let opened = Self::open_engine(&config, &handle, object_storage, wal, &fenced).await;
         let engine = match opened {
             Ok(engine) => Arc::new(engine),
@@ -518,12 +523,15 @@ impl PicoNode {
 fn spawn_liveness(
     handle: MetadataNodeHandle,
     interval: Duration,
+    timeout: Duration,
     fenced: watch::Sender<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let node = handle.proposer();
         let views = handle.views().clone();
         let mut beat = tokio::time::interval_at(Instant::now() + interval, interval);
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut sending = tokio::task::JoinSet::new();
 
         loop {
             let view = views.load();
@@ -535,16 +543,23 @@ fn spawn_liveness(
 
             tokio::select! {
                 _ = beat.tick() => {
-                    match tokio::time::timeout(interval, handle.heartbeat()).await {
-                        Ok(Ok(())) | Ok(Err(MetadataError::NodeEpochMismatch { .. })) => {}
-                        Ok(Err(error)) => tracing::warn!(%error, "heartbeat failed"),
-                        Err(_) => tracing::warn!("heartbeat timed out"),
+                    while sending.try_join_next().is_some() {}
+                    if sending.is_empty() {
+                        sending.spawn(heartbeat(handle.clone(), timeout));
                     }
                 }
                 () = views.wait_past(view.applied_index, interval) => {}
             }
         }
     })
+}
+
+async fn heartbeat(handle: MetadataNodeHandle, timeout: Duration) {
+    match tokio::time::timeout(timeout, handle.heartbeat()).await {
+        Ok(Ok(())) | Ok(Err(MetadataError::NodeEpochMismatch { .. })) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "heartbeat failed"),
+        Err(_) => tracing::warn!("heartbeat timed out"),
+    }
 }
 
 struct FenceHandler(watch::Sender<bool>);
