@@ -27,6 +27,7 @@ locals {
       endpoint        = "http://${local.hosts[i - 1]}"
       admin_name      = "pico-${i}"
       admin_host      = "pico-${i}.${local.admin_domain}"
+      admin_endpoint  = "http://pico-${i}.${local.admin_domain}:${local.ports.admin}"
       kafka_port      = local.ports.kafka + i - 1
       kafka_advertise = "${local.kafka_host}:${local.ports.kafka + i - 1}"
       subnet_id       = local.private_subnet_ids[(i - 1) % local.zone_count]

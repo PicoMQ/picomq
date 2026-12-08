@@ -82,7 +82,7 @@ module "client" {
   image                = var.image
   ecr                  = local.ecr
   endpoint             = module.network.nodes["1"].endpoint
-  admin_endpoint       = lookup(module.compute.admin_endpoints, "1", null)
+  admin_endpoint       = module.network.nodes["1"].admin_endpoint
   bootstrap_secret_arn = module.storage.bootstrap_secret_arn
   private_subnet_ids   = module.network.private_subnet_ids
   security_group       = module.network.client_security_group

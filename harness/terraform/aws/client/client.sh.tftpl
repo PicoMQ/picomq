@@ -10,11 +10,8 @@ if [ -z "$${PICO_TOKEN:-}" ]; then
   PICO_TOKEN=$(/usr/local/bin/picomq-secret ${bootstrap_secret_arn})
 fi
 : "$${PICO_ENDPOINT:=${endpoint}}"
-%{ if admin_endpoint != null ~}
 : "$${PICO_ADMIN_ENDPOINT:=${admin_endpoint}}"
-export PICO_ADMIN_ENDPOINT
-%{ endif ~}
-export PICO_ENDPOINT PICO_TOKEN
+export PICO_ENDPOINT PICO_ADMIN_ENDPOINT PICO_TOKEN
 
 /usr/local/bin/picomq-pull
 exec docker run --rm --interactive --network host \
