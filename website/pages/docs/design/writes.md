@@ -44,7 +44,7 @@ Inside the engine the record goes to two places. It enters the log cache, which 
 
 Incoming records accumulate into a bulk, and each bulk becomes one WAL write: an object on an object WAL, a device write on a disk WAL. An object WAL keeps several bulks in flight and a disk WAL one at a time, and either way a record is acknowledged only when its bulk and every bulk before it are stored.
 
-Group commit is what makes this affordable. One write of a few hundred kilobytes contains every record that arrived while the previous write was in flight, so per-record cost drops as concurrency rises. A single append on an idle stream pays one WAL write.
+Group commit is what makes this affordable. One write of a few hundred kilobytes contains every record that arrived while the previous write was in flight, so per-record cost drops as concurrency rises.
 
 Records are framed with a checksum, and every WAL has a single writer. Fencing, the layout, latency, and what each kind survives are on the [Write-ahead log](/docs/design/wal) page.
 
@@ -87,4 +87,6 @@ Once the commit is applied, the WAL is trimmed below it: covered objects are del
 
 ## Recovery
 
-A restarting node recovers its own WAL, and the lease holder recovers a dead node's object WAL during [failover](/docs/design/failover). Either way the records past the last committed offset are replayed and uploaded before the streams move on. Acknowledged records are recovered because acknowledgement required the WAL write to complete. Records that were in flight but never acknowledged may be absent, which is the standard contract: an append without an acknowledgement was never promised. Details per backend are in [Write-ahead log](/docs/design/wal#recovery).
+- **Who.** A restarting node recovers its own WAL, and the lease holder recovers a dead node's object WAL during [failover](/docs/design/failover).
+- **What.** The records past the last committed offset are replayed and uploaded before the streams move on, see [Write-ahead log](/docs/design/wal#recovery).
+- **Guarantee.** Acknowledged records are recovered, because acknowledgement required the WAL write to complete. Records in flight but never acknowledged may be absent: an append without an acknowledgement was never promised.

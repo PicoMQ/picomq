@@ -37,7 +37,7 @@ use crate::takeover::{self, Takeover};
 use crate::topics::Topics;
 use crate::transfer::TransferWatcher;
 use crate::waiter::StreamWaiterRegistry;
-use crate::wal::{Wal, WalKind};
+use crate::wal::{Wal, WalKind, same_wal};
 
 const DELETED_CLEANUP_TICK: Duration = Duration::from_secs(1);
 
@@ -560,7 +560,7 @@ async fn check_wal_holds_open_streams(
     }
 
     let location = wal.location();
-    if row.wal != location {
+    if !same_wal(&row.wal, &location) {
         return Err(ServiceError::with_message(
             crate::ErrorKind::Conflict,
             None,

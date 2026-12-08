@@ -127,9 +127,9 @@ impl Liveness {
             .values()
             .filter(|row| row.node_id != local.node_id && !row.fenced)
             .filter(|row| {
-                let silent = self
-                    .elapsed
-                    .elapsed((row.node_id, row.epoch, row.heartbeats), clock);
+                let key = (row.node_id, row.epoch, row.heartbeats);
+                self.elapsed.track(key, clock);
+                let silent = self.elapsed.elapsed(key, clock);
 
                 silent >= self.timeout_beats
             })

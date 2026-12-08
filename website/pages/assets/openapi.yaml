@@ -2090,6 +2090,7 @@ components:
                 node_read,
                 transfer_stream,
                 update_node_slots,
+                release_node,
               ]
         audiences:
           type: array

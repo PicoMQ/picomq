@@ -33,6 +33,19 @@ impl WalKind {
     }
 }
 
+pub(crate) fn same_wal(location: &str, other: &str) -> bool {
+    let place = |location: &str| {
+        IdUri::parse(location)
+            .map(|uri| (uri.id, uri.protocol, uri.path))
+            .ok()
+    };
+
+    match (place(location), place(other)) {
+        (Some(place), Some(other)) => place == other,
+        _ => location == other,
+    }
+}
+
 pub(crate) fn takeover_request(fenced: Proposer, location: &str) -> FailoverRequest {
     let (node_id, node_epoch) = node_and_epoch(fenced);
 
@@ -68,6 +81,21 @@ mod tests {
     use crate::testing::{CLUSTER, OBJECT_WAL};
 
     use super::*;
+
+    #[test]
+    fn a_wal_is_the_same_whatever_its_parameters() {
+        assert!(same_wal(
+            "0@disk:///dev/wal?capacity=1073741824",
+            "0@disk:///dev/wal?maxUnflushedBytes=1048576"
+        ));
+        assert!(same_wal(
+            "2@s3://bucket/wal",
+            "2@s3://bucket/wal?batchInterval=5"
+        ));
+        assert!(!same_wal("0@disk:///dev/wal", "0@disk:///dev/other"));
+        assert!(!same_wal("2@s3://bucket/wal", "3@s3://bucket/wal"));
+        assert!(!same_wal("0@disk:///dev/wal", "0@s3:///dev/wal"));
+    }
 
     #[test]
     fn a_location_is_a_disk_wal_only_under_the_disk_protocol() {

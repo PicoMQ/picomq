@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -31,7 +31,7 @@ pub struct MetadataNodeHandle {
     node_epoch: i64,
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
-    registered: Instant,
+    registered: Duration,
     heartbeat_sent_nanos: Arc<AtomicU64>,
 }
 
@@ -43,7 +43,7 @@ impl MetadataNodeHandle {
         registration: Registration,
     ) -> Result<Self, MetadataError> {
         let node_id = registration.node_id;
-        let registered = Instant::now();
+        let registered = picomq_common::since_boot();
         let proposed = sink
             .propose(MetadataCommand::RegisterNode(registration))
             .await?;
@@ -168,7 +168,9 @@ impl MetadataNodeHandle {
     }
 
     fn nanos_since_registered(&self) -> u64 {
-        u64::try_from(self.registered.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        let since = picomq_common::since_boot().saturating_sub(self.registered);
+
+        u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
     }
 
     pub async fn release_node(&self, node_id: i32, node_epoch: i64) -> Result<u64, MetadataError> {

@@ -96,7 +96,7 @@ A disk WAL is private to its node, so nobody can take it over, and its open stre
 | Given up | Records that were only on the node's disk |
 | If the node returns | It starts at a new epoch and recovers nothing of the streams it gave up |
 
-- **Nothing acknowledged after the cutoff is lost.** A disk WAL node stops acknowledging once it has gone one node timeout without a heartbeat, see [Metadata outages](#metadata-outages). By the time a release is allowed it acknowledges nothing more.
+- **Nothing acknowledged after the cutoff is lost.** By the time a release is allowed the node has stopped acknowledging, see [Metadata outages](#metadata-outages).
 - **Never automatic.** A release gives up acknowledged records, so it waits for an operator. To automate it, alert on a node that stays fenced longer than you can wait and run `pico admin release` from there.
 
 ## When a node stops
@@ -139,7 +139,7 @@ A node that cannot reach the metadata store keeps the streams it holds.
 | Creating a topic, issuing a token, other metadata changes | `503 unavailable`, or Kafka `NOT_LEADER_OR_FOLLOWER`, and the client retries | The same |
 
 - **Nobody is fenced** during an outage, because no heartbeats land, the lease holder's included.
-- **The disk WAL rule bounds a release.** The node measures the timeout on its own clock from when it sent its last successful heartbeat, so it stops acknowledging before anyone may release it. This assumes clocks that drift little and keep running while a node is paused.
+- **The disk WAL rule bounds a release.** The node measures the timeout from when it sent its last successful heartbeat, on a clock that keeps counting while the machine is suspended, so it stops acknowledging before anyone may release it. It assumes clocks that drift little, and no node frozen for a node timeout between its check and sending an acknowledgement.
 
 ## Why it is safe
 

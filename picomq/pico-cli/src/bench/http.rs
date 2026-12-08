@@ -211,6 +211,11 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
         () = failure.wait() => {}
     }
 
+    if failure.occurred() {
+        for writer in &writers {
+            writer.abort();
+        }
+    }
     for writer in writers {
         let _ = writer.await;
     }

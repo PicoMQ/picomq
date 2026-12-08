@@ -2287,6 +2287,9 @@ dependencies = [
 [[package]]
 name = "picomq-common"
 version = "0.2.0"
+dependencies = [
+ "rustix",
+]
 
 [[package]]
 name = "picomq-conformance"
