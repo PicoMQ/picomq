@@ -139,7 +139,7 @@ A node that cannot reach the metadata store keeps the streams it holds.
 | Creating a topic, issuing a token, other metadata changes | `503 unavailable`, or Kafka `NOT_LEADER_OR_FOLLOWER`, and the client retries | The same |
 
 - **Nobody is fenced** during an outage, because no heartbeats land, the lease holder's included.
-- **The disk WAL rule bounds a release.** The node measures the timeout on its own clock from when it sent its last successful heartbeat, so it stops acknowledging before anyone may release it. This assumes clocks that drift little and keep running while a node is paused.
+- **The disk WAL rule bounds a release.** The node measures the timeout from when it sent its last successful heartbeat, on a clock that keeps counting while the machine is suspended, so it stops acknowledging before anyone may release it. It assumes clocks that drift little, and no node frozen for a node timeout between its check and sending an acknowledgement.
 
 ## Why it is safe
 

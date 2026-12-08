@@ -60,7 +60,7 @@ impl Release {
 
     fn fenced_for(&self, node: Proposer) -> Duration {
         let clock = self.clock();
-        let mut fenced = self.fenced.lock().expect("fenced nodes poisoned");
+        let fenced = self.fenced.lock().expect("fenced nodes poisoned");
 
         Duration::from_millis(fenced.elapsed(node, clock))
     }

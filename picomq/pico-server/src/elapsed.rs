@@ -24,10 +24,10 @@ impl<K: Eq + Hash + Copy> Elapsed<K> {
         self.since.entry(key).or_insert(clock);
     }
 
-    pub(crate) fn elapsed(&mut self, key: K, clock: u64) -> u64 {
-        let since = *self.since.entry(key).or_insert(clock);
-
-        clock.saturating_sub(since)
+    pub(crate) fn elapsed(&self, key: K, clock: u64) -> u64 {
+        self.since
+            .get(&key)
+            .map_or(0, |since| clock.saturating_sub(*since))
     }
 }
 
@@ -36,10 +36,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn nothing_has_elapsed_when_a_key_is_first_seen() {
+    fn nothing_has_elapsed_when_a_key_is_first_tracked() {
         let mut elapsed = Elapsed::new();
+        elapsed.track("a", 10);
 
         assert_eq!(elapsed.elapsed("a", 10), 0);
+    }
+
+    #[test]
+    fn reading_a_key_does_not_start_its_clock() {
+        let mut elapsed = Elapsed::new();
+        assert_eq!(elapsed.elapsed("a", 10), 0);
+
+        elapsed.track("a", 20);
+
+        assert_eq!(elapsed.elapsed("a", 25), 5);
+    }
+
+    #[test]
+    fn tracking_a_key_again_keeps_its_first_clock() {
+        let mut elapsed = Elapsed::new();
+        elapsed.track("a", 10);
+
+        elapsed.track("a", 18);
+
+        assert_eq!(elapsed.elapsed("a", 20), 10);
     }
 
     #[test]
