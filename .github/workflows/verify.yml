@@ -1,0 +1,152 @@
+name: verify
+
+on:
+  push:
+    branches: ['verify/**']
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: verify
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  SOAK: 0
+
+jobs:
+  images:
+    name: image / ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    environment: aws-verify
+    timeout-minutes: 60
+    strategy:
+      matrix:
+        include:
+          - image: node
+            file: Dockerfile
+          - image: checks
+            file: harness/verify/checks/Dockerfile
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          push: true
+          tags: ${{ steps.ecr.outputs.registry }}/picomq-verify:${{ matrix.image }}-${{ github.sha }}
+          cache-from: type=gha,scope=verify-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=verify-${{ matrix.image }}
+
+  session:
+    name: session / ${{ matrix.wal }} WAL
+    needs: images
+    runs-on: ubuntu-latest
+    environment: aws-verify
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        wal: [disk, object]
+    env:
+      TF_IN_AUTOMATION: "1"
+      WAL: ${{ matrix.wal }}
+    defaults:
+      run:
+        working-directory: harness/verify/session
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-duration-seconds: 14400
+
+      - id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.17.0"
+          terraform_wrapper: false
+
+      - name: Init
+        run: |
+          {
+            echo "TF_VAR_node_image=${{ steps.ecr.outputs.registry }}/picomq-verify:node-${{ github.sha }}"
+            echo "TF_VAR_checks_image=${{ steps.ecr.outputs.registry }}/picomq-verify:checks-${{ github.sha }}"
+            echo "TF_VAR_wal=$WAL"
+          } >> "$GITHUB_ENV"
+          terraform init -input=false \
+            -backend-config=bucket=picomq-terraform-state \
+            -backend-config="key=verify/${{ github.run_id }}-${{ matrix.wal }}.tfstate" \
+            -backend-config=region="$AWS_REGION" \
+            -backend-config=encrypt=true \
+            -backend-config=use_lockfile=true
+
+      - name: Apply
+        run: |
+          terraform apply -auto-approve -input=false
+          echo "TESTER=$(terraform output -raw tester)" >> "$GITHUB_ENV"
+          echo "BUCKET=$(terraform output -raw bucket)" >> "$GITHUB_ENV"
+
+      - id: ready
+        name: Ready
+        run: ../drive.sh ready
+
+      - name: Cluster
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: ../drive.sh cluster
+
+      - name: Ingest
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: ../drive.sh ingest
+
+      - name: Faults
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        run: ../drive.sh faults
+
+      - name: Loss
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && env.WAL == 'disk' }}
+        run: ../drive.sh loss
+
+      - name: Soak
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && env.SOAK != '0' }}
+        run: ../drive.sh soak "$SOAK"
+
+      - name: Collect the logs
+        if: ${{ always() && env.BUCKET != '' }}
+        run: aws s3 cp --recursive --quiet "s3://$BUCKET/verify/" logs/
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: verify-${{ github.run_id }}-${{ matrix.wal }}
+          path: |
+            harness/verify/session/logs/
+            harness/verify/session/verify-*.txt
+          if-no-files-found: ignore
+
+      - name: Destroy
+        if: always()
+        run: |
+          if terraform destroy -auto-approve -input=false || terraform destroy -auto-approve -input=false; then
+            aws s3 rm "s3://picomq-terraform-state/verify/${{ github.run_id }}-${{ matrix.wal }}.tfstate"
+          else
+            echo "::error::the session did not destroy, the hourly reap retries it"
+            exit 1
+          fi
