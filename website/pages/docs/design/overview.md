@@ -4,7 +4,7 @@ A PicoMQ deployment has three components. Nodes serve clients. An object store h
 
 | Component | Holds | Options |
 | --- | --- | --- |
-| Node | Caches, and its WAL when that is on a disk | `pico serve` process, or a background worker inside Postgres |
+| Node | Caches, and its WAL when that is on a disk | `pico serve` process |
 | Object store | Data objects, the WAL by default | S3 and compatible stores, local filesystem |
 | SQL database | Metadata log | Postgres, SQLite for a single node |
 

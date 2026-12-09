@@ -27,7 +27,6 @@ The Terraform harness under `harness/terraform/aws` stands up a PicoMQ cluster w
 | A node is | An ECS task of `task_cpu` and `task_memory` on `cpu_architecture` | An instance of `instance_type`, whose type sets the architecture |
 | WAL | Object | Object, or a [disk WAL](/docs/design/wal#disk-wal) on the node's volume |
 | Admin name | A Cloud Map record | A Route 53 record |
-| A new image or `settings` | Replaces each task, stopping the old one first | Replaces every instance together |
 
 With a disk WAL, a volume outlives its instance, so a replaced instance starts on the same disk and replays it. A node whose instance is gone for good is [released](/docs/design/failover#release).
 
@@ -77,9 +76,9 @@ wal         = "disk"
 | `cpu_architecture`, `task_cpu`, `task_memory` | `X86_64`, `512`, `1024` | The Fargate task |
 | `instance_type` | `m7i.large` | The EC2 instance |
 | `wal` | `object` | `object`, or `disk` on EC2 |
-| `wal_volume_type`, `wal_volume_size`, `wal_volume_iops` | `gp3`, `20` GiB, `3000` | The disk WAL volume. `io2` answers a write in about half the time of `gp3` and costs more |
+| `wal_volume_type`, `wal_volume_size`, `wal_volume_iops` | `gp3`, `20` GiB, `3000` | The disk WAL volume. `io2` has lower, steadier write latency than `gp3` and costs more |
 | `region`, `project`, `domain` | `us-east-1`, `picomq`, `picomq.internal` | Where the cluster runs, the prefix of its resource names, and its private zone |
-| `image` | `ghcr.io/picomq/picomq:latest` | The image every node runs. An image in ECR is pulled with the instance role |
+| `image` | `ghcr.io/picomq/picomq:latest` | The image every node runs. An image in ECR needs no registry credentials |
 | `vpc_id`, `private_subnet_ids`, `create_s3_endpoint` | none, none, `false` | An existing network, see [Existing VPC](#existing-vpc) |
 | `allowed_cidrs` | `[]` | Networks besides the VPC that reach the HTTP, admin, and Kafka ports |
 | `postgres_url` | none | An existing Postgres instead of RDS |
@@ -133,7 +132,7 @@ aws secretsmanager get-secret-value \
 ## Deploys
 
 - **Fargate.** Each node is its own ECS service with one task, deployed with a minimum healthy percent of `0` and a maximum of `100`, so a deploy stops the old task before starting the new one and two tasks never share a node id. ECS stops a task with `SIGTERM` and waits `30` seconds by default, more than the `5` second drain, so the node hands its streams off before it exits.
-- **EC2.** A new image or `settings` replaces every instance in one apply, so all nodes restart together. A disk WAL volume is detached from the old instance and attached to the new one.
+- **EC2.** A new image or `settings` replaces every instance in one apply, so all nodes restart together.
 
 What clients see during a restart is in [Docker](/docs/operations/deployment/docker#restarts-and-upgrades).
 

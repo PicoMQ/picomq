@@ -50,7 +50,7 @@ Locating the right objects requires no listing. The metadata state indexes every
 
 A consumer that has read everything should not busy-poll. A read that arrives at the confirm offset returns immediately with an empty body and an up-to-date marker, and the client can instead ask to wait.
 
-With long polling the request parks on a per-stream waiter until new data is durable, the stream closes, or the timeout lapses, `25` seconds by default. The waiter is woken by the write path at the moment an append's WAL upload completes, so delivery latency is the durability latency and nothing more.
+With long polling the request parks on a per-stream waiter until new data is durable, the stream closes, or the timeout lapses, `25` seconds by default. The waiter is woken by the write path at the moment an append's WAL write completes, so delivery latency is the durability latency and nothing more.
 
 The same waiter feeds SSE. A client that accepts `text/event-stream` gets each new record as an event on a held-open response, with the connection recycled after `55` seconds so proxies and load balancers never see an idle connection they might kill. The client reconnects from its last offset without losing anything, because offsets, not the connection, track position.
 

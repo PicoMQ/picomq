@@ -2,7 +2,7 @@ region  = "us-east-1"
 project = "picomq"
 domain  = "picomq.internal"
 
-# The image every node runs. An image in ECR is pulled with the instance role.
+# The image every node runs. An image in ECR needs no registry credentials.
 image = "ghcr.io/picomq/picomq:latest"
 
 node_count = 3
@@ -42,7 +42,7 @@ node_count = 3
 # instance_type = "m7i.large"
 
 # Disk WAL. Each node gets one volume of its own and acknowledges writes from it. Needs launch_type EC2.
-# gp3 is the default. io2 answers a write in about half the time and costs more.
+# gp3 is the default. io2 has lower, steadier write latency and costs more.
 # wal             = "disk"
 # wal_volume_type = "gp3"
 # wal_volume_size = 20

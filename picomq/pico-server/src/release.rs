@@ -1,9 +1,9 @@
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use picomq_metadata::{
-    CommandSink, MetadataCommand, MetadataError, MetadataNodeHandle, MetadataResult, MetadataState,
-    NodeRow, Proposer, ViewPublisher,
+    CommandSink, MetadataCommand, MetadataError, MetadataNodeHandle, MetadataState, NodeRow,
+    Proposer, ViewPublisher,
 };
 
 use crate::error::{ErrorKind, ServiceError};
@@ -19,7 +19,6 @@ pub struct Released {
 pub(crate) struct Release {
     handle: MetadataNodeHandle,
     views: Arc<ViewPublisher>,
-    started: Instant,
     fenced: Mutex<Elapsed<Proposer>>,
 }
 
@@ -28,7 +27,6 @@ impl Release {
         Self {
             handle,
             views,
-            started: Instant::now(),
             fenced: Mutex::new(Elapsed::default()),
         }
     }
@@ -69,7 +67,7 @@ impl Release {
     }
 
     fn clock(&self) -> u64 {
-        picomq_common::millis(self.started.elapsed())
+        picomq_common::millis(picomq_common::since_boot())
     }
 
     pub(crate) async fn release(&self, node_id: i32) -> Result<Released, ServiceError> {
@@ -134,20 +132,9 @@ pub async fn release_through_metadata(
     }
 
     let node = Proposer::new(seen.node_id, seen.epoch);
-    let proposed = sink
-        .propose(MetadataCommand::ReleaseNode {
-            proposer: None,
-            node_id,
-            node_epoch: seen.epoch,
-        })
+    let streams = picomq_metadata::release_node(sink, None, node_id, seen.epoch)
         .await
         .map_err(|error| map_release_error(node, error))?;
-    let MetadataResult::Count(streams) = proposed.result else {
-        return Err(refused(
-            ErrorKind::Internal,
-            format!("unexpected release result {:?}", proposed.result),
-        ));
-    };
 
     tracing::warn!(
         node_id,

@@ -24,7 +24,6 @@ futures = { workspace = true }
 picomq-auth = { workspace = true }
 picomq-http = { workspace = true }
 picomq-runtime = { workspace = true }
-s3stream = { workspace = true }
 tempfile = { workspace = true }
 
 [lints]
