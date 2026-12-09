@@ -386,12 +386,18 @@ pub async fn read_partitions(harness: &Harness, topic: &str, partitions: i32) ->
     consumer.assign(&assignment).unwrap();
 
     let mut values = Vec::new();
+    let mut positions: BTreeMap<String, Vec<(i32, i64)>> = BTreeMap::new();
     while !ends.is_empty() {
         let message = tokio::time::timeout(Duration::from_secs(60), consumer.recv())
             .await
             .expect("a partition ended before its high watermark")
             .unwrap();
-        values.push(String::from_utf8(message.payload().unwrap().to_vec()).unwrap());
+        let value = String::from_utf8(message.payload().unwrap().to_vec()).unwrap();
+        positions
+            .entry(value.clone())
+            .or_default()
+            .push((message.partition(), message.offset()));
+        values.push(value);
 
         if ends
             .get(&message.partition())
@@ -399,6 +405,9 @@ pub async fn read_partitions(harness: &Harness, topic: &str, partitions: i32) ->
         {
             ends.remove(&message.partition());
         }
+    }
+    for (value, at) in positions.iter().filter(|(_, at)| at.len() > 1) {
+        eprintln!("duplicate {value} at partition and offset {at:?}");
     }
     values
 }
