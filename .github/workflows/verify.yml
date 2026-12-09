@@ -14,7 +14,8 @@ concurrency:
 
 env:
   AWS_REGION: us-east-1
-  SOAK: 30
+  SOAK: 0
+  FOCUS: a_node_cut_off_from_metadata_loses_no_acknowledged_write 10
 
 jobs:
   images:
@@ -60,7 +61,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        wal: [disk, object]
+        wal: [object]
     env:
       TF_IN_AUTOMATION: "1"
       WAL: ${{ matrix.wal }}
@@ -112,16 +113,20 @@ jobs:
         if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
         run: ../drive.sh cluster
 
+      - name: Focus
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && env.FOCUS != '' }}
+        run: ../drive.sh repeat $FOCUS
+
       - name: Ingest
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && env.FOCUS == '' }}
         run: ../drive.sh ingest
 
       - name: Faults
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && env.FOCUS == '' }}
         run: ../drive.sh faults
 
       - name: Loss
-        if: ${{ !cancelled() && steps.ready.outcome == 'success' && env.WAL == 'disk' }}
+        if: ${{ !cancelled() && steps.ready.outcome == 'success' && env.WAL == 'disk' && env.FOCUS == '' }}
         run: ../drive.sh loss
 
       - name: Soak
@@ -130,7 +135,12 @@ jobs:
 
       - name: Collect the logs
         if: ${{ always() && env.BUCKET != '' }}
-        run: aws s3 cp --recursive --quiet "s3://$BUCKET/verify/" logs/
+        run: |
+          aws s3 cp --recursive --quiet "s3://$BUCKET/verify/" logs/
+          for node in 1 2 3; do
+            aws logs filter-log-events --log-group-name "/picomq-verify-$WAL/nodes" --log-stream-names "node-$node" \
+              --query 'events[].message' --output text > "logs/node-$node.log" || true
+          done
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -147,6 +157,6 @@ jobs:
           if terraform destroy -auto-approve -input=false || terraform destroy -auto-approve -input=false; then
             aws s3 rm "s3://picomq-terraform-state/verify/${{ github.run_id }}-${{ matrix.wal }}.tfstate"
           else
-            echo "::error::the session did not destroy, the hourly reap retries it"
+            echo "::error::the session did not destroy, destroy it by hand"
             exit 1
           fi

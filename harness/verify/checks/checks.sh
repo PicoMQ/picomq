@@ -238,6 +238,21 @@ docker run --rm --network host "$image" admin release 2 --yes --meta-url "$url" 
   return $failed
 }
 
+repeat() {
+  local test=$1 times=$2 failed=0
+  for round in $(seq 1 "$times"); do
+    if chaos --ignored --exact "$test" --nocapture > /tmp/repeat.log 2>&1; then
+      echo "repeat: round $round passed"
+    else
+      failed=$((failed + 1))
+      echo "repeat: round $round failed"
+      cat /tmp/repeat.log
+    fi
+  done
+  echo "repeat: $test failed $failed of $times"
+  [ "$failed" = 0 ]
+}
+
 soak() {
   local minutes=$1 end stream rounds=0 failed=0 writers=()
   end=$(( $(date +%s) + minutes * 60 ))
@@ -284,6 +299,7 @@ REPORT
 case "${1:-}" in
   ready | cluster | ingest | faults | loss) "$1" ;;
   soak) soak "${2:?soak needs its length in minutes}" ;;
+  repeat) repeat "${2:?repeat needs a test name}" "${3:?repeat needs a count}" ;;
   *)
     echo "usage: checks ready | cluster | ingest | faults | loss | soak <minutes>" >&2
     exit 2
