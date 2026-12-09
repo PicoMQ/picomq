@@ -1,30 +1,32 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-pub(crate) struct Elapsed<K> {
+pub struct Elapsed<K> {
     since: HashMap<K, u64>,
 }
 
-impl<K: Eq + Hash + Copy> Elapsed<K> {
-    pub(crate) fn new() -> Self {
+impl<K> Default for Elapsed<K> {
+    fn default() -> Self {
         Self {
             since: HashMap::new(),
         }
     }
+}
 
-    pub(crate) fn forget(&mut self) {
+impl<K: Eq + Hash + Copy> Elapsed<K> {
+    pub fn forget(&mut self) {
         self.since.clear();
     }
 
-    pub(crate) fn retain(&mut self, tracked: impl Fn(&K) -> bool) {
+    pub fn retain(&mut self, tracked: impl Fn(&K) -> bool) {
         self.since.retain(|key, _| tracked(key));
     }
 
-    pub(crate) fn track(&mut self, key: K, clock: u64) {
+    pub fn track(&mut self, key: K, clock: u64) {
         self.since.entry(key).or_insert(clock);
     }
 
-    pub(crate) fn elapsed(&self, key: K, clock: u64) -> u64 {
+    pub fn elapsed(&self, key: K, clock: u64) -> u64 {
         self.since
             .get(&key)
             .map_or(0, |since| clock.saturating_sub(*since))
@@ -37,7 +39,7 @@ mod tests {
 
     #[test]
     fn nothing_has_elapsed_when_a_key_is_first_tracked() {
-        let mut elapsed = Elapsed::new();
+        let mut elapsed = Elapsed::default();
         elapsed.track("a", 10);
 
         assert_eq!(elapsed.elapsed("a", 10), 0);
@@ -45,7 +47,7 @@ mod tests {
 
     #[test]
     fn reading_a_key_does_not_start_its_clock() {
-        let mut elapsed = Elapsed::new();
+        let mut elapsed = Elapsed::default();
         assert_eq!(elapsed.elapsed("a", 10), 0);
 
         elapsed.track("a", 20);
@@ -55,7 +57,7 @@ mod tests {
 
     #[test]
     fn tracking_a_key_again_keeps_its_first_clock() {
-        let mut elapsed = Elapsed::new();
+        let mut elapsed = Elapsed::default();
         elapsed.track("a", 10);
 
         elapsed.track("a", 18);
@@ -65,7 +67,7 @@ mod tests {
 
     #[test]
     fn the_clock_elapses_from_when_a_key_was_first_seen() {
-        let mut elapsed = Elapsed::new();
+        let mut elapsed = Elapsed::default();
         elapsed.track("a", 10);
 
         assert_eq!(elapsed.elapsed("a", 14), 4);
@@ -73,7 +75,7 @@ mod tests {
 
     #[test]
     fn each_key_elapses_on_its_own() {
-        let mut elapsed = Elapsed::new();
+        let mut elapsed = Elapsed::default();
         elapsed.track("a", 10);
 
         assert_eq!(elapsed.elapsed("b", 14), 0);
@@ -81,7 +83,7 @@ mod tests {
 
     #[test]
     fn a_retained_key_keeps_elapsing() {
-        let mut elapsed = Elapsed::new();
+        let mut elapsed = Elapsed::default();
         elapsed.track("a", 10);
 
         elapsed.retain(|key| *key == "a");
@@ -91,7 +93,7 @@ mod tests {
 
     #[test]
     fn a_key_that_is_not_retained_starts_again() {
-        let mut elapsed = Elapsed::new();
+        let mut elapsed = Elapsed::default();
         elapsed.track("b", 10);
 
         elapsed.retain(|key| *key == "a");
@@ -101,7 +103,7 @@ mod tests {
 
     #[test]
     fn a_forgotten_key_starts_again() {
-        let mut elapsed = Elapsed::new();
+        let mut elapsed = Elapsed::default();
         elapsed.track("a", 10);
 
         elapsed.forget();
@@ -111,7 +113,7 @@ mod tests {
 
     #[test]
     fn a_clock_that_goes_back_counts_as_nothing_elapsed() {
-        let mut elapsed = Elapsed::new();
+        let mut elapsed = Elapsed::default();
         elapsed.track("a", 10);
 
         assert_eq!(elapsed.elapsed("a", 3), 0);

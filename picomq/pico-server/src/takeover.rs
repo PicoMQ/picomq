@@ -9,7 +9,6 @@ use s3stream::{
 };
 use tokio::sync::watch;
 
-use crate::leadership;
 use crate::wal::{self, Wal, WalKind};
 
 pub(crate) struct TakeoverFactory {
@@ -51,7 +50,7 @@ impl Takeover {
     pub(crate) async fn run(self, mut leadership: watch::Receiver<bool>, tick: Duration) {
         let local = self.handle.proposer();
 
-        while let Some(leading) = leadership::tick(&mut leadership, tick).await {
+        while let Some(leading) = picomq_common::watch::tick(&mut leadership, tick).await {
             let view = self.views.load();
             if !leading || !view.state.is_live(local) {
                 continue;

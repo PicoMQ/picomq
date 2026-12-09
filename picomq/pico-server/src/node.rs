@@ -29,15 +29,15 @@ use crate::group::GroupCoordinator;
 use crate::log::Log;
 use crate::overview::Overview;
 use crate::ownership::MetadataOwnershipService;
-use crate::page::Page;
 use crate::release::{Release, Released};
-use crate::service::S3StreamService;
+use crate::service::LogService;
 use crate::streams::Streams;
 use crate::takeover::{self, Takeover};
 use crate::topics::Topics;
 use crate::transfer::TransferWatcher;
 use crate::waiter::StreamWaiterRegistry;
 use crate::wal::{Wal, WalKind, same_wal};
+use picomq_common::page::Page;
 
 const DELETED_CLEANUP_TICK: Duration = Duration::from_secs(1);
 
@@ -97,7 +97,7 @@ pub struct PicoNode {
     handle: MetadataNodeHandle,
     views: Arc<ViewPublisher>,
     engine: Arc<S3StreamEngine>,
-    service: Arc<S3StreamService>,
+    service: Arc<LogService>,
     topics: Arc<Topics>,
     ownership: Arc<MetadataOwnershipService>,
     groups: Arc<GroupCoordinator>,
@@ -172,7 +172,7 @@ impl PicoNode {
             views.clone(),
             handle.clone(),
         ));
-        let service = Arc::new(S3StreamService::new(
+        let service = Arc::new(LogService::new(
             streams,
             kv_client.clone(),
             views.clone(),
@@ -262,7 +262,7 @@ impl PicoNode {
             .await?)
     }
 
-    pub fn service(&self) -> Arc<S3StreamService> {
+    pub fn service(&self) -> Arc<LogService> {
         self.service.clone()
     }
 

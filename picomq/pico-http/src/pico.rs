@@ -43,9 +43,9 @@ use picomq_server::{
 
 use crate::auth::Permit;
 use crate::http::{
-    bad_request, base_response, codec_error, cursor, etag, format_instant, header_str,
+    bad_request, base_response, codec_error, etag, format_instant, header_str,
     parse_instant_header, parse_partitions_header, parse_retention_headers, parse_strict_u64,
-    parse_strict_u64_header, query_param, set_header, truthy,
+    parse_strict_u64_header, poll_cursor, query_param, set_header, truthy,
 };
 use crate::paging::Paging;
 use crate::partition;
@@ -469,7 +469,7 @@ impl PicoFrontend {
         scope: &str,
         seq: OffsetToken,
     ) -> Result<Response, ServiceError> {
-        let cursor = cursor(query_param(uri, Q_CURSOR)?.as_deref());
+        let cursor = poll_cursor(query_param(uri, Q_CURSOR)?.as_deref());
         let out = self.read(name, partition, seq, uri).await?;
         if !(out.records.is_empty() && out.up_to_date) || out.closed {
             let mut response = self.write_read(uri, headers, scope, seq, out, true)?;

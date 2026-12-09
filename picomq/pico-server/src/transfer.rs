@@ -15,7 +15,7 @@ use picomq_metadata::{MetadataView, ViewPublisher};
 use picomq_metrics::TransferOutcome;
 use s3stream::StreamState;
 
-use crate::service::S3StreamService;
+use crate::service::LogService;
 
 const RETRY_TICK: Duration = Duration::from_secs(1);
 
@@ -24,7 +24,7 @@ pub struct TransferWatcher;
 impl TransferWatcher {
     /// Spawn the watcher task. The node aborts it on close.
     pub fn spawn(
-        service: Arc<S3StreamService>,
+        service: Arc<LogService>,
         views: Arc<ViewPublisher>,
         node_id: i32,
     ) -> tokio::task::JoinHandle<()> {
@@ -32,7 +32,7 @@ impl TransferWatcher {
     }
 }
 
-async fn run(service: Arc<S3StreamService>, views: Arc<ViewPublisher>, node_id: i32) {
+async fn run(service: Arc<LogService>, views: Arc<ViewPublisher>, node_id: i32) {
     let mut incoming: HashSet<u64> = HashSet::new();
     loop {
         let view = views.load();
@@ -42,7 +42,7 @@ async fn run(service: Arc<S3StreamService>, views: Arc<ViewPublisher>, node_id: 
 }
 
 async fn process(
-    service: &S3StreamService,
+    service: &LogService,
     view: &MetadataView,
     node_id: i32,
     incoming: &mut HashSet<u64>,
@@ -76,7 +76,7 @@ async fn process(
 
 /// Source-side step: drain and close the stream, then propose the completion
 /// at the epoch it closed at.
-async fn release_and_complete(service: &S3StreamService, view: &MetadataView, stream_id: u64) {
+async fn release_and_complete(service: &LogService, view: &MetadataView, stream_id: u64) {
     let Some(row) = view.state.streams().get(&stream_id).copied() else {
         return;
     };

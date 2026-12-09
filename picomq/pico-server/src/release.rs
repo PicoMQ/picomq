@@ -6,9 +6,9 @@ use picomq_metadata::{
     NodeRow, Proposer, ViewPublisher,
 };
 
-use crate::elapsed::Elapsed;
 use crate::error::{ErrorKind, ServiceError};
 use crate::wal::WalKind;
+use picomq_common::elapsed::Elapsed;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Released {
@@ -29,7 +29,7 @@ impl Release {
             handle,
             views,
             started: Instant::now(),
-            fenced: Mutex::new(Elapsed::new()),
+            fenced: Mutex::new(Elapsed::default()),
         }
     }
 

@@ -7,9 +7,9 @@ use std::time::Duration;
 use picomq_metadata::{MetadataNodeHandle, MetadataState, NodeRow, Proposer, ViewPublisher};
 use tokio::sync::watch;
 
-use crate::elapsed::Elapsed;
 use crate::error::ServiceError;
-use crate::leadership;
+use picomq_common::elapsed::Elapsed;
+
 use crate::log::stream_id_key;
 use crate::streams::Streams;
 
@@ -25,7 +25,7 @@ impl Failover {
         let local = self.handle.proposer();
         let mut liveness = Liveness::new(self.timeout_beats);
 
-        while let Some(leading) = leadership::tick(&mut leadership, tick).await {
+        while let Some(leading) = picomq_common::watch::tick(&mut leadership, tick).await {
             let view = self.views.load();
             if !leading || !view.state.is_live(local) {
                 liveness.forget();
@@ -100,7 +100,7 @@ impl Liveness {
     fn new(timeout_beats: u64) -> Self {
         Self {
             timeout_beats,
-            elapsed: Elapsed::new(),
+            elapsed: Elapsed::default(),
         }
     }
 

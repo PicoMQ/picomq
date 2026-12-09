@@ -4,7 +4,7 @@ use axum::http::{Uri, header};
 use axum::response::{IntoResponse, Response};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use picomq_server::Page;
+use picomq_common::page::Page;
 use serde_json::{Map, Value, json};
 
 use crate::http::query_param;
@@ -62,7 +62,7 @@ impl Paging {
     }
 
     pub(crate) fn fetch_count(&self) -> usize {
-        picomq_server::page::fetch_count(self.limit)
+        picomq_common::page::fetch_count(self.limit)
     }
 
     pub(crate) fn filter(&self, name: &str) -> Option<&str> {

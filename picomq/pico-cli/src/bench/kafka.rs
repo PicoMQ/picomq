@@ -65,14 +65,7 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
     let payload = vec![b'x'; record_size];
     let record_bytes = record_size as u64;
 
-    let run_id = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or_default()
-    );
+    let run_id = super::run_id();
     let topics: Vec<String> = (0..streams)
         .map(|i| format!("bench-{run_id}-{i}"))
         .collect();
