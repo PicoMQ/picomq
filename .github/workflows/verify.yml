@@ -14,7 +14,7 @@ concurrency:
 
 env:
   AWS_REGION: us-east-1
-  SOAK: 0
+  SOAK: 30
 
 jobs:
   images:
