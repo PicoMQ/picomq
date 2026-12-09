@@ -131,11 +131,43 @@ impl From<s3stream::Error> for ServiceError {
             s3stream::Error::Fenced { .. } | s3stream::Error::Closed { .. } => {
                 ErrorKind::Transferring
             }
+            s3stream::Error::Stopped { .. }
+            | s3stream::Error::OverCapacity { .. }
+            | s3stream::Error::Wal(
+                s3stream::WalError::Fenced { .. }
+                | s3stream::WalError::Failed(_)
+                | s3stream::WalError::Shutdown
+                | s3stream::WalError::OverCapacity { .. },
+            ) => ErrorKind::Unavailable,
             s3stream::Error::NotExist { .. } => ErrorKind::NotFound,
             s3stream::Error::OffsetOutOfRange { .. } => ErrorKind::BadRequest,
             _ => ErrorKind::Internal,
         };
 
         Self::with_message(kind, None, false, e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_whose_storage_takes_no_more_writes_is_unavailable() {
+        let refusals = [
+            s3stream::Error::Stopped {
+                reason: "the commit failed".into(),
+            },
+            s3stream::Error::Wal(s3stream::WalError::Fenced {
+                node_id: 2,
+                our_epoch: 1,
+            }),
+            s3stream::Error::Wal(s3stream::WalError::Failed("device gone".into())),
+            s3stream::Error::Wal(s3stream::WalError::Shutdown),
+        ];
+
+        for refusal in refusals {
+            assert_eq!(ServiceError::from(refusal).kind, ErrorKind::Unavailable);
+        }
     }
 }
