@@ -17,10 +17,6 @@ variable "ecr" {
   })
 }
 
-variable "create_repository" {
-  type = bool
-}
-
 variable "fargate" {
   type = bool
 }

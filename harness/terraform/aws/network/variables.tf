@@ -34,6 +34,3 @@ variable "create_postgres" {
   type = bool
 }
 
-variable "create_client" {
-  type = bool
-}

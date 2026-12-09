@@ -46,11 +46,6 @@ variable "image" {
   default = "ghcr.io/picomq/picomq:latest"
 }
 
-variable "create_repository" {
-  type    = bool
-  default = false
-}
-
 variable "node_count" {
   type    = number
   default = 1
@@ -161,16 +156,6 @@ variable "bootstrap_token" {
 variable "settings" {
   type    = map(string)
   default = {}
-}
-
-variable "create_client" {
-  type    = bool
-  default = false
-}
-
-variable "client_instance_type" {
-  type    = string
-  default = "t3.small"
 }
 
 variable "force_destroy" {

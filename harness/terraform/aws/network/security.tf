@@ -144,25 +144,3 @@ resource "aws_security_group" "postgres" {
   }
 }
 
-resource "aws_security_group" "client" {
-  count = var.create_client ? 1 : 0
-
-  name_prefix = "${var.project}-client-"
-  description = "PicoMQ client instance"
-  vpc_id      = local.vpc_id
-
-  egress {
-    from_port   = 0
-    to_port     = 0
-    protocol    = "-1"
-    cidr_blocks = ["0.0.0.0/0"]
-  }
-
-  tags = {
-    Name = "${var.project}-client"
-  }
-
-  lifecycle {
-    create_before_destroy = true
-  }
-}

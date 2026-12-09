@@ -19,7 +19,6 @@ module "network" {
   domain             = var.domain
   node_count         = var.node_count
   create_postgres    = local.create_postgres
-  create_client      = var.create_client
 }
 
 module "storage" {
@@ -50,7 +49,6 @@ module "compute" {
   region                  = var.region
   image                   = var.image
   ecr                     = local.ecr
-  create_repository       = var.create_repository
   fargate                 = var.launch_type == "FARGATE"
   cpu_architecture        = var.cpu_architecture
   task_cpu                = var.task_cpu
@@ -72,19 +70,3 @@ module "compute" {
   task_policies           = { s3 = module.storage.policies.s3 }
 }
 
-module "client" {
-  source = "./client"
-
-  project              = var.project
-  region               = var.region
-  create               = var.create_client
-  instance_type        = var.client_instance_type
-  image                = var.image
-  ecr                  = local.ecr
-  endpoint             = module.network.nodes["1"].endpoint
-  admin_endpoint       = module.network.nodes["1"].admin_endpoint
-  bootstrap_secret_arn = module.storage.bootstrap_secret_arn
-  private_subnet_ids   = module.network.private_subnet_ids
-  security_group       = module.network.client_security_group
-  policies             = { bootstrap = module.storage.policies.bootstrap }
-}

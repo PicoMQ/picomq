@@ -2,11 +2,8 @@ region  = "us-east-1"
 project = "picomq"
 domain  = "picomq.internal"
 
-# The image every node and the client run. An image in ECR is pulled with the instance role.
+# The image every node runs. An image in ECR is pulled with the instance role.
 image = "ghcr.io/picomq/picomq:latest"
-
-# Creates an ECR repository named after the project. Push a build to it, then set image to it.
-# create_repository = true
 
 node_count = 3
 
@@ -57,10 +54,6 @@ node_count = 3
 #   PICO_NODE_TIMEOUT_SEC       = "10"
 # }
 
-# An instance inside the VPC with the pico CLI, reached through Session Manager.
-# create_client        = true
-# client_instance_type = "t3.small"
-
-# Lets terraform destroy remove the bucket contents, the repository images, the secrets
-# and the database without a final snapshot.
+# Lets terraform destroy remove the bucket contents, the secrets and the database
+# without a final snapshot.
 # force_destroy = true
