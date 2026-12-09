@@ -1,0 +1,65 @@
+name: reap
+
+on:
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: reap
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: "1"
+
+jobs:
+  reap:
+    name: reap
+    runs-on: ubuntu-latest
+    environment: aws-verify
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: harness/verify/session
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "~1.17.0"
+          terraform_wrapper: false
+
+      - name: Destroy sessions older than three hours
+        run: |
+          cutoff=$(date -u -d '-3 hours' +%Y-%m-%dT%H:%M:%S)
+          keys=$(aws s3api list-objects-v2 --bucket picomq-terraform-state --prefix verify/ \
+            --query "Contents[?LastModified<'$cutoff'].Key" --output text)
+          failed=0
+          for key in $keys; do
+            case "$key" in
+              verify/access.tfstate | *.tflock | None) continue ;;
+            esac
+            echo "reaping $key"
+            terraform init -input=false -reconfigure \
+              -backend-config=bucket=picomq-terraform-state \
+              -backend-config="key=$key" \
+              -backend-config=region="$AWS_REGION" \
+              -backend-config=encrypt=true \
+              -backend-config=use_lockfile=true
+            if terraform destroy -auto-approve -input=false -var node_image=reaped -var checks_image=reaped/reaped; then
+              aws s3 rm "s3://picomq-terraform-state/$key"
+            else
+              failed=1
+            fi
+          done
+          exit $failed

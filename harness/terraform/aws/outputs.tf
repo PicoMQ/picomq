@@ -50,6 +50,10 @@ output "wal_volume_ids" {
   value = module.storage.wal_volume_ids
 }
 
+output "wal_devices" {
+  value = module.compute.wal_devices
+}
+
 output "repository_url" {
   value = module.compute.repository_url
 }
