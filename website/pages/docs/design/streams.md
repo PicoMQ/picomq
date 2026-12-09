@@ -111,7 +111,8 @@ A retried append is never written twice. Every batch in a partition's log carrie
 | --- | --- | --- |
 | Identity | `Pico-Producer-Id` and `Pico-Producer-Epoch`, or `Producer-Id` and `Producer-Epoch` on Durable Streams | Producer id and epoch from `InitProducerId` |
 | In the batch header | A session id, a number the cluster allocates once per producer id and epoch and remembers under `producer/{stream id}/{producer id}` | The producer id, epoch, and base sequence as the client sent them |
-| Deduplication | A sequence at or below the last accepted is acknowledged without writing, a new epoch starts at `0` | The last `5` batches per producer, as in Kafka |
+| Deduplication | A sequence at or below the last accepted is not written again. A new epoch starts at `0` | The last `5` batches per producer, as in Kafka |
+| Acknowledging a duplicate | Once its first copy is durable | The same |
 
 A node opening a stream replays the log from its last checkpoint to the tail and rebuilds every producer's position from the batch headers. Checkpoints are written every `4096` offsets under `producers/{stream id}` and only shorten the replay, nothing depends on them being current. An append from a producer at a stale epoch is rejected. Producers idle for `24` hours are forgotten, and a stream tracks at most `1024`.
 

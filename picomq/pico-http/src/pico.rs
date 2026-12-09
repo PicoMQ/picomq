@@ -43,9 +43,9 @@ use picomq_server::{
 
 use crate::auth::Permit;
 use crate::http::{
-    bad_request, base_response, codec_error, cursor, etag, format_instant, header_str,
+    bad_request, base_response, codec_error, etag, format_instant, header_str,
     parse_instant_header, parse_partitions_header, parse_retention_headers, parse_strict_u64,
-    parse_strict_u64_header, query_param, set_header, truthy,
+    parse_strict_u64_header, poll_cursor, query_param, set_header, truthy,
 };
 use crate::paging::Paging;
 use crate::partition;
@@ -469,7 +469,7 @@ impl PicoFrontend {
         scope: &str,
         seq: OffsetToken,
     ) -> Result<Response, ServiceError> {
-        let cursor = cursor(query_param(uri, Q_CURSOR)?.as_deref());
+        let cursor = poll_cursor(query_param(uri, Q_CURSOR)?.as_deref());
         let out = self.read(name, partition, seq, uri).await?;
         if !(out.records.is_empty() && out.up_to_date) || out.closed {
             let mut response = self.write_read(uri, headers, scope, seq, out, true)?;
@@ -528,16 +528,11 @@ impl PicoFrontend {
                     seq = read.next_offset;
                     let closed_at_tail = read.closed && read.up_to_date;
                     let records = to_sequenced(&read.records);
-                    if tx
-                        .send(sse_data_event(&records, seq.record_offset()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let control =
-                        sse_control_event(seq.record_offset(), read.up_to_date, closed_at_tail);
-                    if tx.send(control).await.is_err() || closed_at_tail {
+                    let events = [
+                        sse_data_event(&records, seq.record_offset()),
+                        sse_control_event(seq.record_offset(), read.up_to_date, closed_at_tail),
+                    ];
+                    if tx.send(Bytes::from(events.concat())).await.is_err() || closed_at_tail {
                         return;
                     }
                     announced_caught_up = read.up_to_date;

@@ -13,7 +13,7 @@ use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 
-use super::{BenchArgs, Counters, Schedule, emit, report_progress};
+use super::{BenchArgs, Counters, Failure, Schedule, Workload, emit};
 use crate::io::note;
 use crate::stream::Target;
 
@@ -65,14 +65,7 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
     let payload = vec![b'x'; record_size];
     let record_bytes = record_size as u64;
 
-    let run_id = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or_default()
-    );
+    let run_id = super::run_id();
     let topics: Vec<String> = (0..streams)
         .map(|i| format!("bench-{run_id}-{i}"))
         .collect();
@@ -92,7 +85,7 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
     let read = Arc::new(Counters::default());
     let stop = Arc::new(AtomicBool::new(false));
     let sent_bytes = Arc::new(AtomicU64::new(0));
-    let failure: Arc<std::sync::Mutex<Option<ClientError>>> = Arc::new(Default::default());
+    let failure = Arc::new(Failure::default());
     let mut latency: SyncHistogram<u64> = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)
         .expect("histogram bounds")
         .into();
@@ -147,29 +140,18 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
         })
         .collect();
 
-    if args.warmup > 0 {
-        tokio::time::sleep(Duration::from_secs(args.warmup)).await;
-        write.reset();
-        read.reset();
-        latency.refresh_timeout(Duration::from_millis(200));
-        latency.reset();
-        note(format!("warmup of {}s discarded", args.warmup));
-    }
-
-    let measured_from = Instant::now();
-    report_progress(&mut latency, &write, &read, measured_from, deadline, &args).await;
-
-    for writer in writers {
-        let _ = writer.await;
-    }
-    stop.store(true, Ordering::Relaxed);
-    for reader in readers {
-        let _ = reader.await;
-    }
-
-    let elapsed = measured_from.elapsed();
+    let workload = Workload {
+        writers,
+        readers,
+        stop,
+        failure: failure.clone(),
+        write: write.clone(),
+        read: read.clone(),
+        deadline,
+    };
+    let elapsed = workload.measure(&args, &mut latency).await;
     latency.refresh_timeout(Duration::from_millis(500));
-    let failed = failure.lock().unwrap().take();
+    let failed = failure.take();
     if let Some(error) = &failed {
         note(format!("produce failed: {error}"));
     }
@@ -264,7 +246,7 @@ async fn writer(
     mut latency: Recorder<u64>,
     write: Arc<Counters>,
     sent_bytes: Arc<AtomicU64>,
-    failure: Arc<std::sync::Mutex<Option<ClientError>>>,
+    failure: Arc<Failure>,
     schedule: Schedule,
     outstanding: usize,
 ) {
@@ -285,7 +267,7 @@ async fn writer(
     });
 
     'produce: while Instant::now() < schedule.deadline {
-        if failure.lock().unwrap().is_some() {
+        if failure.occurred() {
             break;
         }
 
@@ -317,12 +299,7 @@ async fn writer(
                     tokio::time::sleep(Duration::from_millis(1)).await;
                 }
                 Err((error, _)) => {
-                    {
-                        let mut slot = failure.lock().unwrap();
-                        if slot.is_none() {
-                            *slot = Some(kafka_err(error));
-                        }
-                    }
+                    failure.record(kafka_err(error));
                     break 'produce;
                 }
             }
@@ -330,10 +307,7 @@ async fn writer(
     }
     drop(done_tx);
     if let Ok(Some(error)) = collector.await {
-        let mut slot = failure.lock().unwrap();
-        if slot.is_none() {
-            *slot = Some(error);
-        }
+        failure.record(error);
     }
 }
 

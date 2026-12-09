@@ -15,7 +15,7 @@ The workspace is split into two areas with a hard boundary between them:
 
 Keeping the engine boundary intact is a review criterion. If a change in `picomq/*` needs something from inside the engine, the right move is to widen the facade.
 
-The docs are at `website/` (`VitePress`). And the deployment harnesses live in `harness/` (`aio` for the all-in-one compose stacks, `byo` for an existing Postgres and object store, `terraform` and more).
+The docs are at `website/` (`VitePress`). And the deployment harnesses live in `harness/` (`aio` for the all-in-one compose stacks, `byo` for an existing Postgres and object store, and `terraform`).
 
 ## Build and test
 
@@ -29,11 +29,8 @@ cargo test --workspace
 Postgres-backed tests need a database URL and are skipped or ignored without one:
 
 ```bash
-PICOMQ_PG_URL=postgres://user:pass@localhost:5432/picomq \
-    cargo test -p picomq-sql --test pg_contract --test pg_e2e
-
 PICO_TEST_PG_URL=postgres://user:pass@localhost:5432/picomq \
-    cargo test -p picomq-runtime --test postgres -- --ignored
+    cargo test -p picomq-sql --test pg_contract --test pg_e2e
 ```
 
 ### End to end
@@ -44,7 +41,9 @@ PICO_TEST_PG_URL=postgres://user:pass@localhost:5432/picomq \
 | --- | --- |
 | `single` | One node, Pico and Kafka: protocol cross tests, Kafka clients through a node restart, and the Rust, TypeScript, and Go client suites |
 | `cluster` | Two nodes with auth: redirects, groups and Kafka partitions across nodes, admin APIs, failover of a killed node, HTTP and Kafka producers deduplicated across a transfer and through a killed owner, a Kafka group riding through the kill, every Kafka client authenticating over SASL and a narrow token enforced over Kafka |
-| `chaos` | Two nodes under faults: paused nodes, a paused lease holder, a paused Postgres, and a clean stop. No acknowledged write may be lost and no healthy node fenced |
+| `chaos` | Two nodes under faults: paused and killed nodes, a paused lease holder, a paused Postgres, a whole cluster killed, and a clean stop. No acknowledged write may be lost and no healthy node fenced |
+| `disk` | The `chaos` scenario with a disk WAL on both nodes, plus releasing a fenced node from the CLI and the console |
+| `upgrade` | Two nodes on the last release write, then start on this build with every record intact |
 | `ds` | Two nodes on Durable Streams: the Go live and cluster suites |
 | `tls` | Two nodes with TLS and auth: the Rust client cluster suite over HTTPS, redirects between nodes included |
 

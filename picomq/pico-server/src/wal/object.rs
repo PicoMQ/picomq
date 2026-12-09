@@ -1,35 +1,17 @@
-//! A node's write-ahead log: its own, opened at its registered epoch and
-//! fenced against takeovers, and a fenced node's, opened by the leader to
-//! recover it.
-
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use s3stream::{
     Error as StreamError, FailoverRequest, ObjectReservationService, ObjectStorageTrait,
     ObjectStoreAdapter, ObjectWalConfig, ObjectWalService, OpenMode, ReservationService as _,
-    WriteAheadLogTrait,
+    WalError, WriteAheadLogTrait,
 };
 
-#[async_trait]
-pub trait Wal: Send + Sync {
-    /// Where the WAL lives, recorded on the node's registration so another
-    /// node can take it over.
-    fn location(&self) -> String;
+use picomq_metadata::Proposer;
 
-    /// Opens this node's WAL. Writes fail once another node takes it over.
-    async fn open(
-        &self,
-        node_id: i32,
-        epoch: i64,
-    ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError>;
+use super::{Wal, node_and_epoch};
 
-    /// Opens a fenced node's WAL to recover it, fencing its writer.
-    async fn take_over(
-        &self,
-        request: &FailoverRequest,
-    ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError>;
-}
+const NAMESPACE: &str = "_kafka_";
 
 /// A WAL in object storage, fenced by a reservation object. A node writes
 /// only while the reservation still names its epoch, and a takeover rewrites
@@ -49,6 +31,12 @@ impl ObjectWal {
         }
     }
 
+    pub(crate) fn from_location(cluster_id: &str, location: &str) -> Result<Self, StreamError> {
+        let storage = Arc::new(ObjectStoreAdapter::from_bucket_uri(location)?);
+
+        Ok(Self::new(cluster_id, location, storage))
+    }
+
     fn storage_for(&self, location: &str) -> Result<Arc<dyn ObjectStorageTrait>, StreamError> {
         if location == self.location {
             return Ok(self.storage.clone());
@@ -65,19 +53,18 @@ impl ObjectWal {
         open_mode: OpenMode,
     ) -> Result<ObjectWalConfig, StreamError> {
         let mut config = ObjectWalConfig::from_uri_or_defaults(location)?;
+        if !config.namespace.is_empty() {
+            return Err(WalError::Refused(format!(
+                "{location} sets a namespace, but PicoMQ keeps its WAL objects under {NAMESPACE}. Remove the namespace parameter"
+            ))
+            .into());
+        }
+        config.namespace = NAMESPACE.to_owned();
         config.cluster_id = self.cluster_id.clone();
         config.node_id = node_id;
         config.epoch = epoch;
         config.open_mode = open_mode;
         Ok(config)
-    }
-
-    fn reservation(
-        &self,
-        storage: &Arc<dyn ObjectStorageTrait>,
-        config: &ObjectWalConfig,
-    ) -> ObjectReservationService {
-        ObjectReservationService::new(storage.clone(), self.cluster_id.clone(), config.bucket_id)
     }
 }
 
@@ -87,14 +74,18 @@ impl Wal for ObjectWal {
         self.location.clone()
     }
 
-    async fn open(
-        &self,
-        node_id: i32,
-        epoch: i64,
-    ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
-        let (node_id, epoch) = (node_id as u32, epoch as u64);
+    async fn formatted(&self, _node: Proposer) -> Result<bool, StreamError> {
+        Ok(true)
+    }
+
+    async fn format(&self, _node: Proposer) -> Result<(), StreamError> {
+        Ok(())
+    }
+
+    async fn open(&self, node: Proposer) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
+        let (node_id, epoch) = node_and_epoch(node);
         let mut config = self.config(&self.location, node_id, epoch, OpenMode::ReadWrite)?;
-        let reservation = self.reservation(&self.storage, &config);
+        let reservation = ObjectReservationService::new(self.storage.clone(), &config);
         reservation.acquire(node_id, epoch, false).await?;
 
         config.reservation_service = Arc::new(reservation);
@@ -115,7 +106,7 @@ impl Wal for ObjectWal {
         } = request;
         let storage = self.storage_for(wal_config)?;
         let mut config = self.config(wal_config, *node_id, *node_epoch, OpenMode::Recovery)?;
-        let reservation = self.reservation(&storage, &config);
+        let reservation = ObjectReservationService::new(storage.clone(), &config);
 
         let visible = reservation.verify(*node_id, *node_epoch, false).await?
             || reservation.verify(*node_id, *node_epoch, true).await?;
@@ -133,45 +124,53 @@ impl Wal for ObjectWal {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
-    use s3stream::{MemoryObjectStorage, StreamRecordBatch, WalError};
+    use s3stream::MemoryObjectStorage;
+
+    use crate::testing::record;
+    use crate::wal::takeover_request;
 
     use super::*;
 
     const LOCATION: &str = "0@mem://wal";
+    const NODE: Proposer = Proposer {
+        node_id: 2,
+        node_epoch: 7,
+    };
 
     fn wal() -> ObjectWal {
         ObjectWal::new("cluster", LOCATION, Arc::new(MemoryObjectStorage::new(0)))
     }
 
-    fn record(offset: u64) -> StreamRecordBatch {
-        StreamRecordBatch::new(9, 1, offset, 1, Bytes::from_static(b"payload"))
-    }
-
-    fn takeover(node_id: u32, node_epoch: u64) -> FailoverRequest {
-        FailoverRequest {
-            node_id,
-            node_epoch,
-            wal_config: LOCATION.to_owned(),
-        }
-    }
-
     #[tokio::test]
     async fn a_taken_over_wal_rejects_its_owner() {
         let wal = wal();
-        let own = wal.open(2, 7).await.unwrap();
-        own.start().await.unwrap();
-        own.append(record(0)).await.unwrap();
+        let owned = wal.open(NODE).await.unwrap();
+        owned.start().await.unwrap();
+        owned.append(record(0)).await.unwrap();
 
-        wal.take_over(&takeover(2, 7)).await.unwrap();
+        wal.take_over(&takeover_request(NODE, LOCATION))
+            .await
+            .unwrap();
 
-        let fenced = own.append(record(1)).await.unwrap_err();
+        let fenced = owned.append(record(1)).await.unwrap_err();
         assert!(matches!(fenced, WalError::Fenced { .. }), "{fenced}");
     }
 
     #[tokio::test]
+    async fn a_location_that_sets_a_namespace_is_refused() {
+        let location = "0@mem://wal?namespace=other";
+        let wal = ObjectWal::new("cluster", location, Arc::new(MemoryObjectStorage::new(0)));
+
+        let error = wal.open(NODE).await.err().unwrap();
+
+        assert!(error.to_string().contains("sets a namespace"), "{error}");
+    }
+
+    #[tokio::test]
     async fn a_takeover_refuses_a_wal_it_cannot_see() {
-        let error = wal().take_over(&takeover(2, 7)).await.err().unwrap();
+        let request = takeover_request(NODE, LOCATION);
+
+        let error = wal().take_over(&request).await.err().unwrap();
 
         assert!(error.to_string().contains("is not visible"), "{error}");
     }
@@ -179,10 +178,17 @@ mod tests {
     #[tokio::test]
     async fn a_takeover_refuses_a_newer_incarnation() {
         let wal = wal();
-        wal.open(2, 7).await.unwrap();
-        wal.open(2, 8).await.unwrap();
+        wal.open(NODE).await.unwrap();
+        wal.open(Proposer::new(NODE.node_id, NODE.node_epoch + 1))
+            .await
+            .unwrap();
 
-        let error = wal.take_over(&takeover(2, 7)).await.err().unwrap();
+        let error = wal
+            .take_over(&takeover_request(NODE, LOCATION))
+            .await
+            .err()
+            .unwrap();
+
         assert!(error.to_string().contains("is not visible"), "{error}");
     }
 }

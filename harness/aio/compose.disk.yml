@@ -1,0 +1,21 @@
+# A disk WAL on both nodes of the two-node cluster. Layer it on the cluster file:
+#   docker compose -f compose.cluster.yml -f compose.disk.yml up
+
+x-disk-wal: &disk-wal "0@disk:///wal/log?capacity=1073741824"
+
+services:
+  pico1:
+    environment:
+      PICO_WAL: *disk-wal
+    volumes:
+      - pico1-wal:/wal
+
+  pico2:
+    environment:
+      PICO_WAL: *disk-wal
+    volumes:
+      - pico2-wal:/wal
+
+volumes:
+  pico1-wal:
+  pico2-wal:

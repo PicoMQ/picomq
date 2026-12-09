@@ -2,9 +2,7 @@ use std::sync::Arc;
 
 use picomq_auth::Authorizer;
 use picomq_metadata::{MetadataNodeHandle, ViewPublisher};
-use picomq_server::{
-    GroupCoordinator, MetadataOwnershipService, PicoNode, S3StreamService, Topics,
-};
+use picomq_server::{GroupCoordinator, LogService, MetadataOwnershipService, PicoNode, Topics};
 
 /// Shared broker state wired from a running Pico node.
 #[derive(Clone)]
@@ -16,7 +14,7 @@ pub struct BrokerContext {
     pub views: Arc<ViewPublisher>,
     pub metadata: MetadataNodeHandle,
     pub groups: Arc<GroupCoordinator>,
-    pub service: Arc<S3StreamService>,
+    pub service: Arc<LogService>,
     pub authorizer: Option<Arc<Authorizer>>,
 }
 

@@ -12,8 +12,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use picomq_auth::Authorizer;
 use picomq_metadata::{
-    CommandSink, MetadataError, MetadataNodeHandle, NodeRow, PendingTransfer, Registration,
-    ViewPublisher,
+    CommandSink, MetadataError, MetadataNodeHandle, NodeRow, PendingTransfer, Proposer,
+    Registration, ViewPublisher,
 };
 use s3stream::{
     Config, Error as StreamError, ObjectStorageTrait, S3StreamBuilder, S3StreamEngine,
@@ -24,18 +24,20 @@ use tokio::time::Instant;
 
 use crate::auth::TokenService;
 use crate::error::ServiceError;
-use crate::failover::{Factory, Failover};
+use crate::failover::Failover;
 use crate::group::GroupCoordinator;
 use crate::log::Log;
 use crate::overview::Overview;
 use crate::ownership::MetadataOwnershipService;
-use crate::page::Page;
-use crate::service::S3StreamService;
+use crate::release::{Release, Released};
+use crate::service::LogService;
 use crate::streams::Streams;
+use crate::takeover::{self, Takeover};
 use crate::topics::Topics;
 use crate::transfer::TransferWatcher;
 use crate::waiter::StreamWaiterRegistry;
-use crate::wal::Wal;
+use crate::wal::{Wal, WalKind, same_wal};
+use picomq_common::page::Page;
 
 const DELETED_CLEANUP_TICK: Duration = Duration::from_secs(1);
 
@@ -62,6 +64,17 @@ pub struct NodeConfig {
     pub engine: Config,
 }
 
+impl NodeConfig {
+    fn timeout_beats(&self) -> u64 {
+        let beats = self
+            .node_timeout
+            .as_millis()
+            .div_ceil(self.heartbeat_interval.as_millis().max(1));
+
+        u64::try_from(beats).unwrap_or(u64::MAX).max(1)
+    }
+}
+
 impl Default for NodeConfig {
     fn default() -> Self {
         Self {
@@ -84,7 +97,7 @@ pub struct PicoNode {
     handle: MetadataNodeHandle,
     views: Arc<ViewPublisher>,
     engine: Arc<S3StreamEngine>,
-    service: Arc<S3StreamService>,
+    service: Arc<LogService>,
     topics: Arc<Topics>,
     ownership: Arc<MetadataOwnershipService>,
     groups: Arc<GroupCoordinator>,
@@ -93,6 +106,8 @@ pub struct PicoNode {
     transfer_watcher: tokio::task::JoinHandle<()>,
     deleted_cleanup: tokio::task::JoinHandle<()>,
     liveness: tokio::task::JoinHandle<()>,
+    release: Arc<Release>,
+    release_watch: tokio::task::JoinHandle<()>,
     fenced: watch::Sender<bool>,
 }
 
@@ -107,6 +122,11 @@ impl PicoNode {
         object_storage: Arc<dyn ObjectStorageTrait>,
         wal: Arc<dyn Wal>,
     ) -> Result<Self, ServiceError> {
+        sink.sync().await?;
+        verify_wal_for_open_streams(&views, &config, wal.as_ref()).await?;
+
+        let silence_limit =
+            (WalKind::of(&wal.location()) == WalKind::Disk).then_some(config.node_timeout);
         let handle = MetadataNodeHandle::register(
             sink,
             views.clone(),
@@ -117,19 +137,34 @@ impl PicoNode {
                 slots: config.slots,
                 protocol_addresses: config.protocol_addresses.clone(),
                 wal: wal.location(),
+                timeout: config.node_timeout,
             },
         )
         .await?;
 
         let fenced = watch::Sender::new(false);
-        let liveness = spawn_liveness(handle.clone(), config.heartbeat_interval, fenced.clone());
-        let engine = match Self::open_engine(&config, &handle, object_storage, wal, &fenced).await {
+        let liveness = spawn_liveness(
+            handle.clone(),
+            config.heartbeat_interval,
+            config.node_timeout,
+            fenced.clone(),
+        );
+        let opened = Self::open_engine(&config, &handle, object_storage, wal, &fenced).await;
+        let engine = match opened {
             Ok(engine) => Arc::new(engine),
             Err(error) => {
                 liveness.abort();
+                let node = handle.proposer();
+                if let Err(fence_error) = handle.fence_node(node.node_id, node.node_epoch, 0).await
+                {
+                    tracing::warn!(%fence_error, "could not fence node after startup failure");
+                }
                 return Err(error);
             }
         };
+
+        let release = Arc::new(Release::new(handle.clone(), views.clone()));
+        let release_watch = release.spawn_watch(config.heartbeat_interval);
 
         let kv_client = handle.kv_client();
         let streams = Arc::new(Streams::new(
@@ -137,11 +172,12 @@ impl PicoNode {
             views.clone(),
             handle.clone(),
         ));
-        let service = Arc::new(S3StreamService::new(
+        let service = Arc::new(LogService::new(
             streams,
             kv_client.clone(),
             views.clone(),
             Arc::new(StreamWaiterRegistry::new()),
+            silence_limit,
         ));
 
         let topics = Arc::new(Topics::new(
@@ -184,6 +220,8 @@ impl PicoNode {
             transfer_watcher,
             deleted_cleanup,
             liveness,
+            release,
+            release_watch,
             fenced,
         })
     }
@@ -195,7 +233,14 @@ impl PicoNode {
         wal: Arc<dyn Wal>,
         fenced: &watch::Sender<bool>,
     ) -> Result<S3StreamEngine, ServiceError> {
-        let own = wal.open(handle.node_id(), handle.node_epoch()).await?;
+        let node = handle.proposer();
+
+        let view = handle.views().load();
+        if view.state.opening_count(node.node_id) == 0 {
+            wal.format(node).await?;
+        }
+        let log = wal.open(node).await?;
+
         let engine = Config {
             node_id: config.node_id as u32,
             node_epoch: handle.node_epoch() as u64,
@@ -205,16 +250,19 @@ impl PicoNode {
 
         Ok(S3StreamBuilder::new(engine)
             .object_storage(object_storage)
-            .write_ahead_log(own)
+            .write_ahead_log(log)
             .stream_manager(Arc::new(handle.stream_manager()))
             .object_manager(Arc::new(handle.object_manager()))
-            .failover_factory(Arc::new(Factory::new(handle.clone(), wal)))
+            .failover_factory(Arc::new(takeover::TakeoverFactory::new(
+                handle.clone(),
+                wal,
+            )))
             .storage_failure_handler(Arc::new(FenceHandler(fenced.clone())))
             .build()
             .await?)
     }
 
-    pub fn service(&self) -> Arc<S3StreamService> {
+    pub fn service(&self) -> Arc<LogService> {
         self.service.clone()
     }
 
@@ -382,13 +430,29 @@ impl PicoNode {
         let failover = Failover {
             handle: self.handle.clone(),
             views: self.views.clone(),
-            engine: self.engine.clone(),
             streams: self.service.streams().clone(),
-            heartbeat_interval: self.config.heartbeat_interval,
-            node_timeout: self.config.node_timeout,
+            timeout_beats: self.config.timeout_beats(),
         };
 
         tokio::spawn(failover.run(leadership, tick))
+    }
+
+    pub fn spawn_takeover(
+        &self,
+        leadership: watch::Receiver<bool>,
+        tick: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let takeover = Takeover {
+            handle: self.handle.clone(),
+            views: self.views.clone(),
+            engine: self.engine.clone(),
+        };
+
+        tokio::spawn(takeover.run(leadership, tick))
+    }
+
+    pub async fn release(&self, node_id: i32) -> Result<Released, ServiceError> {
+        self.release.release(node_id).await
     }
 
     pub fn fenced(&self) -> watch::Receiver<bool> {
@@ -416,9 +480,10 @@ impl PicoNode {
     pub async fn close(&self) {
         self.transfer_watcher.abort();
         self.deleted_cleanup.abort();
-        self.liveness.abort();
+        self.release_watch.abort();
         self.service.shutdown().await;
         self.engine.shutdown().await;
+        self.liveness.abort();
 
         let node = self.handle.proposer();
         let Some(heartbeats) = self
@@ -445,17 +510,20 @@ impl PicoNode {
 /// Keeps this node's membership: heartbeats every interval and stops the
 /// node once its registration is fenced or replaced. A node cut off from the
 /// metadata log keeps serving. If the cluster fences it meanwhile, taking
-/// over its WAL stops its writes, and it stops as soon as it can see the
-/// fence.
+/// over its object WAL stops its writes, and a disk WAL node stops
+/// acknowledging by itself. It stops as soon as it can see the fence.
 fn spawn_liveness(
     handle: MetadataNodeHandle,
     interval: Duration,
+    timeout: Duration,
     fenced: watch::Sender<bool>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let node = handle.proposer();
         let views = handle.views().clone();
         let mut beat = tokio::time::interval_at(Instant::now() + interval, interval);
+        beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut sending = tokio::task::JoinSet::new();
 
         loop {
             let view = views.load();
@@ -467,10 +535,8 @@ fn spawn_liveness(
 
             tokio::select! {
                 _ = beat.tick() => {
-                    match tokio::time::timeout(interval, handle.heartbeat()).await {
-                        Ok(Ok(())) | Ok(Err(MetadataError::NodeEpochMismatch { .. })) => {}
-                        Ok(Err(error)) => tracing::warn!(%error, "heartbeat failed"),
-                        Err(_) => tracing::warn!("heartbeat timed out"),
+                    if sending.is_empty() || sending.try_join_next().is_some() {
+                        sending.spawn(send_heartbeat(handle.clone(), timeout));
                     }
                 }
                 () = views.wait_past(view.applied_index, interval) => {}
@@ -479,15 +545,94 @@ fn spawn_liveness(
     })
 }
 
-/// Stops the node once its WAL is fenced: another node took it over.
+async fn send_heartbeat(handle: MetadataNodeHandle, timeout: Duration) {
+    match tokio::time::timeout(timeout, handle.heartbeat()).await {
+        Ok(Ok(())) | Ok(Err(MetadataError::NodeEpochMismatch { .. })) => {}
+        Ok(Err(error)) => tracing::warn!(%error, "heartbeat failed"),
+        Err(_) => tracing::warn!("heartbeat timed out"),
+    }
+}
+
+async fn verify_wal_for_open_streams(
+    views: &ViewPublisher,
+    config: &NodeConfig,
+    wal: &dyn Wal,
+) -> Result<(), ServiceError> {
+    let node_id = config.node_id;
+    let view = views.load();
+    let Some(row) = view.state.nodes().get(&node_id) else {
+        return Ok(());
+    };
+    if view.state.opening_count(node_id) == 0 {
+        return Ok(());
+    }
+
+    let location = wal.location();
+    if !same_wal(&row.wal, &location) {
+        return Err(ServiceError::with_message(
+            crate::ErrorKind::Conflict,
+            None,
+            false,
+            format!(
+                "node {node_id} holds open streams whose records are in its WAL at {}. Start it with that WAL, or once its streams are closed",
+                row.wal
+            ),
+        ));
+    }
+    let node = Proposer::new(node_id, config.node_epoch);
+    if !wal.formatted(node).await? {
+        return Err(ServiceError::with_message(
+            crate::ErrorKind::Conflict,
+            None,
+            false,
+            format!(
+                "node {node_id} holds open streams whose records were in its WAL, and {location} is not formatted. Release the node, then start it again"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 struct FenceHandler(watch::Sender<bool>);
 
 #[async_trait]
 impl StorageFailureHandler for FenceHandler {
     async fn handle(&self, error: &StreamError) {
-        if let StreamError::Wal(WalError::Fenced { .. }) = error {
-            tracing::error!(%error, "this node's WAL was taken over, stopping");
+        if let StreamError::Wal(WalError::Fenced { .. } | WalError::Failed(_)) = error {
+            tracing::error!(%error, "this node's WAL takes no more writes, stopping");
             self.0.send_replace(true);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn beats(heartbeat_interval: Duration, node_timeout: Duration) -> u64 {
+        let config = NodeConfig {
+            heartbeat_interval,
+            node_timeout,
+            ..Default::default()
+        };
+
+        config.timeout_beats()
+    }
+
+    #[test]
+    fn the_node_timeout_is_counted_in_heartbeats() {
+        assert_eq!(beats(Duration::from_secs(5), Duration::from_secs(30)), 6);
+    }
+
+    #[test]
+    fn a_partial_heartbeat_interval_rounds_up() {
+        assert_eq!(beats(Duration::from_secs(4), Duration::from_secs(30)), 8);
+    }
+
+    #[test]
+    fn the_node_timeout_is_at_least_one_heartbeat() {
+        assert_eq!(beats(Duration::from_secs(5), Duration::ZERO), 1);
+        assert_eq!(beats(Duration::ZERO, Duration::ZERO), 1);
     }
 }

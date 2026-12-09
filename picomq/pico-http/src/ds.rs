@@ -38,9 +38,9 @@ use picomq_server::{
 };
 
 use crate::http::{
-    bad_request, base_response, cursor, etag, format_instant, header_str, parse_instant_header,
-    parse_partitions_header, parse_retention_headers, parse_strict_u64_header, query_param,
-    set_header, truthy,
+    bad_request, base_response, etag, format_instant, header_str, parse_instant_header,
+    parse_partitions_header, parse_retention_headers, parse_strict_u64_header, poll_cursor,
+    query_param, set_header, truthy,
 };
 use crate::partition;
 use crate::route::{RoutingMode, route, stream_name};
@@ -417,7 +417,7 @@ impl DsFrontend {
         offset: OffsetToken,
         cursor_raw: Option<&str>,
     ) -> Result<Response, ServiceError> {
-        let cursor = cursor(cursor_raw);
+        let cursor = poll_cursor(cursor_raw);
         let out = self
             .topics
             .read(name, partition, offset, self.max_chunk_size, 0)
@@ -467,7 +467,7 @@ impl DsFrontend {
             return Ok(respond(404, None, false));
         };
         let encoder = SseEncoder::new(&topic.content_type);
-        let cursor = cursor(cursor_raw);
+        let cursor = poll_cursor(cursor_raw);
 
         let mut response = base_response(200);
         set_header(
@@ -504,18 +504,18 @@ impl DsFrontend {
                         .iter()
                         .map(|r| r.record.value.clone().unwrap_or_default())
                         .collect();
-                    if tx.send(encoder.data_event(&payloads)).await.is_err() {
-                        return;
-                    }
                     offset = read.next_offset;
                     let closed_at_tail = read.closed && read.up_to_date;
-                    let control = encoder.control_event(
-                        &offset.value(),
-                        if closed_at_tail { None } else { Some(cursor) },
-                        read.up_to_date,
-                        closed_at_tail,
-                    );
-                    if tx.send(control).await.is_err() || closed_at_tail {
+                    let events = [
+                        encoder.data_event(&payloads),
+                        encoder.control_event(
+                            &offset.value(),
+                            if closed_at_tail { None } else { Some(cursor) },
+                            read.up_to_date,
+                            closed_at_tail,
+                        ),
+                    ];
+                    if tx.send(Bytes::from(events.concat())).await.is_err() || closed_at_tail {
                         return;
                     }
                     announced_caught_up = read.up_to_date;

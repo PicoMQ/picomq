@@ -1,6 +1,6 @@
 # Writes
 
-An append is durable when the record is in the write-ahead log, which lives in object storage. There is no node-local disk in the write path, so a node that dies loses nothing that was acknowledged. The cost of that guarantee is one round trip to the WAL, and the write path is shaped around paying it once for many records instead of once per record.
+An append is durable when the record is in the write-ahead log, in object storage or on the node's own disk, see [Write-ahead log](/docs/design/wal). The cost of that guarantee is one WAL write, and the write path is shaped around paying it once for many records instead of once per record.
 
 ## The append path
 
@@ -26,7 +26,7 @@ Inside the engine the record goes to two places. It enters the log cache, which 
   <text x="480" y="102" text-anchor="middle" class="sub">records batched</text>
   <rect x="410" y="200" width="140" height="56" class="box-accent"/>
   <text x="480" y="224" text-anchor="middle" class="label">WAL write</text>
-  <text x="480" y="242" text-anchor="middle" class="sub">one PUT or one commit</text>
+  <text x="480" y="242" text-anchor="middle" class="sub">one PUT or one device write</text>
   <rect x="210" y="200" width="140" height="56" class="box"/>
   <text x="280" y="224" text-anchor="middle" class="label">ack</text>
   <text x="280" y="242" text-anchor="middle" class="sub">durable, in order</text>
@@ -42,11 +42,11 @@ Inside the engine the record goes to two places. It enters the log cache, which 
 
 ## The WAL
 
-Incoming records accumulate into a bulk, and each bulk becomes one `PUT` to the object store. Writes are pipelined, so several bulks can be in flight, but acknowledgements are delivered in submission order. A record is acknowledged only when its bulk and every bulk before it are stored.
+Incoming records accumulate into a bulk, and each bulk becomes one WAL write: an object on an object WAL, a device write on a disk WAL. An object WAL keeps several bulks in flight and a disk WAL one at a time, and either way a record is acknowledged only when its bulk and every bulk before it are stored.
 
-Group commit is what makes this affordable. One write of a few hundred kilobytes contains every record that arrived while the previous write was in flight, so per-record cost drops as concurrency rises. A single append on an idle stream pays one round trip, tens of milliseconds on S3, single digits on S3 Express.
+Group commit is what makes this affordable. One write of a few hundred kilobytes contains every record that arrived while the previous write was in flight, so per-record cost drops as concurrency rises.
 
-Records are framed with a checksum, and the WAL is fenced by a reservation object, so a node whose WAL was taken over cannot acknowledge another write. Fencing, the layout, and what it survives are on the [Write-ahead log](/docs/design/wal) page.
+Records are framed with a checksum, and every WAL has a single writer. Fencing, the layout, latency, and what each kind survives are on the [Write-ahead log](/docs/design/wal) page.
 
 If a WAL write fails, the append fails and the node releases the stream and drops its cached producer state. The retry reopens the stream at the next epoch and reloads the producers from what was persisted, so a failed append is never half applied.
 
@@ -55,7 +55,7 @@ If a WAL write fails, the append fails and the node releases the stream and drop
 The WAL is a staging area, not the long-term layout. A background upload task drains sealed log cache blocks into read-optimized objects and commits them through the metadata log.
 
 <div class="pico-diagram">
-<svg viewBox="0 30 720 260" width="720" role="img" aria-label="Sealed cache blocks are written as stream-set or stream objects, committed through the metadata log, and the covered WAL objects are deleted.">
+<svg viewBox="0 30 720 260" width="720" role="img" aria-label="Sealed cache blocks are written as stream-set or stream objects, committed through the metadata log, and the WAL is trimmed below them.">
   <defs>
     <marker id="arrw2" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0.5 L7.5 4 L0 7.5 Z" class="arrow"/>
@@ -71,8 +71,8 @@ The WAL is a staging area, not the long-term layout. A background upload task dr
   <text x="560" y="106" text-anchor="middle" class="label">commit</text>
   <text x="560" y="124" text-anchor="middle" class="sub">one metadata command</text>
   <rect x="470" y="210" width="180" height="60" class="box"/>
-  <text x="560" y="236" text-anchor="middle" class="label">WAL objects</text>
-  <text x="560" y="254" text-anchor="middle" class="sub">covered prefix deleted</text>
+  <text x="560" y="236" text-anchor="middle" class="label">WAL</text>
+  <text x="560" y="254" text-anchor="middle" class="sub">covered prefix trimmed</text>
   <path d="M170 110 L212 110" class="edge" marker-end="url(#arrw2)"/>
   <path d="M420 110 L462 110" class="edge" marker-end="url(#arrw2)"/>
   <path d="M560 140 L560 202" class="edge" marker-end="url(#arrw2)"/>
@@ -83,8 +83,10 @@ The WAL is a staging area, not the long-term layout. A background upload task dr
 
 A block holding records from many streams becomes a stream-set object, with large per-stream runs split out into their own stream objects. Object ids are reserved through the metadata log before the upload, so a crashed upload leaves only an unreferenced id that expires. The commit itself is a single command that registers the objects, advances the end offset of every stream involved, and does so atomically. Readers either see none of the commit or all of it.
 
-Once the commit is applied, the WAL objects it covers hold no unique data and are deleted. The WAL stays short, which bounds recovery time.
+Once the commit is applied, the WAL is trimmed below it: covered objects are deleted, or ring space on the disk is freed. The WAL stays short, which bounds recovery time.
 
 ## Recovery
 
-A restarting node recovers its own WAL, and the lease holder recovers a dead node's WAL during [failover](/docs/design/failover). Either way the records past the last committed offset are replayed and uploaded before the streams move on. Acknowledged records are recovered because acknowledgement required the WAL write to complete. Records that were in flight but never acknowledged may be absent, which is the standard contract: an append without an acknowledgement was never promised. Details per backend are in [Write-ahead log](/docs/design/wal#recovery).
+- **Who.** A restarting node recovers its own WAL, and the lease holder recovers a dead node's object WAL during [failover](/docs/design/failover).
+- **What.** The records past the last committed offset are replayed and uploaded before the streams move on, see [Write-ahead log](/docs/design/wal#recovery).
+- **Guarantee.** Acknowledged records are recovered, because acknowledgement required the WAL write to complete. Records in flight but never acknowledged may be absent: an append without an acknowledgement was never promised.

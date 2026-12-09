@@ -254,33 +254,21 @@ async fn append_with_retries(
     producer: &ProducerRef<'_>,
     config: &ProducerConfig,
 ) -> Result<u64> {
-    let mut attempt = 0;
-    loop {
-        match client
-            .append_as(name, config.partition, records, producer)
-            .await
-        {
-            Ok(ack) => {
-                if ack.duplicate {
-                    let next: u64 = ack.ack.next.parse().unwrap_or_default();
-                    return Ok(next.saturating_sub(records.len() as u64));
-                }
-                return ack
-                    .ack
-                    .start
-                    .parse()
-                    .map_err(|_| stopped("server returned a non-numeric start"));
-            }
-            Err(e) => {
-                let out_of_order = e.code == picomq_protocol::pico::E_SEQUENCE_GAP;
-                match config.retry.delay(attempt) {
-                    Some(delay) if out_of_order || e.retryable() => tokio::time::sleep(delay).await,
-                    _ => return Err(e),
-                }
-                attempt += 1;
-            }
-        }
+    let ack = config
+        .retry
+        .run_if(
+            |e| e.code == picomq_protocol::pico::E_SEQUENCE_GAP || e.retryable(),
+            || client.append_as(name, config.partition, records, producer),
+        )
+        .await?;
+    if ack.duplicate {
+        let next: u64 = ack.ack.next.parse().unwrap_or_default();
+        return Ok(next.saturating_sub(records.len() as u64));
     }
+    ack.ack
+        .start
+        .parse()
+        .map_err(|_| stopped("server returned a non-numeric start"))
 }
 
 fn stopped(message: &str) -> ClientError {

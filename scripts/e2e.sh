@@ -14,9 +14,13 @@
 #             ownership redirects, groups across nodes, Rust, TypeScript and Go cluster suites
 #             console e2e with sign in and partition moves
 #             Kafka partitions across nodes, admin APIs, failover of a killed node
-#   chaos     two nodes under faults: paused nodes, a paused leader, a paused
-#             Postgres and a clean stop lose no acknowledged write and fence
-#             no healthy node
+#   chaos     two nodes under faults: paused and killed nodes, a paused leader,
+#             a paused Postgres, a whole cluster killed and a clean stop lose
+#             no acknowledged write and fence no healthy node
+#   disk      the chaos scenario with a disk WAL on both nodes, which adds
+#             the release of a fenced node, and the console's Release action
+#   upgrade   two nodes on the last release write, one is killed and one is
+#             stopped, and both start on this build with every record intact
 #   ds        two nodes, Durable Streams HTTP + Kafka, auth off
 #             Go Durable Streams live and cluster suites
 #   tls       two nodes, Pico HTTPS + Kafka SASL_SSL, auth required
@@ -27,7 +31,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCENARIOS=("$@")
 if [ ${#SCENARIOS[@]} -eq 0 ]; then
-  SCENARIOS=(single cluster chaos ds tls)
+  SCENARIOS=(single cluster chaos disk upgrade ds tls)
 fi
 
 NODE1="http://127.0.0.1:4437"
@@ -38,13 +42,15 @@ KAFKA="127.0.0.1:9092"
 KAFKA2="127.0.0.1:9093"
 
 export PICO_IMAGE="${PICO_IMAGE:-picomq-e2e:local}"
+PICO_RELEASED_IMAGE="${PICO_RELEASED_IMAGE:-ghcr.io/picomq/picomq:0.1.3}"
 
 log() { printf '\n\033[1;34m==> %s\033[0m\n' "$*"; }
 
 compose_files() {
   case "$1" in
     single) echo "-f $ROOT/harness/aio/compose.yml" ;;
-    cluster | chaos | ds) echo "-f $ROOT/harness/aio/compose.cluster.yml" ;;
+    cluster | chaos | upgrade | ds) echo "-f $ROOT/harness/aio/compose.cluster.yml" ;;
+    disk) echo "-f $ROOT/harness/aio/compose.cluster.yml -f $ROOT/harness/aio/compose.disk.yml" ;;
     tls) echo "-f $ROOT/harness/aio/compose.cluster.yml -f $ROOT/harness/aio/compose.tls.yml" ;;
     *) echo "unknown scenario: $1" >&2; exit 2 ;;
   esac
@@ -53,6 +59,19 @@ compose_files() {
 compose() {
   # shellcheck disable=SC2046
   docker compose $(compose_files "$1") "${@:2}"
+}
+
+pull_released() {
+  if [ "$1" = upgrade ]; then
+    docker pull --quiet "$PICO_RELEASED_IMAGE" >/dev/null
+  fi
+}
+
+first_image() {
+  case "$1" in
+    upgrade) echo "$PICO_RELEASED_IMAGE" ;;
+    *) echo "$PICO_IMAGE" ;;
+  esac
 }
 
 wait_ready() {
@@ -95,7 +114,7 @@ typescript_suite() {
 console_suite() {
   log "$1: console e2e"
   (cd "$ROOT/client/typescript" && npm ci --no-audit --no-fund && npm run build) &&
-    (cd "$ROOT/console/e2e" && npm ci --no-audit --no-fund && npx playwright install chromium && npm run live)
+    (cd "$ROOT/console/e2e" && npm ci --no-audit --no-fund && npx playwright install chromium && npm run live -- "${@:2}")
 }
 
 go_suite() {
@@ -134,14 +153,97 @@ run_cluster() {
     rust_cluster_suite cluster
 }
 
-run_chaos() {
+chaos_on() {
   export PICO_PROTOCOL=pico PICO_AUTH=required
-  export PICO_ENDPOINT="$NODE1" PICO_KAFKA="$KAFKA" PICO_KAFKA_2="$KAFKA2" PICO_ADMIN_2="$ADMIN2"
-  export PICO_COMPOSE="docker compose $(compose_files chaos)"
+  export PICO_ENDPOINT="$NODE1" PICO_KAFKA="$KAFKA,$KAFKA2" PICO_ADMINS="$ADMIN1,$ADMIN2"
+  export PICO_FAULTS="$ROOT/scripts/faults.sh" PICO_COMPOSE="docker compose $(compose_files "$1")"
 
   wait_ready "$ADMIN1" &&
     wait_ready "$ADMIN2" &&
-    rust_chaos_suite chaos
+    rust_chaos_suite "$1"
+}
+
+run_chaos() { chaos_on chaos; }
+
+run_disk() { chaos_on disk && console_suite disk release.spec.ts; }
+
+UPGRADE_STREAMS=(/upgrade/a /upgrade/b /upgrade/c /upgrade/d)
+
+pico_from() {
+  docker run --rm --interactive --network host --env PICO_TOKEN "$1" --endpoint "$NODE1" "${@:2}"
+}
+
+numbered() {
+  seq "$1" "$2" | sed "s|^|$3-|"
+}
+
+upgrade_append() {
+  local stream
+  for stream in "${UPGRADE_STREAMS[@]}"; do
+    numbered "$2" "$3" "$4" | pico_from "$1" append "$stream" >/dev/null || return 1
+  done
+}
+
+upgrade_check() {
+  local stream
+  for stream in "${UPGRADE_STREAMS[@]}"; do
+    if ! diff <(pico_from "$PICO_IMAGE" read "$stream" | cut -f2) <(cat "$@"); then
+      echo "$stream does not hold what was acknowledged" >&2
+      return 1
+    fi
+  done
+}
+
+upgrade_nodes_registered() {
+  curl -sf -H "Authorization: Bearer $PICO_TOKEN" "$ADMIN1/admin/nodes" | python3 -c '
+import json, sys
+nodes = json.load(sys.stdin)["items"]
+live = [node for node in nodes if not node["fenced"] and node["timeoutMs"] > 0 and node["walKind"] == "object"]
+sys.exit(0 if len(live) == 2 else "nodes after the upgrade: %s" % nodes)'
+}
+
+run_upgrade() {
+  export PICO_TOKEN="${PICO_AUTH_BOOTSTRAP_TOKEN:-ZGV2L3Jvb3Q.BwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSY}"
+  local written status
+  written="$(mktemp -d)" || return 1
+
+  upgrade_into "$written"
+  status=$?
+
+  rm -rf "${written:?}"
+  return "$status"
+}
+
+upgrade_into() {
+  local written="$1" stream wide
+
+  wait_ready "$ADMIN1" && wait_ready "$ADMIN2" || return 1
+
+  log "upgrade: writing on $PICO_RELEASED_IMAGE"
+  for stream in "${UPGRADE_STREAMS[@]}"; do
+    pico_from "$PICO_RELEASED_IMAGE" create "$stream" --content-type text/plain || return 1
+  done
+  pico_from "$PICO_RELEASED_IMAGE" create /upgrade/wide --partitions 4 --retention-ms 86400000 || return 1
+  upgrade_append "$PICO_RELEASED_IMAGE" 1 300 before || return 1
+  numbered 1 300 before >"$written/before"
+
+  log "upgrade: killing node 2 and stopping node 1"
+  compose upgrade kill --signal KILL pico2 || return 1
+  compose upgrade stop pico1 || return 1
+
+  log "upgrade: starting $PICO_IMAGE"
+  compose upgrade up --detach --force-recreate --no-deps --no-build pico1 pico2 || return 1
+  wait_ready "$ADMIN1" && wait_ready "$ADMIN2" || return 1
+
+  wide="$(pico_from "$PICO_IMAGE" describe /upgrade/wide)" || return 1
+
+  upgrade_nodes_registered &&
+    upgrade_check "$written/before" &&
+    grep -q "^partitions=4$" <<<"$wide" &&
+    grep -q "^retention.ms=86400000$" <<<"$wide" &&
+    upgrade_append "$PICO_IMAGE" 1 100 after &&
+    numbered 1 100 after >"$written/after" &&
+    upgrade_check "$written/before" "$written/after"
 }
 
 run_tls() {
@@ -192,7 +294,7 @@ run() {
 
   case "$scenario" in
     single) export PICO_PROTOCOL=pico PICO_AUTH=off ;;
-    cluster | chaos) export PICO_PROTOCOL=pico PICO_AUTH=required PICO_HEARTBEAT_INTERVAL_SEC=1 PICO_NODE_TIMEOUT_SEC=5 ;;
+    cluster | chaos | disk | upgrade) export PICO_PROTOCOL=pico PICO_AUTH=required PICO_HEARTBEAT_INTERVAL_SEC=1 PICO_NODE_TIMEOUT_SEC=5 ;;
     ds) export PICO_PROTOCOL=ds PICO_AUTH=off ;;
     tls)
       export PICO_PROTOCOL=pico PICO_AUTH=required
@@ -203,7 +305,9 @@ run() {
 
   log "$scenario: starting stack"
   compose "$scenario" down --volumes --remove-orphans >/dev/null 2>&1 || true
-  compose "$scenario" up --detach --force-recreate --remove-orphans || status=$?
+  pull_released "$scenario" &&
+    PICO_IMAGE="$(first_image "$scenario")" compose "$scenario" up --detach --force-recreate --remove-orphans --no-build ||
+    status=$?
 
   if [ "$status" -eq 0 ]; then
     "run_$scenario" || status=$?
@@ -220,7 +324,7 @@ run() {
       rm -rf "${PICO_CERTS:?}"
     fi
   fi
-  unset PICO_CERTS PICO_CA_CERTIFICATE PICO_ADMIN
+  unset PICO_CERTS PICO_CA_CERTIFICATE PICO_ADMIN PICO_ADMINS PICO_KAFKA PICO_KAFKA_2 PICO_FAULTS PICO_COMPOSE PICO_TOKEN
   return "$status"
 }
 

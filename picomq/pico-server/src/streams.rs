@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -21,6 +22,7 @@ pub struct Streams {
     open: Mutex<HashMap<u64, Arc<dyn Stream>>>,
     epochs: Mutex<HashMap<u64, u64>>,
     open_lock: tokio::sync::Mutex<()>,
+    stopping: AtomicBool,
 }
 
 impl Streams {
@@ -36,6 +38,7 @@ impl Streams {
             open: Mutex::new(HashMap::new()),
             epochs: Mutex::new(HashMap::new()),
             open_lock: tokio::sync::Mutex::new(()),
+            stopping: AtomicBool::new(false),
         }
     }
 
@@ -72,6 +75,7 @@ impl Streams {
             return Ok(existing);
         }
 
+        self.check_running()?;
         self.await_transfer_settled(stream_id).await?;
         let epoch = self.next_epoch(stream_id);
         let opened = self
@@ -114,25 +118,37 @@ impl Streams {
         let stream = match held {
             Some(stream) => stream,
             None => {
-                let options = OpenStreamOptions {
-                    epoch: self.next_epoch(stream_id),
-                    ..Default::default()
-                };
-                match self.client.open_stream(stream_id, options).await {
-                    Ok(stream) => stream,
-                    Err(error) => {
-                        self.epochs.lock().unwrap().remove(&stream_id);
-                        return match self.open_error(stream_id, error) {
-                            error if error.kind == ErrorKind::NotFound => Ok(()),
-                            error => Err(error),
-                        };
+                let _open = self.open_lock.lock().await;
+                if let Some(stream) = self.open.lock().unwrap().remove(&stream_id) {
+                    stream
+                } else {
+                    self.check_running()?;
+                    let options = OpenStreamOptions {
+                        epoch: self.next_epoch(stream_id),
+                        ..Default::default()
+                    };
+                    match self.client.open_stream(stream_id, options).await {
+                        Ok(stream) => stream,
+                        Err(error) => {
+                            self.epochs.lock().unwrap().remove(&stream_id);
+                            return match self.open_error(stream_id, error) {
+                                error if error.kind == ErrorKind::NotFound => Ok(()),
+                                error => Err(error),
+                            };
+                        }
                     }
                 }
             }
         };
 
         if let Err(error) = stream.destroy().await {
-            self.hold(stream);
+            let _open = self.open_lock.lock().await;
+            if self.stopping.load(Ordering::SeqCst) {
+                drop(_open);
+                let _ = stream.close().await;
+            } else {
+                self.hold(stream);
+            }
             return Err(error.into());
         }
 
@@ -141,6 +157,11 @@ impl Streams {
     }
 
     pub async fn shutdown(&self) {
+        {
+            let _open = self.open_lock.lock().await;
+            self.stopping.store(true, Ordering::SeqCst);
+        }
+
         let snapshot: Vec<Arc<dyn Stream>> = self.open.lock().unwrap().values().cloned().collect();
         let mut streams = snapshot.into_iter();
         let mut inflight = tokio::task::JoinSet::new();
@@ -225,6 +246,19 @@ impl Streams {
 
     pub fn held(&self, stream_id: u64) -> Option<Arc<dyn Stream>> {
         self.open.lock().unwrap().get(&stream_id).cloned()
+    }
+
+    fn check_running(&self) -> Result<(), ServiceError> {
+        if self.stopping.load(Ordering::SeqCst) {
+            return Err(ServiceError::with_message(
+                ErrorKind::Unavailable,
+                None,
+                false,
+                "this node is stopping and opens no stream",
+            ));
+        }
+
+        Ok(())
     }
 
     fn hold(&self, stream: Arc<dyn Stream>) {

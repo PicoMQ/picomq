@@ -29,10 +29,7 @@ async fn start(protocol: Protocol, dir: &std::path::Path) -> Server {
         wal_uri: Some(format!("2@file://{}", dir.join("wal").display())),
         // Short long-poll so a tail against an idle stream returns promptly.
         long_poll_timeout: Duration::from_secs(1),
-        engine: s3stream::Config {
-            wal_upload_interval_ms: 200,
-            ..Default::default()
-        },
+        wal_upload_interval: Some(Duration::from_millis(200)),
         ..Default::default()
     })
     .await

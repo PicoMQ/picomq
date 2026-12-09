@@ -2,21 +2,24 @@
 
 pub mod auth;
 mod codec;
+mod confirmation;
 pub mod error;
 pub mod failover;
 pub mod group;
-mod leadership;
 pub mod log;
 pub mod node;
 pub mod overview;
 pub mod ownership;
-pub mod page;
 pub mod partition;
 pub mod producers;
 pub mod record;
+mod release;
 pub mod retention;
 pub mod service;
 pub mod streams;
+mod takeover;
+#[cfg(feature = "testing")]
+pub mod testing;
 mod timestamps;
 pub mod topic;
 pub mod topics;
@@ -36,12 +39,12 @@ pub use group::{
 pub use log::Log;
 pub use node::{NodeConfig, PicoNode};
 pub use ownership::{MetadataOwnershipService, OwnershipService};
-pub use page::Page;
 pub use partition::Partition;
 pub use producers::ProducerDecision;
 pub use record::{LogRecord, StreamRecord};
+pub use release::{Released, release_through_metadata};
 pub use retention::Retention;
-pub use service::S3StreamService;
+pub use service::LogService;
 pub use streams::Streams;
 pub use topic::{ClosedBy, Topic, TopicId, TopicName};
 pub use topics::{Topics, partition_log};

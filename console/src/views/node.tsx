@@ -5,8 +5,9 @@ import { useState } from 'preact/hooks'
 
 import * as metrics from '../api/metrics'
 import { REFRESH_MS } from '../api/query'
-import { node, updateNode, type ClusterNode } from '../api/nodes'
+import { node, releaseNode, updateNode, type ClusterNode } from '../api/nodes'
 import { Button } from '../components/button'
+import { Confirm } from '../components/confirm'
 import { Input, numberOf } from '../components/control'
 import { Details } from '../components/details'
 import { Dialog } from '../components/dialog'
@@ -81,8 +82,10 @@ const METRICS: Metric[] = [
 export default function NodeView() {
   const { params } = useRoute()
   const id = Number(params.id)
+  const client = useQueryClient()
   const detail = useQuery({ ...node(id), refetchInterval: REFRESH_MS })
   const [editing, setEditing] = useState(false)
+  const [releasing, setReleasing] = useState(false)
   const trail = [{ label: 'Nodes', href: '/nodes' }, { label: `node ${id}` }]
 
   if (!detail.data) {
@@ -94,6 +97,11 @@ export default function NodeView() {
   }
 
   const shown = detail.data
+  const releasable = shown.fenced && shown.walKind === 'disk'
+  const release = async () => {
+    await releaseNode(shown.nodeId)
+    await client.invalidateQueries({ queryKey: ['nodes'] })
+  }
 
   return (
     <View trail={trail}>
@@ -101,7 +109,16 @@ export default function NodeView() {
         title={`node ${shown.nodeId}`}
         icon={Server}
         tags={status(shown)}
-        actions={<Button onClick={() => setEditing(true)}>Edit slots</Button>}
+        actions={
+          <>
+            {releasable && (
+              <Button kind="danger" onClick={() => setReleasing(true)}>
+                Release
+              </Button>
+            )}
+            <Button onClick={() => setEditing(true)}>Edit slots</Button>
+          </>
+        }
       />
       <Details
         items={[
@@ -109,6 +126,8 @@ export default function NodeView() {
           { label: 'Closed logs', value: format.count(shown.placedCount) },
           { label: 'Slots', value: format.count(shown.slots) },
           { label: 'Epoch', value: shown.nodeEpoch },
+          { label: 'WAL', value: shown.walKind === 'disk' ? 'disk' : 'object storage' },
+          { label: 'Node timeout', value: format.duration(shown.timeoutMs) },
           { label: 'Address', value: shown.advertisedAddress ?? 'none', wide: true },
         ]}
       />
@@ -116,6 +135,18 @@ export default function NodeView() {
       <Dialog title="Edit slots" open={editing} onClose={() => setEditing(false)}>
         <Slots clusterNode={shown} onDone={() => setEditing(false)} />
       </Dialog>
+      <Confirm
+        title="Release node"
+        name={`node ${shown.nodeId}`}
+        action="Release node"
+        open={releasing}
+        onClose={() => setReleasing(false)}
+        onConfirm={release}
+      >
+        This ends node {shown.nodeId}'s ownership of its {format.count(shown.openingCount)} open logs. They continue on
+        other nodes from what object storage holds. Writes this node acknowledged and had not uploaded are lost. It is
+        refused until the node was fenced for its node timeout.
+      </Confirm>
     </View>
   )
 }

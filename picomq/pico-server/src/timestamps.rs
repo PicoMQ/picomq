@@ -5,13 +5,13 @@ use picomq_metadata::ObjectSpan;
 use crate::error::ServiceError;
 use crate::log::Log;
 use crate::record::{self, StreamRecord};
-use crate::service::S3StreamService;
+use crate::service::LogService;
 use crate::types::StreamBatch;
 
 const READ_BYTES: usize = 4 * 1024 * 1024;
 const PROBE_BYTES: usize = 1;
 
-impl S3StreamService {
+impl LogService {
     pub async fn record_at_or_after(
         &self,
         log: &Log,

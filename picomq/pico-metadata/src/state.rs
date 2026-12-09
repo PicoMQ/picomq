@@ -2,6 +2,7 @@
 //! indexes that make every query O(what it touches).
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use bytes::Bytes;
 use imbl::OrdMap;
@@ -52,6 +53,7 @@ pub struct NodeRow {
     /// protocol name (e.g. `"kafka"`).
     pub protocol_addresses: BTreeMap<String, String>,
     pub wal: String,
+    pub timeout: Duration,
     pub heartbeats: u64,
     pub fenced: bool,
 }
@@ -171,10 +173,6 @@ impl MetadataState {
 
     pub fn nodes(&self) -> &OrdMap<i32, NodeRow> {
         &self.nodes
-    }
-
-    pub fn opening_by_node(&self) -> &OrdMap<(i32, u64), ()> {
-        &self.opening_by_node
     }
 
     pub fn streams_by_node(&self) -> &OrdMap<i32, u64> {

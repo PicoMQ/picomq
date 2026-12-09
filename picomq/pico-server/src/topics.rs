@@ -12,17 +12,17 @@ use tokio::sync::RwLock;
 
 use crate::error::{ErrorKind, ServiceError};
 use crate::log::Log;
-use crate::page::{self, Page};
 use crate::partition::Partition;
 use crate::producers::ProducerDecision;
 use crate::record::{LogRecord, StreamRecord};
-use crate::service::S3StreamService;
+use crate::service::LogService;
 use crate::topic::{ClosedBy, Topic, TopicId, TopicName, deadline_of};
 use crate::types::{
     AppendBatchResult, AppendCommand, AppendResult, BatchReadResult, CloseResult, CreateCommand,
     CreateResult, LogOffsets, MAX_NEW_PARTITIONS, OffsetToken, ReadResult, StreamWatermarks,
     SubmittedBatchAppend, TopicMeta, UpdateTopicCommand,
 };
+use picomq_common::page::{self, Page};
 
 const MAX_WRITE_ATTEMPTS: usize = 16;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -30,18 +30,14 @@ const TOPIC_PREFIX: &str = "topic/";
 const TOPIC_ID_PREFIX: &str = "topic-id/";
 
 pub struct Topics {
-    service: Arc<S3StreamService>,
+    service: Arc<LogService>,
     kv: MetadataKvClient,
     views: Arc<ViewPublisher>,
     locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
 }
 
 impl Topics {
-    pub fn new(
-        service: Arc<S3StreamService>,
-        kv: MetadataKvClient,
-        views: Arc<ViewPublisher>,
-    ) -> Self {
+    pub fn new(service: Arc<LogService>, kv: MetadataKvClient, views: Arc<ViewPublisher>) -> Self {
         Self {
             service,
             kv,
@@ -355,6 +351,9 @@ impl Topics {
                 }
                 _ => topic,
             };
+            if matches!(decision, ProducerDecision::Duplicate { .. }) {
+                append.confirm().await?;
+            }
             return producer_reject(&topic, next, decision, &command);
         }
         if topic.closed {
@@ -449,7 +448,7 @@ impl Topics {
         &self,
         submitted: SubmittedBatchAppend,
     ) -> Result<AppendBatchResult, ServiceError> {
-        let written = (!submitted.duplicate).then(|| {
+        let written = submitted.first_copy.is_none().then(|| {
             submitted
                 .batches
                 .iter()
@@ -594,7 +593,7 @@ impl Topics {
 
         tokio::spawn(async move {
             let mut cursor: Option<String> = None;
-            while let Some(leading) = crate::leadership::tick(&mut leadership, tick).await {
+            while let Some(leading) = picomq_common::watch::tick(&mut leadership, tick).await {
                 if !leading {
                     continue;
                 }

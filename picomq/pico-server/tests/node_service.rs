@@ -5,11 +5,13 @@ use std::time::Duration;
 use bytes::Bytes;
 use picomq_metadata::sink::Proposed;
 use picomq_metadata::{
-    CommandSink, LocalSink, MetadataCommand, MetadataError, MetadataState, ViewPublisher, apply,
+    CommandSink, LocalSink, MetadataCommand, MetadataError, MetadataState, Proposer, ViewPublisher,
+    apply,
 };
 use picomq_server::ownership::OwnershipService as _;
 use picomq_server::record::encode_batch;
-use picomq_server::wal::ObjectWal;
+use picomq_server::testing::{Disks, location};
+use picomq_server::wal::{DiskWal, ObjectWal};
 use picomq_server::{
     AppendBatchResult, AppendCommand, CreateCommand, ErrorKind, Log, LogRecord, MAX_NEW_PARTITIONS,
     NodeConfig, OffsetToken, PicoNode, Retention, ServiceError, Topic, Topics, partition_log,
@@ -21,14 +23,14 @@ async fn start_node(
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
 ) -> PicoNode {
-    start_engine(node_id, sink, views, s3stream::Config::default()).await
+    start_with(node_id, sink, views, NodeConfig::default()).await
 }
 
-async fn start_engine(
+async fn start_with(
     node_id: i32,
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
-    engine: s3stream::Config,
+    base: NodeConfig,
 ) -> PicoNode {
     let object_storage: Arc<dyn ObjectStorageTrait> =
         Arc::new(MemoryObjectStorage::new((node_id * 2) as i16));
@@ -39,8 +41,7 @@ async fn start_engine(
         node_epoch: 1,
         http_address: format!("http://127.0.0.1:{}", 4000 + node_id),
         heartbeat_interval: Duration::from_millis(100),
-        engine,
-        ..Default::default()
+        ..base
     };
     let wal = ObjectWal::new(&config.cluster_id, &config.engine.wal_config, wal_storage);
     PicoNode::start(config, sink, views, object_storage, Arc::new(wal))
@@ -250,7 +251,7 @@ async fn list_and_match_seq_via_topics() {
         topics.create(create(name, "text/plain")).await.unwrap();
     }
 
-    let names = |page: &picomq_server::Page<String, picomq_server::Topic>| -> Vec<String> {
+    let names = |page: &picomq_common::page::Page<String, picomq_server::Topic>| -> Vec<String> {
         page.items
             .iter()
             .map(|(_, topic)| topic.name.spelling().to_owned())
@@ -700,7 +701,7 @@ async fn transfer_moves_partition_to_target_node() {
 
 #[tokio::test]
 async fn stale_transfer_completes_when_source_restarts() {
-    use picomq_metadata::{MetadataCommand, Proposer};
+    use picomq_metadata::{MetadataCommand, Proposer, Registration};
 
     let (sink, views) = LocalSink::new();
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
@@ -716,14 +717,13 @@ async fn stale_transfer_completes_when_source_restarts() {
     )
     .await;
 
-    sink.propose(MetadataCommand::RegisterNode {
-        wal: String::new(),
+    sink.propose(MetadataCommand::RegisterNode(Registration {
         node_id: 1,
         node_epoch: 1,
         http_address: "http://127.0.0.1:4001".into(),
-        protocol_addresses: Default::default(),
         slots: 1,
-    })
+        ..Default::default()
+    }))
     .await
     .unwrap();
     sink.propose(MetadataCommand::CreateStream {
@@ -1648,11 +1648,14 @@ async fn a_fenced_node_notices() {
 #[tokio::test]
 async fn delete_records_waits_for_the_upload() {
     let (sink, views) = LocalSink::new();
-    let engine = s3stream::Config {
-        wal_upload_interval_ms: 100,
+    let config = NodeConfig {
+        engine: s3stream::Config {
+            wal_upload_interval_ms: 100,
+            ..Default::default()
+        },
         ..Default::default()
     };
-    let node = start_engine(1, Arc::new(sink), views, engine).await;
+    let node = start_with(1, Arc::new(sink), views, config).await;
     let topics = node.topics();
 
     topics
@@ -2054,6 +2057,32 @@ async fn a_failed_append_reopens_the_stream_at_a_new_epoch() {
     node.close().await;
 }
 
+#[tokio::test]
+async fn a_node_that_is_stopping_opens_no_stream() {
+    let node = local_node().await;
+    let topics = node.topics();
+    topics
+        .create(create("/stopping", "text/plain"))
+        .await
+        .unwrap();
+    topics
+        .append("/stopping", 0, append(&[b"kept"], "text/plain"))
+        .await
+        .unwrap();
+    let topic = topics.get("/stopping").await.unwrap().unwrap();
+
+    node.service().shutdown().await;
+    let late = topics
+        .append("/stopping", 0, append(&[b"late"], "text/plain"))
+        .await
+        .unwrap_err();
+
+    assert_eq!(late.kind, ErrorKind::Unavailable);
+    assert_eq!(placements(&node, &topic)[0].1, StreamState::Closed);
+
+    node.close().await;
+}
+
 /// A node WAL that can be told to fail its next append before writing it.
 struct Faulty {
     wal: picomq_server::wal::ObjectWal,
@@ -2066,13 +2095,20 @@ impl picomq_server::wal::Wal for Faulty {
         self.wal.location()
     }
 
+    async fn formatted(&self, node: Proposer) -> Result<bool, s3stream::Error> {
+        self.wal.formatted(node).await
+    }
+
+    async fn format(&self, node: Proposer) -> Result<(), s3stream::Error> {
+        self.wal.format(node).await
+    }
+
     async fn open(
         &self,
-        node_id: i32,
-        epoch: i64,
+        node: Proposer,
     ) -> Result<Arc<dyn s3stream::WriteAheadLogTrait>, s3stream::Error> {
         Ok(Arc::new(FaultyLog {
-            log: self.wal.open(node_id, epoch).await?,
+            log: self.wal.open(node).await?,
             fail: self.fail.clone(),
         }))
     }
@@ -2332,11 +2368,14 @@ fn timed_batch(timestamp_ms: i64, values: &[&[u8]]) -> Vec<u8> {
 #[tokio::test]
 async fn timestamp_lookups_skip_records_trimmed_inside_a_batch() {
     let (sink, views) = LocalSink::new();
-    let engine = s3stream::Config {
-        wal_upload_interval_ms: 100,
+    let config = NodeConfig {
+        engine: s3stream::Config {
+            wal_upload_interval_ms: 100,
+            ..Default::default()
+        },
         ..Default::default()
     };
-    let node = start_engine(1, Arc::new(sink), views, engine).await;
+    let node = start_with(1, Arc::new(sink), views, config).await;
     let topics = node.topics();
     topics
         .create(create("/topics/timed", "application/octet-stream"))
@@ -2463,11 +2502,14 @@ async fn the_max_timestamp_is_found_before_a_later_older_batch() {
 
 async fn uploading_node() -> PicoNode {
     let (sink, views) = LocalSink::new();
-    let engine = s3stream::Config {
-        wal_upload_interval_ms: 100,
+    let config = NodeConfig {
+        engine: s3stream::Config {
+            wal_upload_interval_ms: 100,
+            ..Default::default()
+        },
         ..Default::default()
     };
-    start_engine(1, Arc::new(sink), views, engine).await
+    start_with(1, Arc::new(sink), views, config).await
 }
 
 async fn append_object(node: &PicoNode, name: &str, value: &[u8], objects: usize) -> u64 {
@@ -3076,4 +3118,594 @@ async fn a_former_owners_late_stream_seq_is_rejected() {
 
     node1.close().await;
     node2.close().await;
+}
+
+const NODE_TIMEOUT: Duration = Duration::from_millis(500);
+
+struct DiskNodes {
+    sink: Arc<dyn CommandSink>,
+    views: Arc<ViewPublisher>,
+    storage: Arc<dyn ObjectStorageTrait>,
+    disks: Disks,
+}
+
+impl DiskNodes {
+    fn new() -> Self {
+        let (sink, views) = LocalSink::new();
+
+        Self::over(Arc::new(sink), views)
+    }
+
+    fn over(sink: Arc<dyn CommandSink>, views: Arc<ViewPublisher>) -> Self {
+        Self {
+            sink,
+            views,
+            storage: Arc::new(MemoryObjectStorage::new(0)),
+            disks: Disks::default(),
+        }
+    }
+
+    fn crash(&self, node_id: i32) {
+        self.disks.host(node_id).exit_process();
+    }
+
+    async fn start(&self, node_id: i32) -> Result<PicoNode, ServiceError> {
+        self.start_on(node_id, &location(node_id)).await
+    }
+
+    async fn start_on(&self, node_id: i32, wal: &str) -> Result<PicoNode, ServiceError> {
+        let config = NodeConfig {
+            node_id,
+            node_epoch: 1,
+            http_address: format!("http://127.0.0.1:{}", 4000 + node_id),
+            heartbeat_interval: Duration::from_millis(100),
+            node_timeout: NODE_TIMEOUT,
+            engine: s3stream::Config {
+                wal_upload_interval_ms: 3_600_000,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let wal = DiskWal::new(&config.cluster_id, wal, self.disks.host(node_id));
+
+        PicoNode::start(
+            config,
+            self.sink.clone(),
+            self.views.clone(),
+            self.storage.clone(),
+            Arc::new(wal),
+        )
+        .await
+    }
+}
+
+async fn create_partitioned(node: &PicoNode, name: &str) {
+    node.topics()
+        .create(CreateCommand {
+            partitions: 4,
+            ..create(name, "text/plain")
+        })
+        .await
+        .unwrap();
+}
+
+async fn appended_on(node: &PicoNode, name: &str) -> Vec<u32> {
+    let topic = node.topics().get(name).await.unwrap().unwrap();
+    let node_id = node.config().node_id;
+
+    let mut partitions = Vec::new();
+    for (index, (owner, _)) in placements(node, &topic).into_iter().enumerate() {
+        if owner != node_id {
+            continue;
+        }
+
+        node.topics()
+            .append(name, index as u32, append(&[b"kept"], "text/plain"))
+            .await
+            .unwrap();
+        partitions.push(index as u32);
+    }
+
+    assert!(
+        !partitions.is_empty(),
+        "no partition placed on node {node_id}"
+    );
+    partitions
+}
+
+async fn fence_itself(node: &PicoNode) {
+    let metadata = node.metadata();
+
+    metadata
+        .fence_node(metadata.node_id(), metadata.node_epoch(), 0)
+        .await
+        .unwrap();
+}
+
+async fn read_from(node: &PicoNode, name: &str, partition: u32) -> Vec<Bytes> {
+    node.topics()
+        .read(name, partition, OffsetToken::beginning(), 1 << 20, 0)
+        .await
+        .unwrap()
+        .records
+        .into_iter()
+        .map(|record| record.record.value.unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_node_restarted_on_its_disk_recovers_its_own_wal() {
+    let nodes = DiskNodes::new();
+    let node1 = nodes.start(1).await.unwrap();
+    let crashed = nodes.start(2).await.unwrap();
+    create_partitioned(&node1, "/restart").await;
+    let partitions = appended_on(&crashed, "/restart").await;
+
+    nodes.crash(2);
+    let restarted = nodes.start(2).await.unwrap();
+
+    for partition in &partitions {
+        assert_eq!(
+            read_from(&restarted, "/restart", *partition).await,
+            ["kept"]
+        );
+    }
+
+    node1.close().await;
+    restarted.close().await;
+}
+
+#[tokio::test]
+async fn a_fenced_node_with_a_disk_wal_keeps_its_streams_until_it_returns() {
+    let nodes = DiskNodes::new();
+    let lease_holder = nodes.start(1).await.unwrap();
+    let fenced = nodes.start(2).await.unwrap();
+    let (_lease, leadership) = tokio::sync::watch::channel(true);
+    let failover = lease_holder.spawn_failover(leadership.clone(), Duration::from_millis(50));
+    let takeover = lease_holder.spawn_takeover(leadership, Duration::from_millis(50));
+    create_partitioned(&lease_holder, "/waits").await;
+    let partitions = appended_on(&fenced, "/waits").await;
+    let topic = lease_holder.topics().get("/waits").await.unwrap().unwrap();
+
+    fence_itself(&fenced).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let waiting = placements(&lease_holder, &topic);
+    nodes.crash(2);
+    let returned = nodes.start(2).await.unwrap();
+
+    for partition in &partitions {
+        assert_eq!(waiting[*partition as usize], (2, StreamState::Opened));
+        assert_eq!(read_from(&returned, "/waits", *partition).await, ["kept"]);
+    }
+
+    failover.abort();
+    takeover.abort();
+    lease_holder.close().await;
+    returned.close().await;
+}
+
+#[tokio::test]
+async fn a_node_does_not_start_beside_a_process_that_holds_its_disk() {
+    let nodes = DiskNodes::new();
+    let running = nodes.start(1).await.unwrap();
+
+    let beside = nodes.start(1).await.err().unwrap();
+
+    assert!(
+        beside.to_string().contains("open in another process"),
+        "{beside}"
+    );
+
+    running.close().await;
+}
+
+#[tokio::test]
+async fn a_node_with_open_streams_does_not_start_on_a_disk_that_is_not_formatted() {
+    let nodes = DiskNodes::new();
+    let node1 = nodes.start(1).await.unwrap();
+    let crashed = nodes.start(2).await.unwrap();
+    create_partitioned(&node1, "/replaced").await;
+    appended_on(&crashed, "/replaced").await;
+
+    let registered = node1.node(2).unwrap().epoch;
+
+    nodes.crash(2);
+    nodes.disks.replace(2);
+    let refused = nodes.start(2).await.err().unwrap();
+
+    assert!(refused.to_string().contains("not formatted"), "{refused}");
+    assert_eq!(node1.node(2).unwrap().epoch, registered);
+
+    node1.close().await;
+}
+
+#[tokio::test]
+async fn a_node_with_open_streams_does_not_start_on_another_wal() {
+    let nodes = DiskNodes::new();
+    let node1 = nodes.start(1).await.unwrap();
+    let crashed = nodes.start(2).await.unwrap();
+    create_partitioned(&node1, "/moved-wal").await;
+    appended_on(&crashed, "/moved-wal").await;
+    let registered = node1.node(2).unwrap().epoch;
+
+    nodes.crash(2);
+    let refused = nodes.start_on(2, &location(9)).await.err().unwrap();
+
+    assert!(
+        refused.to_string().contains("Start it with that WAL"),
+        "{refused}"
+    );
+    assert_eq!(node1.node(2).unwrap().epoch, registered);
+
+    node1.close().await;
+}
+
+#[tokio::test]
+async fn a_node_on_a_replaced_disk_starts_once_it_was_released() {
+    let nodes = DiskNodes::new();
+    let survivor = nodes.start(1).await.unwrap();
+    let lost = nodes.start(2).await.unwrap();
+    let (_lease, leadership) = tokio::sync::watch::channel(true);
+    let failover = survivor.spawn_failover(leadership, Duration::from_millis(50));
+    create_partitioned(&survivor, "/replaced-disk").await;
+    appended_on(&lost, "/replaced-disk").await;
+    fence_itself(&lost).await;
+    nodes.crash(2);
+    nodes.disks.replace(2);
+    let before = nodes.start(2).await.err().unwrap();
+
+    release_when_due(&survivor, 2).await;
+    let after = nodes.start(2).await;
+
+    assert!(before.to_string().contains("not formatted"), "{before}");
+    assert!(after.is_ok());
+
+    failover.abort();
+    after.unwrap().close().await;
+    survivor.close().await;
+}
+
+#[tokio::test]
+async fn a_node_with_no_open_streams_formats_a_disk_that_replaced_its_own() {
+    let nodes = DiskNodes::new();
+    let _crashed = nodes.start(1).await.unwrap();
+
+    nodes.crash(1);
+    nodes.disks.replace(1);
+    let restarted = nodes.start(1).await;
+
+    assert!(restarted.is_ok());
+
+    restarted.unwrap().close().await;
+}
+
+async fn release_when_due(node: &PicoNode, node_id: i32) -> picomq_server::Released {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        match node.release(node_id).await {
+            Ok(released) => return released,
+            Err(refused) => assert!(
+                tokio::time::Instant::now() < deadline,
+                "never released: {refused}"
+            ),
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn append_one(node: &PicoNode, name: &str, partition: u32, value: &[u8]) {
+    node.topics()
+        .append(name, partition, append(&[value], "text/plain"))
+        .await
+        .unwrap();
+}
+
+struct ReleasedNode {
+    nodes: DiskNodes,
+    _lease: tokio::sync::watch::Sender<bool>,
+    failover: tokio::task::JoinHandle<()>,
+    survivor: PicoNode,
+    partition: u32,
+    early: ServiceError,
+    released: picomq_server::Released,
+}
+
+impl ReleasedNode {
+    async fn with_an_uploaded_record_and_a_tail_on_its_disk(name: &str) -> Self {
+        let nodes = DiskNodes::new();
+        let survivor = nodes.start(1).await.unwrap();
+        let lost = nodes.start(2).await.unwrap();
+        let (lease, leadership) = tokio::sync::watch::channel(true);
+        let failover = survivor.spawn_failover(leadership, Duration::from_millis(50));
+        create_partitioned(&survivor, name).await;
+        let topic = survivor.topics().get(name).await.unwrap().unwrap();
+        let partition = placements(&lost, &topic)
+            .iter()
+            .position(|(owner, _)| *owner == 2)
+            .expect("a partition placed on node 2") as u32;
+        let stream_id = stream_ids(&lost, &topic)[partition as usize];
+
+        append_one(&lost, name, partition, b"uploaded").await;
+        lost.service()
+            .release_for_transfer(stream_id)
+            .await
+            .unwrap();
+        append_one(&lost, name, partition, b"tail").await;
+        fence_itself(&lost).await;
+        nodes.crash(2);
+
+        let early = survivor.release(2).await.unwrap_err();
+        let released = release_when_due(&survivor, 2).await;
+        wait_for_view(&survivor.views(), "the released stream to move", |view| {
+            view.state.streams()[&stream_id].node_id == 1
+        })
+        .await;
+
+        Self {
+            nodes,
+            _lease: lease,
+            failover,
+            survivor,
+            partition,
+            early,
+            released,
+        }
+    }
+
+    async fn close(self) {
+        self.failover.abort();
+        self.survivor.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_release_is_refused_until_the_node_was_fenced_for_its_node_timeout() {
+    let released = ReleasedNode::with_an_uploaded_record_and_a_tail_on_its_disk("/early").await;
+
+    assert_eq!(released.early.kind, ErrorKind::Conflict);
+    assert!(
+        released.early.message.contains("may still acknowledge"),
+        "{}",
+        released.early.message
+    );
+
+    released.close().await;
+}
+
+#[tokio::test]
+async fn a_released_nodes_stream_continues_elsewhere_from_what_was_uploaded() {
+    let released = ReleasedNode::with_an_uploaded_record_and_a_tail_on_its_disk("/released").await;
+    let (survivor, partition) = (&released.survivor, released.partition);
+
+    let kept = read_from(survivor, "/released", partition).await;
+    append_one(survivor, "/released", partition, b"after").await;
+    let continued = read_from(survivor, "/released", partition).await;
+
+    assert_eq!(released.released.streams, 1);
+    assert_eq!(kept, ["uploaded"]);
+    assert_eq!(continued, ["uploaded", "after"]);
+
+    released.close().await;
+}
+
+#[tokio::test]
+async fn a_released_node_that_returns_drops_what_was_only_on_its_disk() {
+    let released = ReleasedNode::with_an_uploaded_record_and_a_tail_on_its_disk("/returned").await;
+    let (survivor, partition) = (&released.survivor, released.partition);
+    append_one(survivor, "/returned", partition, b"after").await;
+
+    let returned = released.nodes.start(2).await.unwrap();
+    let read = read_from(survivor, "/returned", partition).await;
+
+    assert_eq!(read, ["uploaded", "after"]);
+
+    returned.close().await;
+    released.close().await;
+}
+
+#[tokio::test]
+async fn a_disk_wal_node_cut_off_from_metadata_pauses_writes_until_a_heartbeat_lands() {
+    let (sink, views) = LocalSink::new();
+    let outage = Arc::new(Outage {
+        sink,
+        down: Default::default(),
+    });
+    let nodes = DiskNodes::over(outage.clone(), views);
+    let node = nodes.start(1).await.unwrap();
+    create_partitioned(&node, "/cut-off").await;
+    append_one(&node, "/cut-off", 0, b"before").await;
+
+    outage.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(NODE_TIMEOUT * 2).await;
+    let paused = node
+        .topics()
+        .append("/cut-off", 0, append(&[b"paused"], "text/plain"))
+        .await
+        .unwrap_err();
+    outage.down.store(false, Ordering::SeqCst);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while node
+        .topics()
+        .append("/cut-off", 0, append(&[b"resumed"], "text/plain"))
+        .await
+        .is_err()
+    {
+        assert!(tokio::time::Instant::now() < deadline, "never resumed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    assert_eq!(paused.kind, ErrorKind::Unavailable);
+    assert!(
+        paused.message.contains("node timeout"),
+        "{}",
+        paused.message
+    );
+    assert_eq!(read_from(&node, "/cut-off", 0).await, ["before", "resumed"]);
+
+    node.close().await;
+}
+
+struct SlowHeartbeats {
+    sink: LocalSink,
+    delay: Duration,
+}
+
+#[async_trait::async_trait]
+impl CommandSink for SlowHeartbeats {
+    async fn propose(&self, command: MetadataCommand) -> Result<Proposed, MetadataError> {
+        if matches!(command, MetadataCommand::Heartbeat { .. }) {
+            tokio::time::sleep(self.delay).await;
+        }
+        self.sink.propose(command).await
+    }
+
+    async fn sync(&self) -> Result<(), MetadataError> {
+        self.sink.sync().await
+    }
+}
+
+#[tokio::test]
+async fn a_disk_wal_node_keeps_acknowledging_when_a_heartbeat_takes_longer_than_its_interval() {
+    let (sink, views) = LocalSink::new();
+    let slow = SlowHeartbeats {
+        sink,
+        delay: Duration::from_millis(120),
+    };
+    let nodes = DiskNodes::over(Arc::new(slow), views);
+    let node = nodes.start(1).await.unwrap();
+    create_partitioned(&node, "/slow-metadata").await;
+
+    let mut refused = Vec::new();
+    for index in 0..15 {
+        let appended = node
+            .topics()
+            .append("/slow-metadata", 0, append(&[b"value"], "text/plain"))
+            .await;
+        if let Err(error) = appended {
+            refused.push((index, error.message));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    assert!(refused.is_empty(), "{refused:?}");
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_node_with_an_object_wal_keeps_acknowledging_through_a_metadata_outage() {
+    let (sink, views) = LocalSink::new();
+    let outage = Arc::new(Outage {
+        sink,
+        down: Default::default(),
+    });
+    let config = NodeConfig {
+        node_timeout: NODE_TIMEOUT,
+        ..Default::default()
+    };
+    let node = start_with(1, outage.clone(), views, config).await;
+    node.topics()
+        .create(create("/object-wal", "text/plain"))
+        .await
+        .unwrap();
+    append_one(&node, "/object-wal", 0, b"before").await;
+
+    outage.down.store(true, Ordering::SeqCst);
+    tokio::time::sleep(NODE_TIMEOUT * 2).await;
+    let during = node
+        .topics()
+        .append("/object-wal", 0, append(&[b"during"], "text/plain"))
+        .await;
+    outage.down.store(false, Ordering::SeqCst);
+
+    assert!(during.is_ok(), "{:?}", during.err());
+
+    node.close().await;
+}
+
+async fn node_with_a_slow_wal() -> Arc<PicoNode> {
+    let (sink, views) = LocalSink::new();
+    let config = NodeConfig {
+        engine: s3stream::Config {
+            wal_config: "0@s3://wal?batchInterval=2000".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    Arc::new(start_with(1, Arc::new(sink), views, config).await)
+}
+
+#[tokio::test]
+async fn an_http_retry_is_acknowledged_only_once_the_first_copy_is_durable() {
+    use picomq_server::types::Producer;
+
+    let node = node_with_a_slow_wal().await;
+    let send = || AppendCommand {
+        producer: Some(Producer::new("p", 0, 0).unwrap()),
+        ..append(&[b"one"], "text/plain")
+    };
+    node.topics()
+        .create(create("/retried", "text/plain"))
+        .await
+        .unwrap();
+    node.topics()
+        .append("/retried", 0, append(&[b"zero"], "text/plain"))
+        .await
+        .unwrap();
+
+    let first = tokio::spawn({
+        let (node, command) = (node.clone(), send());
+        async move { node.topics().append("/retried", 0, command).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let asked = tokio::time::Instant::now();
+    let retry = node.topics().append("/retried", 0, send()).await.unwrap();
+    let waited = asked.elapsed();
+    first.await.unwrap().unwrap();
+
+    assert!(!retry.applied);
+    assert!(
+        waited >= Duration::from_secs(1),
+        "the retry was acknowledged after {waited:?}, while the first copy was still being written"
+    );
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_kafka_retry_is_acknowledged_only_once_the_first_copy_is_durable() {
+    let node = node_with_a_slow_wal().await;
+    let batch = || kafka_batch(Some((42, 0, 0)), &[b"one"]);
+    node.topics()
+        .create(create("/topics/retried", "application/octet-stream"))
+        .await
+        .unwrap();
+    produce(
+        &node.topics(),
+        "/topics/retried",
+        kafka_batch(None, &[b"zero"]),
+    )
+    .await
+    .unwrap();
+
+    let first = tokio::spawn({
+        let (topics, payload) = (node.topics(), batch());
+        async move { produce(&topics, "/topics/retried", payload).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let asked = tokio::time::Instant::now();
+    let retry = produce(&node.topics(), "/topics/retried", batch())
+        .await
+        .unwrap();
+    let waited = asked.elapsed();
+    first.await.unwrap().unwrap();
+
+    assert!(retry.duplicate);
+    assert!(
+        waited >= Duration::from_secs(1),
+        "the retry was acknowledged after {waited:?}, while the first copy was still being written"
+    );
+
+    node.close().await;
 }

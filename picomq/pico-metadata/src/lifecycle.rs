@@ -1,15 +1,15 @@
 //! Leader-gated background maintenance: prepared-object expiry + object GC.
 //!
-//! Loops start on leader election, stop on step-down, and re-check leadership
-//! before every tick. The tick bodies propose through the node's
+//! Loops run only while the leadership watch is `true` and exit when the
+//! watch closes. The tick bodies propose through the node's
 //! [`MetadataNodeHandle`], so the same lifecycle runs over `LocalSink` and
 //! `SqlSink`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use s3stream::{CompactOperations, ObjectPath, ObjectStorageTrait, gen_object_key};
+use tokio::sync::watch;
 
 use crate::error::MetadataError;
 use crate::manager::MetadataNodeHandle;
@@ -104,8 +104,6 @@ pub struct MetadataLifecycle {
     node: MetadataNodeHandle,
     cleaner: Arc<ObjectCleaner>,
     tick: Duration,
-    leader: Arc<AtomicBool>,
-    loops: std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
 impl MetadataLifecycle {
@@ -114,71 +112,30 @@ impl MetadataLifecycle {
             node,
             cleaner,
             tick,
-            leader: Arc::new(AtomicBool::new(false)),
-            loops: std::sync::Mutex::new(Vec::new()),
-        }
-    }
-
-    pub fn on_leader_start(&self) {
-        if self.leader.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let mut loops = self.loops.lock().expect("lifecycle lock");
-        loops.push(tokio::spawn(expire_loop(
-            self.node.clone(),
-            self.leader.clone(),
-            self.tick,
-        )));
-        loops.push(tokio::spawn(clean_loop(
-            self.cleaner.clone(),
-            self.leader.clone(),
-            self.tick,
-        )));
-    }
-
-    pub fn on_leader_stop(&self) {
-        if !self.leader.swap(false, Ordering::SeqCst) {
-            return;
-        }
-        for task in self.loops.lock().expect("lifecycle lock").drain(..) {
-            task.abort();
         }
     }
 
     pub fn drive(
         self: Arc<Self>,
-        mut leadership: tokio::sync::watch::Receiver<bool>,
+        leadership: watch::Receiver<bool>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            loop {
-                if *leadership.borrow_and_update() {
-                    self.on_leader_start();
-                } else {
-                    self.on_leader_stop();
-                }
-                if leadership.changed().await.is_err() {
-                    self.on_leader_stop();
-                    return;
-                }
-            }
+            tokio::join!(
+                expire_loop(self.node.clone(), leadership.clone(), self.tick),
+                clean_loop(self.cleaner.clone(), leadership, self.tick),
+            );
         })
     }
 }
 
-impl Drop for MetadataLifecycle {
-    fn drop(&mut self) {
-        self.leader.store(false, Ordering::SeqCst);
-        for task in self.loops.lock().expect("lifecycle lock").drain(..) {
-            task.abort();
-        }
-    }
-}
-
-async fn expire_loop(node: MetadataNodeHandle, leader: Arc<AtomicBool>, tick: Duration) {
-    loop {
-        tokio::time::sleep(tick).await;
-        if !leader.load(Ordering::SeqCst) {
-            return;
+async fn expire_loop(
+    node: MetadataNodeHandle,
+    mut leadership: watch::Receiver<bool>,
+    tick: Duration,
+) {
+    while let Some(leader) = picomq_common::watch::tick(&mut leadership, tick).await {
+        if !leader {
+            continue;
         }
         if let Err(error) = node.expire_prepared_objects(picomq_common::now_ms()).await {
             tracing::debug!(%error, "expire prepared objects failed");
@@ -186,11 +143,14 @@ async fn expire_loop(node: MetadataNodeHandle, leader: Arc<AtomicBool>, tick: Du
     }
 }
 
-async fn clean_loop(cleaner: Arc<ObjectCleaner>, leader: Arc<AtomicBool>, tick: Duration) {
-    loop {
-        tokio::time::sleep(tick).await;
-        if !leader.load(Ordering::SeqCst) {
-            return;
+async fn clean_loop(
+    cleaner: Arc<ObjectCleaner>,
+    mut leadership: watch::Receiver<bool>,
+    tick: Duration,
+) {
+    while let Some(leader) = picomq_common::watch::tick(&mut leadership, tick).await {
+        if !leader {
+            continue;
         }
         match cleaner.clean(MAX_DELETE_BATCH_COUNT).await {
             Err(error) => {
@@ -212,8 +172,7 @@ async fn clean_loop(cleaner: Arc<ObjectCleaner>, leader: Arc<AtomicBool>, tick: 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::{MetadataCommand, MetadataResult, Proposer};
-    use crate::manager::Registration;
+    use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
     use crate::sink::{CommandSink, LocalSink};
     use crate::view::ViewPublisher;
     use s3stream::MemoryObjectStorage;
@@ -352,46 +311,8 @@ mod tests {
         assert_eq!(views.load().state.peek_destroyed_objects(10).len(), 1);
     }
 
-    /// The lifecycle loops actually run while leader and stop on step-down:
-    /// expiry reclaims a lapsed prepared object end to end.
-    #[tokio::test]
-    async fn lifecycle_expires_prepared_objects_while_leader() {
-        let (sink, node, views) = registered_sink().await;
-        // Prepared at t=0 with a 1 ms TTL: long expired against wall-clock now.
-        sink.propose(MetadataCommand::PrepareObject {
-            proposer: Proposer::new(NODE, EPOCH),
-
-            count: 1,
-            ttl_ms: 1,
-            now_ms: 0,
-        })
-        .await
-        .unwrap();
-
-        let cleaner = Arc::new(ObjectCleaner::new(node.clone(), None));
-        let lifecycle = MetadataLifecycle::new(node.clone(), cleaner, Duration::from_millis(5));
-        lifecycle.on_leader_start();
-        lifecycle.on_leader_start(); // idempotent
-
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        loop {
-            // Committing against the expired id must eventually be rejected
-            // (id 0 reclaimed). We detect expiry via state instead: the
-            // prepared count drops to zero.
-            if views.load().state.prepared_objects_count() == 0 {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "expire loop never ran"
-            );
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-        lifecycle.on_leader_stop();
-        lifecycle.on_leader_stop(); // idempotent
-    }
-
-    /// `drive` follows a leadership watch: loops run only while `true`.
+    /// `drive` follows a leadership watch: loops run only while `true`, pause on
+    /// step-down, and exit when the watch closes.
     #[tokio::test]
     async fn drive_follows_leadership_watch() {
         let (sink, node, views) = registered_sink().await;
@@ -411,7 +332,7 @@ mod tests {
             cleaner,
             Duration::from_millis(5),
         ));
-        let (tx, rx) = tokio::sync::watch::channel(false);
+        let (tx, rx) = watch::channel(false);
         let driver = lifecycle.clone().drive(rx);
 
         // Not leader: nothing expires.
@@ -427,6 +348,20 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+
+        // Step down: newly expired object is left untouched until re-elected.
+        tx.send(false).unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        sink.propose(MetadataCommand::PrepareObject {
+            proposer: Proposer::new(NODE, EPOCH),
+            count: 1,
+            ttl_ms: 1,
+            now_ms: 0,
+        })
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(views.load().state.prepared_objects_count(), 1);
 
         drop(tx); // watch closed → driver stops the loops and exits
         driver.await.unwrap();

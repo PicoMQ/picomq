@@ -7,5 +7,9 @@ license.workspace = true
 description = "PicoMQ shared helpers: time and other generic utilities with no domain types"
 repository.workspace = true
 
+[dependencies]
+rustix = { workspace = true }
+tokio = { workspace = true }
+
 [lints]
 workspace = true

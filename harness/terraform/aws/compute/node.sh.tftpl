@@ -1,0 +1,57 @@
+cat > /etc/picomq.env <<'ENVIRONMENT'
+%{ for name, value in environment ~}
+${name}=${value}
+%{ endfor ~}
+ENVIRONMENT
+
+cat > /usr/local/bin/picomq-start <<'START'
+#!/bin/bash
+set -euo pipefail
+umask 077
+
+cp /etc/picomq.env /run/picomq.env
+%{ for name, secret in secrets ~}
+secret=$(/usr/local/bin/picomq-secret ${secret})
+echo "${name}=$secret" >> /run/picomq.env
+%{ endfor ~}
+
+wal=()
+%{ if wal_device != null ~}
+until [ -b ${wal_device} ]; do sleep 1; done
+wal=(--device "$(readlink -f ${wal_device}):${wal_path}")
+%{ endif ~}
+
+/usr/local/bin/picomq-pull
+docker rm --force ${container} 2>/dev/null || true
+
+exec docker run --name ${container} --rm --network host \
+  --env-file /run/picomq.env \
+  --log-driver awslogs \
+  --log-opt awslogs-region=${region} \
+  --log-opt awslogs-group=${log_group} \
+  --log-opt awslogs-stream=${log_stream} \
+  "$${wal[@]}" \
+  ${image}
+START
+
+chmod +x /usr/local/bin/picomq-start
+
+cat > /etc/systemd/system/picomq.service <<'UNIT'
+[Unit]
+Description=PicoMQ node
+After=docker.service network-online.target
+Requires=docker.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/picomq-start
+ExecStop=/usr/bin/docker stop --time 30 ${container}
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+systemctl daemon-reload
+systemctl enable --now picomq

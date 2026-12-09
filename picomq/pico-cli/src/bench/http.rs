@@ -10,7 +10,7 @@ use picomq_client::{
     ClientError, CreateOptions, DsClient, Live, PicoClient, Protocol, ReadLimits, StreamApi,
 };
 
-use super::{BenchArgs, Counters, Schedule, emit, report_progress};
+use super::{BenchArgs, Counters, Failure, Schedule, Workload, emit};
 use crate::io::note;
 use crate::stream::Target;
 
@@ -99,14 +99,7 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
         .map(|_| Client::open(protocol, endpoint).map(Arc::new))
         .collect::<Result<_, _>>()?;
 
-    let run_id = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or_default()
-    );
+    let run_id = super::run_id();
     let names: Vec<String> = (0..streams)
         .map(|i| format!("/bench/{run_id}-{i}"))
         .collect();
@@ -127,7 +120,7 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
     let read = Arc::new(Counters::default());
     let stop = Arc::new(AtomicBool::new(false));
     let sent_bytes = Arc::new(AtomicU64::new(0));
-    let failure: Arc<std::sync::Mutex<Option<ClientError>>> = Arc::new(Default::default());
+    let failure = Arc::new(Failure::default());
     let mut latency: SyncHistogram<u64> = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3)
         .expect("histogram bounds")
         .into();
@@ -196,29 +189,18 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
             .collect()
     };
 
-    if args.warmup > 0 {
-        tokio::time::sleep(Duration::from_secs(args.warmup)).await;
-        write.reset();
-        read.reset();
-        latency.refresh_timeout(Duration::from_millis(200));
-        latency.reset();
-        note(format!("warmup of {}s discarded", args.warmup));
-    }
-
-    let measured_from = Instant::now();
-    report_progress(&mut latency, &write, &read, measured_from, deadline, &args).await;
-
-    for writer in writers {
-        let _ = writer.await;
-    }
-    stop.store(true, Ordering::Relaxed);
-    for reader in readers {
-        let _ = reader.await;
-    }
-
-    let elapsed = measured_from.elapsed();
+    let workload = Workload {
+        writers,
+        readers,
+        stop,
+        failure: failure.clone(),
+        write: write.clone(),
+        read: read.clone(),
+        deadline,
+    };
+    let elapsed = workload.measure(&args, &mut latency).await;
     latency.refresh_timeout(Duration::from_millis(500));
-    let failed = failure.lock().unwrap().take();
+    let failed = failure.take();
     if let Some(error) = &failed {
         note(format!("append failed: {error}"));
     }
@@ -241,13 +223,13 @@ async fn writer(
     mut latency: Recorder<u64>,
     write: Arc<Counters>,
     sent_bytes: Arc<AtomicU64>,
-    failure: Arc<std::sync::Mutex<Option<ClientError>>>,
+    failure: Arc<Failure>,
     schedule: Schedule,
 ) {
     let request_bytes: u64 = payload.records.iter().map(|r| r.len() as u64).sum();
 
     while Instant::now() < schedule.deadline {
-        if failure.lock().unwrap().is_some() {
+        if failure.occurred() {
             return;
         }
 
@@ -283,10 +265,7 @@ async fn writer(
                 );
             }
             Err(error) => {
-                let mut slot = failure.lock().unwrap();
-                if slot.is_none() {
-                    *slot = Some(error);
-                }
+                failure.record(error);
                 return;
             }
         }
@@ -300,18 +279,15 @@ async fn producer_writer(
     payload: Arc<Payload>,
     mut latency: Recorder<u64>,
     write: Arc<Counters>,
-    failure: Arc<std::sync::Mutex<Option<ClientError>>>,
+    failure: Arc<Failure>,
     schedule: Schedule,
     batch: usize,
     in_flight: usize,
 ) {
     let Client::Pico(pico) = client.as_ref() else {
-        let mut slot = failure.lock().unwrap();
-        if slot.is_none() {
-            *slot = Some(ClientError::unsupported(
-                "--producer needs producer sequences, which only the Pico protocol has",
-            ));
-        }
+        failure.record(ClientError::unsupported(
+            "--producer needs producer sequences, which only the Pico protocol has",
+        ));
         return;
     };
     let producer = Producer::new(
@@ -342,7 +318,7 @@ async fn producer_writer(
 
     let body = payload.records[0].clone();
     while Instant::now() < schedule.deadline {
-        if failure.lock().unwrap().is_some() {
+        if failure.occurred() {
             break;
         }
         let sent = Instant::now();
@@ -353,20 +329,14 @@ async fn producer_writer(
                 }
             }
             Err(error) => {
-                let mut slot = failure.lock().unwrap();
-                if slot.is_none() {
-                    *slot = Some(error);
-                }
+                failure.record(error);
                 break;
             }
         }
     }
     drop(done_tx);
     if let Ok(Some(error)) = collector.await {
-        let mut slot = failure.lock().unwrap();
-        if slot.is_none() {
-            *slot = Some(error);
-        }
+        failure.record(error);
     }
     let _ = producer.close().await;
 }

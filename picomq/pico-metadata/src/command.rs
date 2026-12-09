@@ -10,6 +10,8 @@
 //! versioned protocol change. Commands carry their own timestamps (`now_ms`).
 //! Must not read the clock.
 
+use std::time::Duration;
+
 use s3stream::{CommitStreamSetObjectRequest, CompactStreamObjectRequest, StreamMetadata};
 
 /// The registered node that proposes a command. Apply rejects a proposer
@@ -29,6 +31,19 @@ impl Proposer {
     }
 }
 
+/// What a node announces when it registers. `node_epoch` is the requested
+/// epoch; the log may assign a higher one.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Registration {
+    pub node_id: i32,
+    pub node_epoch: i64,
+    pub http_address: String,
+    pub slots: u32,
+    pub protocol_addresses: std::collections::BTreeMap<String, String>,
+    pub wal: String,
+    pub timeout: Duration,
+}
+
 /// A command in the replicated metadata log.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataCommand {
@@ -36,14 +51,7 @@ pub enum MetadataCommand {
     /// past the stored epoch when that is not higher. The new epoch fences
     /// every earlier incarnation. An empty `http_address`,
     /// `protocol_addresses` or `wal` keeps the stored value.
-    RegisterNode {
-        node_id: i32,
-        node_epoch: i64,
-        http_address: String,
-        slots: u32,
-        protocol_addresses: std::collections::BTreeMap<String, String>,
-        wal: String,
-    },
+    RegisterNode(Registration),
 
     /// Sets a registered node's placement weight.
     SetNodeSlots {
@@ -58,12 +66,20 @@ pub enum MetadataCommand {
 
     /// Fences `node_id` at `node_epoch` when its heartbeat count is still
     /// `heartbeats`, the count the proposer observed. A node that heartbeated
-    /// since, or moved to a new epoch, is not fenced.
+    /// since, or moved to a new epoch, is not fenced. A node fencing itself is
+    /// fenced whatever its count. Without a proposer the operator fences,
+    /// through the metadata log.
     FenceNode {
-        proposer: Proposer,
+        proposer: Option<Proposer>,
         node_id: i32,
         node_epoch: i64,
         heartbeats: u64,
+    },
+
+    ReleaseNode {
+        proposer: Option<Proposer>,
+        node_id: i32,
+        node_epoch: i64,
     },
 
     /// Puts a stream without a live owner on `node_id`, or on the least
@@ -241,7 +257,7 @@ impl MetadataCommand {
             MetadataCommand::CommitStreamSetObject { .. } => 7,
             MetadataCommand::CompactStreamObject { .. } => 8,
             MetadataCommand::ExpirePreparedObjects { .. } => 9,
-            MetadataCommand::RegisterNode { .. } => 10,
+            MetadataCommand::RegisterNode(_) => 10,
             MetadataCommand::CleanDestroyedObjects { .. } => 11,
             MetadataCommand::PutKv { .. } => 12,
             MetadataCommand::PutKvIfAbsent { .. } => 13,
@@ -256,17 +272,20 @@ impl MetadataCommand {
             MetadataCommand::Heartbeat { .. } => 22,
             MetadataCommand::FenceNode { .. } => 23,
             MetadataCommand::SetNodeSlots { .. } => 24,
+            MetadataCommand::ReleaseNode { .. } => 25,
         }
     }
 
-    /// The node proposing this command. `None` only for `RegisterNode`, which
-    /// is how a node gets an identity.
+    /// The node proposing this command. `None` for `RegisterNode`, which is
+    /// how a node gets an identity, and for a fence or release the operator
+    /// proposes through the metadata log.
     pub fn proposer(&self) -> Option<Proposer> {
         match self {
-            MetadataCommand::RegisterNode { .. } => None,
+            MetadataCommand::RegisterNode(_) => None,
+            MetadataCommand::FenceNode { proposer, .. }
+            | MetadataCommand::ReleaseNode { proposer, .. } => *proposer,
             MetadataCommand::SetNodeSlots { proposer, .. }
             | MetadataCommand::Heartbeat { proposer }
-            | MetadataCommand::FenceNode { proposer, .. }
             | MetadataCommand::PlaceStream { proposer, .. }
             | MetadataCommand::CreateStream { proposer }
             | MetadataCommand::OpenStream { proposer, .. }

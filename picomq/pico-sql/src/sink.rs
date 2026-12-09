@@ -349,7 +349,7 @@ async fn snapshot_task(shared: Arc<Shared>, mut last_snapshot: u64, config: SqlS
                     applied,
                     payload.len() as u64,
                     started.elapsed().as_millis() as u64,
-                    unix_ms(),
+                    u64::try_from(picomq_common::now_ms()).unwrap_or(0),
                 );
                 if let Err(error) = shared.store.truncate_log(applied).await {
                     tracing::warn!(%error, "log truncation failed; retrying next cycle");
@@ -363,13 +363,6 @@ async fn snapshot_task(shared: Arc<Shared>, mut last_snapshot: u64, config: SqlS
             }
         }
     }
-}
-
-fn unix_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }
 
 /// Outcome of gap recovery (see [`restore_from_snapshot`]).
@@ -558,7 +551,7 @@ mod tests {
     use super::*;
     use crate::store::SqliteStore;
     use bytes::Bytes;
-    use picomq_metadata::{LocalSink, Proposer};
+    use picomq_metadata::{LocalSink, Proposer, Registration};
 
     fn fast_config() -> SqlSinkConfig {
         SqlSinkConfig {
@@ -806,14 +799,12 @@ mod tests {
     }
 
     fn register(node_id: i32, node_epoch: i64) -> MetadataCommand {
-        MetadataCommand::RegisterNode {
-            wal: String::new(),
+        MetadataCommand::RegisterNode(Registration {
             node_id,
             node_epoch,
-            http_address: String::new(),
             slots: 1,
-            protocol_addresses: Default::default(),
-        }
+            ..Default::default()
+        })
     }
 
     /// A diverse sequence exercising successes, failures (fencing), KV, and

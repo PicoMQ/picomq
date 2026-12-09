@@ -11,6 +11,7 @@ use std::time::Duration;
 use picomq_common::now_ms;
 use picomq_http::{HttpProtocol, RoutingMode};
 use picomq_listener::TlsConfig;
+use picomq_server::wal::WalKind;
 
 /// Where the metadata command log lives.
 ///
@@ -107,9 +108,10 @@ pub struct ServerConfig {
     pub kafka: KafkaConfig,
     pub meta_backend: MetaBackend,
     pub storage_uri: String,
-    /// WAL bucket URI. Defaults to the data bucket (with the next bucket id)
+    /// WAL location. Defaults to the data bucket (with the next bucket id)
     /// when unset.
     pub wal_uri: Option<String>,
+    pub wal_upload_interval: Option<Duration>,
     pub cluster_id: String,
     pub routing_mode: RoutingMode,
     pub slots: u32,
@@ -154,6 +156,7 @@ impl Default for ServerConfig {
             meta_backend: MetaBackend::Sqlite(Some(PathBuf::from("./data/meta.db"))),
             storage_uri: "-2@file://./objects".to_owned(),
             wal_uri: None,
+            wal_upload_interval: None,
             cluster_id: "picomq".to_owned(),
             routing_mode: RoutingMode::Redirect,
             slots: 1,
@@ -202,6 +205,11 @@ impl ServerConfig {
             .clone()
             .unwrap_or_else(|| derive_wal_uri(&self.storage_uri))
     }
+
+    pub fn wal_upload_interval(&self) -> Duration {
+        self.wal_upload_interval
+            .unwrap_or_else(|| WalKind::of(&self.wal_uri()).upload_interval())
+    }
 }
 
 /// `-2@file://./objects` → `-3@file://./objects`: same backend, next bucket id.
@@ -218,6 +226,44 @@ fn derive_wal_uri(storage_uri: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_wal(location: &str) -> ServerConfig {
+        ServerConfig {
+            wal_uri: Some(location.to_owned()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_disk_wal_is_uploaded_every_ten_seconds_unless_told_otherwise() {
+        let unset = with_wal("0@disk:///dev/wal");
+        let set = ServerConfig {
+            wal_upload_interval: Some(Duration::from_secs(1)),
+            ..with_wal("0@disk:///dev/wal")
+        };
+        let off = ServerConfig {
+            wal_upload_interval: Some(Duration::ZERO),
+            ..with_wal("0@disk:///dev/wal")
+        };
+
+        assert_eq!(unset.wal_upload_interval(), Duration::from_secs(10));
+        assert_eq!(set.wal_upload_interval(), Duration::from_secs(1));
+        assert_eq!(off.wal_upload_interval(), Duration::ZERO);
+    }
+
+    #[test]
+    fn an_object_wal_has_no_upload_timer_unless_one_is_set() {
+        let derived = ServerConfig::default();
+        let named = with_wal("2@s3://bucket/wal");
+        let set = ServerConfig {
+            wal_upload_interval: Some(Duration::from_millis(200)),
+            ..with_wal("2@s3://bucket/wal")
+        };
+
+        assert_eq!(derived.wal_upload_interval(), Duration::ZERO);
+        assert_eq!(named.wal_upload_interval(), Duration::ZERO);
+        assert_eq!(set.wal_upload_interval(), Duration::from_millis(200));
+    }
 
     #[test]
     fn parses_meta_urls() {

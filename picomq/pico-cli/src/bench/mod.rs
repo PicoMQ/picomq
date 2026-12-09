@@ -13,7 +13,8 @@
 mod http;
 mod kafka;
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use clap::Args;
@@ -111,6 +112,47 @@ impl Counters {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct Failure {
+    error: std::sync::Mutex<Option<ClientError>>,
+    recorded: tokio::sync::Notify,
+}
+
+impl Failure {
+    pub(crate) fn record(&self, error: ClientError) {
+        let mut slot = self.slot();
+        if slot.is_none() {
+            *slot = Some(error);
+        }
+        drop(slot);
+        self.recorded.notify_waiters();
+    }
+
+    pub(crate) fn occurred(&self) -> bool {
+        self.slot().is_some()
+    }
+
+    pub(crate) async fn wait(&self) {
+        loop {
+            let recorded = self.recorded.notified();
+            tokio::pin!(recorded);
+            recorded.as_mut().enable();
+            if self.occurred() {
+                return;
+            }
+            recorded.await;
+        }
+    }
+
+    pub(crate) fn take(&self) -> Option<ClientError> {
+        self.slot().take()
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, Option<ClientError>> {
+        self.error.lock().expect("bench failure poisoned")
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Schedule {
     pub(crate) started: Instant,
@@ -128,7 +170,73 @@ pub async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, ClientError>
     }
 }
 
-pub(crate) async fn report_progress(
+pub(crate) fn run_id() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default()
+    )
+}
+
+pub(crate) struct Workload {
+    pub(crate) writers: Vec<tokio::task::JoinHandle<()>>,
+    pub(crate) readers: Vec<tokio::task::JoinHandle<()>>,
+    pub(crate) stop: Arc<AtomicBool>,
+    pub(crate) failure: Arc<Failure>,
+    pub(crate) write: Arc<Counters>,
+    pub(crate) read: Arc<Counters>,
+    pub(crate) deadline: Instant,
+}
+
+impl Workload {
+    pub(crate) async fn measure(
+        self,
+        args: &BenchArgs,
+        latency: &mut SyncHistogram<u64>,
+    ) -> Duration {
+        let mut measured_from = Instant::now();
+        if args.warmup > 0 {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(args.warmup)) => {
+                    self.write.reset();
+                    self.read.reset();
+                    latency.refresh_timeout(Duration::from_millis(200));
+                    latency.reset();
+                    measured_from = Instant::now();
+                    note(format!("warmup of {}s discarded", args.warmup));
+                }
+                () = self.failure.wait() => {}
+            }
+        }
+
+        if !self.failure.occurred() {
+            tokio::select! {
+                () = report_progress(latency, &self.write, &self.read, measured_from, self.deadline, args) => {}
+                () = self.failure.wait() => {}
+            }
+        }
+
+        if self.failure.occurred() {
+            for writer in &self.writers {
+                writer.abort();
+            }
+        }
+        for writer in self.writers {
+            let _ = writer.await;
+        }
+        self.stop.store(true, Ordering::Relaxed);
+        for reader in self.readers {
+            let _ = reader.await;
+        }
+
+        measured_from.elapsed()
+    }
+}
+
+async fn report_progress(
     latency: &mut SyncHistogram<u64>,
     write: &Counters,
     read: &Counters,

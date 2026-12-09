@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use s3stream::{
     CompactOperations, ObjectAttributes, S3ObjectMetadata, S3ObjectType, StreamOffsetRange,
@@ -8,9 +10,12 @@ use crate::state::{
     MetadataState, NodeRow, PendingTransfer, StreamObjectRow, StreamRow, StreamSetObjectRow,
 };
 
-/// Current snapshot format version. Pre-release: no compatibility shims for
-/// older layouts. Bump only once real deployments have snapshots to migrate.
-pub const SNAPSHOT_VERSION: u8 = 0;
+/// Current snapshot format version. A layout change bumps it and keeps
+/// reading every earlier version, because a node starts from the snapshot
+/// the version before it wrote.
+pub const SNAPSHOT_VERSION: u8 = 1;
+
+const TIMEOUT_VERSION: u8 = 1;
 
 /// Snapshot decode failures (corrupt archive, unknown version).
 #[derive(Debug, thiserror::Error)]
@@ -49,6 +54,7 @@ pub fn encode(state: &MetadataState) -> Bytes {
         buf.put_u32_le(node.slots);
         put_str_map(&mut buf, &node.protocol_addresses);
         put_str(&mut buf, &node.wal);
+        buf.put_u64_le(picomq_common::millis(node.timeout));
         buf.put_u64_le(node.heartbeats);
         buf.put_u8(u8::from(node.fenced));
     }
@@ -115,7 +121,7 @@ pub fn encode(state: &MetadataState) -> Bytes {
 pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
     let mut buf = bytes;
     let version = get_u8(&mut buf)?;
-    if version != SNAPSHOT_VERSION {
+    if version > SNAPSHOT_VERSION {
         return Err(SnapshotError::UnsupportedVersion(version));
     }
 
@@ -151,6 +157,11 @@ pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
         let slots = get_u32(&mut buf)?;
         let protocol_addresses = get_str_map(&mut buf)?;
         let wal = get_str(&mut buf)?;
+        let timeout = if version >= TIMEOUT_VERSION {
+            Duration::from_millis(get_u64(&mut buf)?)
+        } else {
+            Duration::ZERO
+        };
         let heartbeats = get_u64(&mut buf)?;
         let fenced = match get_u8(&mut buf)? {
             0 => false,
@@ -166,6 +177,7 @@ pub fn decode(bytes: &[u8]) -> Result<MetadataState, SnapshotError> {
                 slots,
                 protocol_addresses,
                 wal,
+                timeout,
                 heartbeats,
                 fenced,
             },
@@ -370,7 +382,7 @@ checked_get!(get_i64, i64, get_i64_le, 8);
 mod tests {
     use super::*;
     use crate::apply::apply;
-    use crate::command::{MetadataCommand, Proposer};
+    use crate::command::{MetadataCommand, Proposer, Registration};
     use s3stream::{CommitStreamSetObjectRequest, CompactStreamObjectRequest, ObjectStreamRange};
 
     /// A state exercising every section: streams (opened + closed), nodes with
@@ -385,7 +397,7 @@ mod tests {
         ] {
             apply(
                 &mut state,
-                &MetadataCommand::RegisterNode {
+                &MetadataCommand::RegisterNode(Registration {
                     wal: format!("2@s3://wal/node-{node_id}"),
                     node_id,
                     node_epoch,
@@ -399,7 +411,8 @@ mod tests {
                             )])
                         })
                         .unwrap_or_default(),
-                },
+                    timeout: Duration::from_secs(node_id as u64 * 10),
+                }),
             )
             .unwrap();
         }
@@ -415,7 +428,7 @@ mod tests {
         apply(
             &mut state,
             &MetadataCommand::FenceNode {
-                proposer: Proposer::new(1, 10),
+                proposer: Some(Proposer::new(1, 10)),
                 node_id: 2,
                 node_epoch: 20,
                 heartbeats: 0,
@@ -552,6 +565,69 @@ mod tests {
     #[test]
     fn encoding_is_deterministic() {
         assert_eq!(encode(&rich_state()), encode(&rich_state()));
+    }
+
+    const VERSION_0: &str = "0001000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000001010000000200000000000000010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c000000000000000000020000001400000000000000000000000100000000000000000000000000000000000000010000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000";
+
+    #[test]
+    fn a_version_0_snapshot_decodes_with_no_timeout() {
+        let written = hex::decode(VERSION_0).unwrap();
+
+        let state = decode(&written).unwrap();
+
+        let nodes: Vec<NodeRow> = state.nodes().values().cloned().collect();
+        assert_eq!(
+            nodes,
+            [
+                NodeRow {
+                    node_id: 1,
+                    epoch: 10,
+                    http_address: "http://pico-1.picomq.internal".into(),
+                    slots: 2,
+                    protocol_addresses: std::collections::BTreeMap::from([(
+                        "kafka".to_owned(),
+                        "kafka.picomq.internal:9092".to_owned(),
+                    )]),
+                    wal: "-1@s3://bucket/wal".into(),
+                    timeout: Duration::ZERO,
+                    heartbeats: 0,
+                    fenced: false,
+                },
+                NodeRow {
+                    node_id: 2,
+                    epoch: 20,
+                    http_address: String::new(),
+                    slots: 1,
+                    protocol_addresses: Default::default(),
+                    wal: String::new(),
+                    timeout: Duration::ZERO,
+                    heartbeats: 0,
+                    fenced: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_version_0_snapshot_keeps_its_open_streams() {
+        let written = hex::decode(VERSION_0).unwrap();
+
+        let state = decode(&written).unwrap();
+
+        let stream = &state.streams()[&0];
+        assert_eq!((stream.node_id, stream.state), (1, StreamState::Opened));
+        assert_eq!(state.opening_count(1), 1);
+    }
+
+    #[test]
+    fn a_version_0_snapshot_is_written_back_at_the_current_version() {
+        let written = hex::decode(VERSION_0).unwrap();
+        let state = decode(&written).unwrap();
+
+        let rewritten = encode(&state);
+
+        assert_eq!(rewritten[0], SNAPSHOT_VERSION);
+        assert_eq!(encode(&decode(&rewritten).unwrap()), rewritten);
     }
 
     #[test]

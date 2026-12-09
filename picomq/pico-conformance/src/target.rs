@@ -1,5 +1,5 @@
 use std::net::{SocketAddr, TcpListener};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Context;
 use picomq_auth::{
@@ -276,10 +276,7 @@ fn config(
         meta_backend: MetaBackend::parse(&format!("sqlite:{}", path.join("meta.db").display()))?,
         storage_uri: format!("1@file://{}", path.join("objects").display()),
         wal_uri: Some(format!("2@file://{}", path.join("wal").display())),
-        engine: s3stream::Config {
-            wal_upload_interval_ms: 200,
-            ..Default::default()
-        },
+        wal_upload_interval: Some(Duration::from_millis(200)),
         ..Default::default()
     })
 }

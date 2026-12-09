@@ -8,6 +8,7 @@ use picomq_metadata::state::StreamRow;
 use picomq_metadata::{MetadataKvClient, ObjectSpan, ViewPublisher};
 use s3stream::{AppendContext, FetchContext, PendingAppend, RecordBatch, Stream, StreamState};
 
+use crate::confirmation::Confirmation;
 use crate::error::{ErrorKind, ServiceError};
 use crate::log::{Log, decode_stream_id, encode_stream_id, stream_id_key};
 use crate::producers::{self, Admission, IdLease, ProducerDecision, Producers, Session};
@@ -103,18 +104,19 @@ impl Gate {
     }
 }
 
-pub struct S3StreamService {
+pub struct LogService {
     streams: Arc<Streams>,
     kv: MetadataKvClient,
     views: Arc<ViewPublisher>,
     waiters: Arc<StreamWaiterRegistry>,
+    silence_limit: Option<Duration>,
     gates: Mutex<HashMap<String, Arc<Gate>>>,
     producers: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Producers>>>>,
     producer_ids: tokio::sync::Mutex<IdLease>,
 }
 
 pub struct Append<'a> {
-    service: &'a S3StreamService,
+    service: &'a LogService,
     key: String,
     gate: Arc<Gate>,
     op: tokio::sync::OwnedMutexGuard<()>,
@@ -128,18 +130,20 @@ pub struct Committed {
     pub timestamp_ms: Option<i64>,
 }
 
-impl S3StreamService {
+impl LogService {
     pub fn new(
         streams: Arc<Streams>,
         kv: MetadataKvClient,
         views: Arc<ViewPublisher>,
         waiters: Arc<StreamWaiterRegistry>,
+        silence_limit: Option<Duration>,
     ) -> Self {
         Self {
             streams,
             kv,
             views,
             waiters,
+            silence_limit,
             gates: Mutex::new(HashMap::new()),
             producers: Mutex::new(HashMap::new()),
             producer_ids: tokio::sync::Mutex::new(IdLease::default()),
@@ -269,6 +273,7 @@ impl S3StreamService {
     }
 
     pub async fn begin_append(&self, log: &Log) -> Result<Append<'_>, ServiceError> {
+        self.check_silence()?;
         let key = log.key();
         let gate = self.gate_of(&key);
         let op = gate.op.clone().lock_owned().await;
@@ -305,6 +310,7 @@ impl S3StreamService {
         log: &Log,
         payload: Bytes,
     ) -> Result<SubmittedBatchAppend, ServiceError> {
+        self.check_silence()?;
         let headers = parse_batches(&payload)?;
         let producer = headers[0].producer;
         let record_count = headers
@@ -335,7 +341,7 @@ impl S3StreamService {
                     base_offset,
                     log_start_offset,
                     notify_offset: 0,
-                    duplicate: true,
+                    first_copy: Some(Confirmation::of(&stream)),
                     pending: None,
                     batches: Vec::new(),
                     checkpoint: false,
@@ -381,7 +387,7 @@ impl S3StreamService {
             base_offset,
             log_start_offset,
             notify_offset,
-            duplicate: false,
+            first_copy: None,
             pending: Some(pending),
             batches,
             checkpoint,
@@ -409,12 +415,16 @@ impl S3StreamService {
                 tracing::warn!(%error, log = %submitted.key, "producer checkpoint not written, replay covers it");
             }
         }
+        if let Some(first_copy) = &submitted.first_copy {
+            first_copy.wait().await?;
+        }
         self.forget_sessions(submitted.stream_id, &submitted.expired)
             .await;
+        self.check_silence()?;
 
         Ok(AppendBatchResult {
             base_offset: submitted.base_offset,
-            duplicate: submitted.duplicate,
+            duplicate: submitted.first_copy.is_some(),
             log_start_offset: submitted.log_start_offset,
         })
     }
@@ -717,6 +727,22 @@ impl S3StreamService {
         self.producers.lock().unwrap().clear();
     }
 
+    fn check_silence(&self) -> Result<(), ServiceError> {
+        let silent = self
+            .silence_limit
+            .is_some_and(|limit| self.streams.node().silent_for() >= limit);
+        if !silent {
+            return Ok(());
+        }
+
+        Err(ServiceError::with_message(
+            ErrorKind::Unavailable,
+            None,
+            false,
+            "this node has not reached the cluster for its node timeout, so it acknowledges no write",
+        ))
+    }
+
     fn gate_of(&self, key: &str) -> Arc<Gate> {
         self.gates
             .lock()
@@ -945,6 +971,15 @@ impl Append<'_> {
         OffsetToken::of_record_offset(self.stream.next_offset())
     }
 
+    pub(crate) async fn confirm(self) -> Result<(), ServiceError> {
+        let service = self.service;
+        let confirmation = Confirmation::of(&self.stream);
+        drop(self);
+
+        confirmation.wait().await?;
+        service.check_silence()
+    }
+
     pub fn producer_decision(&self, producer: &Producer) -> ProducerDecision {
         self.held.decide(producer)
     }
@@ -1086,6 +1121,7 @@ impl Append<'_> {
             tracing::warn!(%error, log = %key, "producer checkpoint not written, replay covers it");
         }
         service.forget_sessions(stream_id, &expired).await;
+        service.check_silence()?;
 
         Ok(Committed {
             next_offset,

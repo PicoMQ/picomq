@@ -10,7 +10,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use picomq_metadata::{CommandSink, MetadataCommand, MetadataResult, Proposer};
+use picomq_metadata::{CommandSink, MetadataCommand, MetadataResult, Proposer, Registration};
 use picomq_sql::{MetaStore, SqlSink, SqlSinkConfig, SqliteStore};
 
 const NODE: i32 = 1;
@@ -36,14 +36,12 @@ async fn run_gate(total: u64) {
 
     let (sink, views) = SqlSink::open(store.clone(), config()).await.unwrap();
     let sink = Arc::new(sink);
-    sink.propose(MetadataCommand::RegisterNode {
-        wal: String::new(),
+    sink.propose(MetadataCommand::RegisterNode(Registration {
         node_id: NODE,
         node_epoch: EPOCH,
-        http_address: String::new(),
         slots: 1,
-        protocol_addresses: Default::default(),
-    })
+        ..Default::default()
+    }))
     .await
     .unwrap();
 

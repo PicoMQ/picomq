@@ -2222,7 +2222,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "picomq-auth"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2240,7 +2240,7 @@ dependencies = [
 
 [[package]]
 name = "picomq-cli"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "clap",
@@ -2266,7 +2266,7 @@ dependencies = [
 
 [[package]]
 name = "picomq-client"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2278,7 +2278,6 @@ dependencies = [
  "picomq-protocol",
  "picomq-runtime",
  "reqwest 0.13.5",
- "s3stream",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2286,11 +2285,15 @@ dependencies = [
 
 [[package]]
 name = "picomq-common"
-version = "0.1.3"
+version = "0.2.0"
+dependencies = [
+ "rustix",
+ "tokio",
+]
 
 [[package]]
 name = "picomq-conformance"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2310,7 +2313,7 @@ dependencies = [
 
 [[package]]
 name = "picomq-http"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -2341,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "picomq-kafka"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2367,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "picomq-listener"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "picomq-listener",
@@ -2384,11 +2387,12 @@ dependencies = [
 
 [[package]]
 name = "picomq-metadata"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
  "bytes",
+ "hex",
  "imbl",
  "picomq-common",
  "proptest",
@@ -2400,14 +2404,14 @@ dependencies = [
 
 [[package]]
 name = "picomq-metrics"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "picomq-auth",
 ]
 
 [[package]]
 name = "picomq-protocol"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2418,7 +2422,7 @@ dependencies = [
 
 [[package]]
 name = "picomq-runtime"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "humantime",
@@ -2447,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "picomq-server"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2460,6 +2464,7 @@ dependencies = [
  "picomq-metadata",
  "picomq-metrics",
  "picomq-protocol",
+ "picomq-server",
  "picomq-sql",
  "s3stream",
  "s3stream-wal",
@@ -2473,7 +2478,7 @@ dependencies = [
 
 [[package]]
 name = "picomq-sql"
-version = "0.1.3"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3093,8 +3098,8 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "s3stream"
-version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?tag=v0.1.2#6c7cc5c58dcbc2746e2548fe1adf72a274b67523"
+version = "0.2.0"
+source = "git+https://github.com/PicoMQ/s3stream?rev=fdb5048a1b0fc5df4bfda51ddc3e386df5618f52#fdb5048a1b0fc5df4bfda51ddc3e386df5618f52"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3109,8 +3114,8 @@ dependencies = [
 
 [[package]]
 name = "s3stream-codec"
-version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?tag=v0.1.2#6c7cc5c58dcbc2746e2548fe1adf72a274b67523"
+version = "0.2.0"
+source = "git+https://github.com/PicoMQ/s3stream?rev=fdb5048a1b0fc5df4bfda51ddc3e386df5618f52#fdb5048a1b0fc5df4bfda51ddc3e386df5618f52"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3119,8 +3124,8 @@ dependencies = [
 
 [[package]]
 name = "s3stream-core"
-version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?tag=v0.1.2#6c7cc5c58dcbc2746e2548fe1adf72a274b67523"
+version = "0.2.0"
+source = "git+https://github.com/PicoMQ/s3stream?rev=fdb5048a1b0fc5df4bfda51ddc3e386df5618f52#fdb5048a1b0fc5df4bfda51ddc3e386df5618f52"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3137,8 +3142,8 @@ dependencies = [
 
 [[package]]
 name = "s3stream-object"
-version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?tag=v0.1.2#6c7cc5c58dcbc2746e2548fe1adf72a274b67523"
+version = "0.2.0"
+source = "git+https://github.com/PicoMQ/s3stream?rev=fdb5048a1b0fc5df4bfda51ddc3e386df5618f52#fdb5048a1b0fc5df4bfda51ddc3e386df5618f52"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3155,14 +3160,15 @@ dependencies = [
 
 [[package]]
 name = "s3stream-wal"
-version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?tag=v0.1.2#6c7cc5c58dcbc2746e2548fe1adf72a274b67523"
+version = "0.2.0"
+source = "git+https://github.com/PicoMQ/s3stream?rev=fdb5048a1b0fc5df4bfda51ddc3e386df5618f52#fdb5048a1b0fc5df4bfda51ddc3e386df5618f52"
 dependencies = [
  "async-trait",
  "bytes",
  "futures",
  "hex",
  "md-5",
+ "rustix",
  "s3stream-codec",
  "s3stream-object",
  "thiserror",

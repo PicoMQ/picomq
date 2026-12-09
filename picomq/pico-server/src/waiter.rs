@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
@@ -19,7 +19,7 @@ use crate::types::OffsetToken;
 #[derive(Default)]
 pub struct StreamWaiterRegistry {
     waiters: Mutex<HashMap<String, Vec<Waiter>>>,
-    next_token: Mutex<u64>,
+    next_token: AtomicU64,
     stopped: AtomicBool,
 }
 
@@ -27,6 +27,28 @@ struct Waiter {
     token: u64,
     wait_offset: u64,
     tx: oneshot::Sender<()>,
+}
+
+struct WaiterGuard<'a> {
+    registry: &'a StreamWaiterRegistry,
+    name: &'a str,
+    token: u64,
+    armed: bool,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let mut map = self.registry.waiters.lock().unwrap();
+        if let Some(queue) = map.get_mut(self.name) {
+            queue.retain(|w| w.token != self.token);
+            if queue.is_empty() {
+                map.remove(self.name);
+            }
+        }
+    }
 }
 
 impl StreamWaiterRegistry {
@@ -38,11 +60,7 @@ impl StreamWaiterRegistry {
     /// timeout lapses. Returns `true` when woken, `false` on timeout.
     pub async fn wait(&self, name: &str, offset: OffsetToken, timeout: Duration) -> bool {
         let (tx, rx) = oneshot::channel();
-        let token = {
-            let mut next = self.next_token.lock().unwrap();
-            *next += 1;
-            *next
-        };
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed) + 1;
         {
             let mut map = self.waiters.lock().unwrap();
             if self.stopped.load(Ordering::SeqCst) {
@@ -55,15 +73,15 @@ impl StreamWaiterRegistry {
             });
         }
 
+        let mut guard = WaiterGuard {
+            registry: self,
+            name,
+            token,
+            armed: true,
+        };
         let woken = tokio::time::timeout(timeout, rx).await.is_ok();
-        if !woken {
-            let mut map = self.waiters.lock().unwrap();
-            if let Some(queue) = map.get_mut(name) {
-                queue.retain(|w| w.token != token);
-                if queue.is_empty() {
-                    map.remove(name);
-                }
-            }
+        if woken {
+            guard.armed = false;
         }
         woken
     }
@@ -181,6 +199,22 @@ mod tests {
                 .wait("/t", OffsetToken::beginning(), Duration::from_millis(10))
                 .await
         );
+        assert!(registry.waiters.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_wait_future_cleans_up_registration() {
+        let registry = Arc::new(StreamWaiterRegistry::new());
+        let r1 = registry.clone();
+        let handle = tokio::spawn(async move {
+            r1.wait("/s", OffsetToken::beginning(), Duration::from_secs(30))
+                .await
+        });
+        while !registry.waiters.lock().unwrap().contains_key("/s") {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        handle.abort();
+        let _ = handle.await;
         assert!(registry.waiters.lock().unwrap().is_empty());
     }
 }

@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,25 +14,13 @@ use s3stream::{
     Error as StreamError, ObjectManagerTrait, S3ObjectMetadata, StreamManagerTrait, StreamMetadata,
 };
 
-use crate::command::{MetadataCommand, MetadataResult, Proposer};
+use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 use crate::error::MetadataError;
 use crate::sink::{CommandSink, Proposed};
 use crate::view::ViewPublisher;
 
 const RETRY_MIN: Duration = Duration::from_millis(50);
 const RETRY_MAX: Duration = Duration::from_secs(2);
-
-/// What a node announces when it registers. `node_epoch` is the requested
-/// epoch; the log may assign a higher one.
-#[derive(Debug, Clone, Default)]
-pub struct Registration {
-    pub node_id: i32,
-    pub node_epoch: i64,
-    pub http_address: String,
-    pub slots: u32,
-    pub protocol_addresses: std::collections::BTreeMap<String, String>,
-    pub wal: String,
-}
 
 /// A registered node's identity plus its channels to the metadata plane.
 /// Every command it proposes names this node as the proposer. Cheap to
@@ -42,6 +31,8 @@ pub struct MetadataNodeHandle {
     node_epoch: i64,
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
+    registered: Duration,
+    heartbeat_sent_nanos: Arc<AtomicU64>,
 }
 
 impl MetadataNodeHandle {
@@ -51,23 +42,10 @@ impl MetadataNodeHandle {
         views: Arc<ViewPublisher>,
         registration: Registration,
     ) -> Result<Self, MetadataError> {
-        let Registration {
-            node_id,
-            node_epoch,
-            http_address,
-            slots,
-            protocol_addresses,
-            wal,
-        } = registration;
+        let node_id = registration.node_id;
+        let registered = picomq_common::since_boot();
         let proposed = sink
-            .propose(MetadataCommand::RegisterNode {
-                node_id,
-                node_epoch,
-                http_address,
-                slots,
-                protocol_addresses,
-                wal,
-            })
+            .propose(MetadataCommand::RegisterNode(registration))
             .await?;
 
         match proposed.result {
@@ -76,10 +54,10 @@ impl MetadataNodeHandle {
                 node_epoch: epoch as i64,
                 sink,
                 views,
+                registered,
+                heartbeat_sent_nanos: Arc::new(AtomicU64::new(0)),
             }),
-            other => Err(MetadataError::Unexpected {
-                message: format!("unexpected register result {other:?}"),
-            }),
+            other => Err(unexpected_result(other)),
         }
     }
 
@@ -134,9 +112,7 @@ impl MetadataNodeHandle {
             .result
         {
             MetadataResult::Id(node_id) => Ok(node_id as i32),
-            other => Err(MetadataError::Unexpected {
-                message: format!("unexpected place result {other:?}"),
-            }),
+            other => Err(unexpected_result(other)),
         }
     }
 
@@ -152,9 +128,7 @@ impl MetadataNodeHandle {
             .result
         {
             MetadataResult::Id(first) => Ok(first),
-            other => Err(MetadataError::Unexpected {
-                message: format!("unexpected allocate result {other:?}"),
-            }),
+            other => Err(unexpected_result(other)),
         }
     }
 
@@ -170,12 +144,31 @@ impl MetadataNodeHandle {
     }
 
     pub async fn heartbeat(&self) -> Result<(), MetadataError> {
+        let sent = self.nanos_since_registered();
         self.sink
             .propose(MetadataCommand::Heartbeat {
                 proposer: self.proposer(),
             })
             .await?;
+
+        self.heartbeat_sent_nanos.fetch_max(sent, Ordering::AcqRel);
         Ok(())
+    }
+
+    pub fn silent_for(&self) -> Duration {
+        let sent = self.heartbeat_sent_nanos.load(Ordering::Acquire);
+
+        Duration::from_nanos(self.nanos_since_registered().saturating_sub(sent))
+    }
+
+    fn nanos_since_registered(&self) -> u64 {
+        let since = picomq_common::since_boot().saturating_sub(self.registered);
+
+        u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    pub async fn release_node(&self, node_id: i32, node_epoch: i64) -> Result<u64, MetadataError> {
+        release_node(&*self.sink, Some(self.proposer()), node_id, node_epoch).await
     }
 
     /// A node that moved on is not fenced, and that is success.
@@ -188,7 +181,7 @@ impl MetadataNodeHandle {
         match self
             .sink
             .propose(MetadataCommand::FenceNode {
-                proposer: self.proposer(),
+                proposer: Some(self.proposer()),
                 node_id,
                 node_epoch,
                 heartbeats,
@@ -289,6 +282,26 @@ impl MetadataNodeHandle {
             .await
             .map_err(|e| e.to_stream_error())?
             .result)
+    }
+}
+
+pub async fn release_node(
+    sink: &dyn CommandSink,
+    proposer: Option<Proposer>,
+    node_id: i32,
+    node_epoch: i64,
+) -> Result<u64, MetadataError> {
+    let proposed = sink
+        .propose(MetadataCommand::ReleaseNode {
+            proposer,
+            node_id,
+            node_epoch,
+        })
+        .await?;
+
+    match proposed.result {
+        MetadataResult::Count(streams) => Ok(streams),
+        other => Err(unexpected_result(other)),
     }
 }
 
@@ -633,6 +646,36 @@ mod tests {
         async fn sync(&self) -> Result<(), MetadataError> {
             self.sink.sync().await
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_heartbeat_that_lands_ends_the_silence() {
+        let pause = Duration::from_millis(200);
+        let (sink, views) = LocalSink::new();
+        let flaky = Arc::new(Flaky {
+            sink,
+            outage: AtomicUsize::new(0),
+        });
+        let registration = Registration {
+            node_id: 1,
+            node_epoch: 1,
+            slots: 1,
+            ..Default::default()
+        };
+        let node = MetadataNodeHandle::register(flaky.clone(), views, registration)
+            .await
+            .unwrap();
+        tokio::time::sleep(pause).await;
+
+        flaky.outage.store(1, Ordering::SeqCst);
+        let failed = node.heartbeat().await;
+        let after_failing = node.silent_for();
+        let landed = node.heartbeat().await;
+
+        assert!(failed.is_err());
+        assert!(after_failing >= pause);
+        assert!(landed.is_ok());
+        assert!(node.silent_for() < pause);
     }
 
     #[tokio::test]

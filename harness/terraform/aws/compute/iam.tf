@@ -10,6 +10,8 @@ data "aws_iam_policy_document" "ecs_task_assume" {
 }
 
 resource "aws_iam_role" "execution" {
+  count = var.fargate ? 1 : 0
+
   name               = "${var.project}-execution"
   assume_role_policy = data.aws_iam_policy_document.ecs_task_assume.json
 
@@ -19,53 +21,29 @@ resource "aws_iam_role" "execution" {
 }
 
 resource "aws_iam_role_policy_attachment" "execution_ecs" {
-  role       = aws_iam_role.execution.name
+  count = var.fargate ? 1 : 0
+
+  role       = aws_iam_role.execution[0].name
   policy_arn = "arn:aws:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy"
 }
 
-data "aws_iam_policy_document" "execution_secrets" {
-  statement {
-    actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_secretsmanager_secret.bootstrap.arn]
-  }
-}
+resource "aws_iam_role_policy" "execution" {
+  for_each = var.fargate ? var.execution_policies : {}
 
-resource "aws_iam_role_policy" "execution_secrets" {
-  name   = "secrets"
-  role   = aws_iam_role.execution.id
-  policy = data.aws_iam_policy_document.execution_secrets.json
+  name   = each.key
+  role   = aws_iam_role.execution[0].id
+  policy = each.value
 }
 
 resource "aws_iam_role" "task" {
+  count = var.fargate ? 1 : 0
+
   name               = "${var.project}-task"
   assume_role_policy = data.aws_iam_policy_document.ecs_task_assume.json
 
   tags = {
     Name = "${var.project}-task"
   }
-}
-
-data "aws_iam_policy_document" "task_s3" {
-  statement {
-    actions = [
-      "s3:GetObject",
-      "s3:PutObject",
-      "s3:DeleteObject",
-      "s3:ListBucket",
-      "s3:AbortMultipartUpload",
-      "s3:ListBucketMultipartUploads",
-    ]
-    resources = [
-      aws_s3_bucket.data.arn,
-      "${aws_s3_bucket.data.arn}/*",
-    ]
-  }
-}
-
-resource "aws_iam_role_policy" "task_s3" {
-  name   = "s3"
-  role   = aws_iam_role.task.id
-  policy = data.aws_iam_policy_document.task_s3.json
 }
 
 data "aws_iam_policy_document" "task_exec" {
@@ -80,8 +58,10 @@ data "aws_iam_policy_document" "task_exec" {
   }
 }
 
-resource "aws_iam_role_policy" "task_exec" {
-  name   = "exec"
-  role   = aws_iam_role.task.id
-  policy = data.aws_iam_policy_document.task_exec.json
+resource "aws_iam_role_policy" "task" {
+  for_each = var.fargate ? merge(var.task_policies, { exec = data.aws_iam_policy_document.task_exec.json }) : {}
+
+  name   = each.key
+  role   = aws_iam_role.task[0].id
+  policy = each.value
 }

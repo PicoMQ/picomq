@@ -2,6 +2,7 @@ resource "aws_lb" "kafka" {
   name               = "${var.project}-kafka"
   internal           = true
   load_balancer_type = "network"
+  security_groups    = [aws_security_group.kafka.id]
   subnets            = local.private_subnet_ids
 
   enable_cross_zone_load_balancing = true
@@ -15,7 +16,7 @@ resource "aws_lb_target_group" "kafka" {
   for_each = local.nodes
 
   name        = "${var.project}-kafka-${each.key}"
-  port        = 9092
+  port        = local.ports.kafka
   protocol    = "TCP"
   vpc_id      = local.vpc_id
   target_type = "ip"
@@ -23,7 +24,7 @@ resource "aws_lb_target_group" "kafka" {
   health_check {
     enabled             = true
     protocol            = "HTTP"
-    port                = "9090"
+    port                = tostring(local.ports.admin)
     path                = "/ready"
     matcher             = "200"
     interval            = 10

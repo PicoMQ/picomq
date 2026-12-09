@@ -7,6 +7,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use picomq_auth::Operation;
 use picomq_metadata::{MetadataState, NodeRow};
+use picomq_server::wal::WalKind;
 use serde_json::{Value, json};
 
 use super::{AdminState, offsets};
@@ -19,6 +20,7 @@ pub(crate) fn routes() -> Router<AdminState> {
         .route("/metrics", get(metrics))
         .route("/admin/nodes", get(nodes))
         .route("/admin/nodes/{id}", get(node).post(update_node))
+        .route("/admin/nodes/{id}/release", post(release_node))
         .route("/admin/nodes/{id}/metrics", get(node_metrics))
         .route("/admin/nodes/{id}/offsets", post(offsets::owned_offsets))
 }
@@ -182,6 +184,36 @@ async fn update_node(
     }
 }
 
+async fn release_node(
+    State(state): State<AdminState>,
+    Path(id): Path<i32>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = gate(
+        state.authorizer.as_deref(),
+        &headers,
+        Operation::ReleaseNode,
+        None,
+    )
+    .await
+    {
+        return *response;
+    }
+
+    match state.node.release(id).await {
+        Ok(released) => (
+            StatusCode::OK,
+            Json(json!({
+                "nodeId": released.node.node_id,
+                "nodeEpoch": released.node.node_epoch,
+                "streams": released.streams,
+            })),
+        )
+            .into_response(),
+        Err(error) => service_error(error),
+    }
+}
+
 fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
     json!({
         "nodeId": node.node_id,
@@ -196,5 +228,10 @@ fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
         "openingCount": state.opening_count(node.node_id),
         "placedCount": state.placed_count(node.node_id),
         "fenced": node.fenced,
+        "walKind": match WalKind::of(&node.wal) {
+            WalKind::Object => "object",
+            WalKind::Disk => "disk",
+        },
+        "timeoutMs": picomq_common::millis(node.timeout),
     })
 }

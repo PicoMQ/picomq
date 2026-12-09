@@ -43,10 +43,7 @@ fn config(dir: &Path, protocol: HttpProtocol, node_epoch: i64) -> ServerConfig {
             .unwrap(),
         storage_uri: format!("1@file://{}", dir.join("objects").display()),
         wal_uri: Some(wal(dir, "wal")),
-        engine: s3stream::Config {
-            wal_upload_interval_ms: 200,
-            ..Default::default()
-        },
+        wal_upload_interval: Some(Duration::from_millis(200)),
         ..Default::default()
     }
 }

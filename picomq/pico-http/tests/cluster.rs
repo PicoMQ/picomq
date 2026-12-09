@@ -10,8 +10,11 @@ use picomq_http::forward::Forward;
 use picomq_http::{HttpProtocol, RoutingMode, RunningServer, ServeOptions, serve};
 use picomq_listener::testing::Authority;
 use picomq_listener::{Listener, Tls};
-use picomq_metadata::{CommandSink, LocalSink, MetadataCommand, ViewPublisher};
+use picomq_metadata::{
+    CommandSink, LocalSink, MetadataCommand, MetadataResult, Registration, ViewPublisher,
+};
 use picomq_metrics::Metrics;
+use picomq_server::testing::{location, registration};
 use picomq_server::wal::ObjectWal;
 use picomq_server::{CreateCommand, JoinInput, Log, Membership, NodeConfig, PicoNode};
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait};
@@ -823,19 +826,88 @@ async fn nodes_page_by_id_and_filter_by_fenced() {
 }
 
 #[tokio::test]
+async fn nodes_show_their_wal_kind() {
+    let shared = Shared::new();
+    let first = start(1, &shared, Options::default()).await;
+    shared
+        .sink
+        .propose(MetadataCommand::RegisterNode(registration(6, &location(6))))
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+
+    let (nodes, _) = every(&client, &format!("{}/admin/nodes", first.admin())).await;
+
+    let shown: Vec<serde_json::Value> = nodes
+        .iter()
+        .map(|node| serde_json::json!([node["nodeId"], node["walKind"]]))
+        .collect();
+    assert_eq!(
+        serde_json::Value::Array(shown),
+        serde_json::json!([[1, "object"], [6, "disk"]])
+    );
+
+    first.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_fenced_disk_wal_node_is_released_once_fenced_for_its_node_timeout() {
+    let shared = Shared::new();
+    let first = start(1, &shared, Options::default()).await;
+    let registered = shared
+        .sink
+        .propose(MetadataCommand::RegisterNode(Registration {
+            timeout: Duration::from_millis(100),
+            ..registration(6, &location(6))
+        }))
+        .await
+        .unwrap();
+    let MetadataResult::Id(epoch) = registered.result else {
+        panic!("unexpected result {:?}", registered.result);
+    };
+    let heartbeats = first.node.views().load().state.nodes()[&6].heartbeats;
+    shared
+        .sink
+        .propose(MetadataCommand::FenceNode {
+            proposer: Some(first.node.metadata().proposer()),
+            node_id: 6,
+            node_epoch: epoch as i64,
+            heartbeats,
+        })
+        .await
+        .unwrap();
+    let client = reqwest::Client::new();
+    let url = format!("{}/admin/nodes/6/release", first.admin());
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let released: serde_json::Value = loop {
+        let response = client.post(&url).send().await.unwrap();
+        if response.status() == 200 {
+            break response.json().await.unwrap();
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "never released: {}",
+            response.status()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    assert_eq!(
+        released,
+        serde_json::json!({ "nodeId": 6, "nodeEpoch": epoch, "streams": 0 })
+    );
+
+    first.server.shutdown().await;
+}
+
+#[tokio::test]
 async fn transfers_list_the_partitions_and_group_logs_in_flight() {
     let shared = Shared::new();
     let first = start(1, &shared, Options::default()).await;
     shared
         .sink
-        .propose(MetadataCommand::RegisterNode {
-            node_id: 9,
-            node_epoch: 1,
-            http_address: String::new(),
-            slots: 1,
-            protocol_addresses: BTreeMap::new(),
-            wal: String::new(),
-        })
+        .propose(MetadataCommand::RegisterNode(registration(9, "")))
         .await
         .unwrap();
     let mut command = CreateCommand::new("/moving", "text/plain");

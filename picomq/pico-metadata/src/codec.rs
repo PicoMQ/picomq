@@ -2,18 +2,23 @@
 //! order. All integers are little-endian. Strings and blobs are
 //! u32-length-prefixed.
 
+use std::time::Duration;
+
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use s3stream::{
     CommitStreamSetObjectRequest, CompactOperations, CompactStreamObjectRequest, ObjectStreamRange,
     StreamMetadata, StreamObject, StreamState,
 };
 
-use crate::command::{MetadataCommand, MetadataResult, Proposer};
+use crate::command::{MetadataCommand, MetadataResult, Proposer, Registration};
 
-/// Current command/result wire version. Bumped on any layout change. Decoders
-/// Pre-release: no compatibility shims for older layouts. Bump only once
-/// there are real deployments with logs to migrate.
-pub const CODEC_VERSION: u8 = 0;
+/// Current command and result wire version. A layout change bumps it and
+/// keeps reading every earlier version, because a metadata log holds the
+/// commands of the versions that wrote it.
+pub const CODEC_VERSION: u8 = 1;
+
+const TIMEOUT_VERSION: u8 = 1;
+const OPERATOR_VERSION: u8 = 1;
 
 /// Decode failures (corrupt entry, unknown version/type).
 #[derive(Debug, thiserror::Error)]
@@ -40,8 +45,8 @@ pub fn encode_command(command: &MetadataCommand) -> Bytes {
 /// and trailing bytes.
 pub fn decode_command(bytes: &[u8]) -> Result<MetadataCommand, CodecError> {
     let mut buf = bytes;
-    check_version(&mut buf)?;
-    let command = get_command_body(&mut buf)?;
+    let version = get_version(&mut buf)?;
+    let command = get_command_body(&mut buf, version)?;
     ensure_drained(buf)?;
     Ok(command)
 }
@@ -61,11 +66,11 @@ pub fn encode_batch(commands: &[MetadataCommand]) -> Bytes {
 /// Decode a command batch (a full log entry payload).
 pub fn decode_batch(bytes: &[u8]) -> Result<Vec<MetadataCommand>, CodecError> {
     let mut buf = bytes;
-    check_version(&mut buf)?;
+    let version = get_version(&mut buf)?;
     let count = get_u32(&mut buf)? as usize;
     let mut commands = Vec::with_capacity(count.min(1024));
     for _ in 0..count {
-        commands.push(get_command_body(&mut buf)?);
+        commands.push(get_command_body(&mut buf, version)?);
     }
     ensure_drained(buf)?;
     Ok(commands)
@@ -113,7 +118,7 @@ pub fn encode_result(result: &MetadataResult) -> Bytes {
 /// Decode a result.
 pub fn decode_result(bytes: &[u8]) -> Result<MetadataResult, CodecError> {
     let mut buf = bytes;
-    check_version(&mut buf)?;
+    get_version(&mut buf)?;
     let tag = get_u8(&mut buf)?;
     let result = match tag {
         0 => MetadataResult::Unit,
@@ -160,137 +165,195 @@ pub fn decode_result(bytes: &[u8]) -> Result<MetadataResult, CodecError> {
 
 fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
     buf.put_u8(command.type_code());
-    if let Some(proposer) = command.proposer() {
-        buf.put_i32_le(proposer.node_id);
-        buf.put_i64_le(proposer.node_epoch);
-    }
 
     match command {
-        MetadataCommand::RegisterNode {
+        MetadataCommand::RegisterNode(Registration {
             node_id,
             node_epoch,
             http_address,
             slots,
             protocol_addresses,
             wal,
-        } => {
+            timeout,
+        }) => {
             buf.put_i32_le(*node_id);
             buf.put_i64_le(*node_epoch);
             put_str(buf, http_address);
             buf.put_u32_le(*slots);
             put_str_map(buf, protocol_addresses);
             put_str(buf, wal);
+            buf.put_u64_le(picomq_common::millis(*timeout));
         }
-        MetadataCommand::SetNodeSlots { node_id, slots, .. } => {
+        MetadataCommand::SetNodeSlots {
+            proposer,
+            node_id,
+            slots,
+        } => {
+            put_proposer(buf, *proposer);
             buf.put_i32_le(*node_id);
             buf.put_u32_le(*slots);
         }
-        MetadataCommand::Heartbeat { .. } | MetadataCommand::CreateStream { .. } => {}
+        MetadataCommand::Heartbeat { proposer } | MetadataCommand::CreateStream { proposer } => {
+            put_proposer(buf, *proposer);
+        }
         MetadataCommand::FenceNode {
+            proposer,
             node_id,
             node_epoch,
             heartbeats,
-            ..
         } => {
+            put_optional_proposer(buf, *proposer);
             buf.put_i32_le(*node_id);
             buf.put_i64_le(*node_epoch);
             buf.put_u64_le(*heartbeats);
         }
+        MetadataCommand::ReleaseNode {
+            proposer,
+            node_id,
+            node_epoch,
+        } => {
+            put_optional_proposer(buf, *proposer);
+            buf.put_i32_le(*node_id);
+            buf.put_i64_le(*node_epoch);
+        }
         MetadataCommand::OpenStream {
-            stream_id, epoch, ..
+            proposer,
+            stream_id,
+            epoch,
         }
         | MetadataCommand::CloseStream {
-            stream_id, epoch, ..
+            proposer,
+            stream_id,
+            epoch,
         }
         | MetadataCommand::DeleteStream {
-            stream_id, epoch, ..
+            proposer,
+            stream_id,
+            epoch,
         }
         | MetadataCommand::CompleteTransfer {
-            stream_id, epoch, ..
+            proposer,
+            stream_id,
+            epoch,
         } => {
+            put_proposer(buf, *proposer);
             buf.put_u64_le(*stream_id);
             buf.put_i64_le(*epoch);
         }
         MetadataCommand::TrimStream {
+            proposer,
             stream_id,
             epoch,
             new_start_offset,
-            ..
         } => {
+            put_proposer(buf, *proposer);
             buf.put_u64_le(*stream_id);
             buf.put_i64_le(*epoch);
             buf.put_u64_le(*new_start_offset);
         }
         MetadataCommand::PrepareObject {
+            proposer,
             count,
             ttl_ms,
             now_ms,
-            ..
         } => {
+            put_proposer(buf, *proposer);
             buf.put_u32_le(*count);
             buf.put_i64_le(*ttl_ms);
             buf.put_i64_le(*now_ms);
         }
         MetadataCommand::CommitStreamSetObject {
-            request, now_ms, ..
+            proposer,
+            request,
+            now_ms,
         } => {
+            put_proposer(buf, *proposer);
             buf.put_i64_le(*now_ms);
             put_commit_request(buf, request);
         }
         MetadataCommand::CompactStreamObject {
-            request, now_ms, ..
+            proposer,
+            request,
+            now_ms,
         } => {
+            put_proposer(buf, *proposer);
             buf.put_i64_le(*now_ms);
             put_compact_request(buf, request);
         }
-        MetadataCommand::ExpirePreparedObjects { now_ms, .. } => {
+        MetadataCommand::ExpirePreparedObjects { proposer, now_ms } => {
+            put_proposer(buf, *proposer);
             buf.put_i64_le(*now_ms);
         }
-        MetadataCommand::CleanDestroyedObjects { object_ids, .. } => {
+        MetadataCommand::CleanDestroyedObjects {
+            proposer,
+            object_ids,
+        } => {
+            put_proposer(buf, *proposer);
             buf.put_u32_le(object_ids.len() as u32);
             for id in object_ids {
                 buf.put_u64_le(*id);
             }
         }
-        MetadataCommand::PutKv { key, value, .. }
-        | MetadataCommand::PutKvIfAbsent { key, value, .. } => {
+        MetadataCommand::PutKv {
+            proposer,
+            key,
+            value,
+        }
+        | MetadataCommand::PutKvIfAbsent {
+            proposer,
+            key,
+            value,
+        } => {
+            put_proposer(buf, *proposer);
             put_str(buf, key);
             put_blob(buf, value);
         }
-        MetadataCommand::DeleteKv { key, .. } => {
+        MetadataCommand::DeleteKv { proposer, key } => {
+            put_proposer(buf, *proposer);
             put_str(buf, key);
         }
-        MetadataCommand::DeleteKvIfMatches { key, expected, .. } => {
+        MetadataCommand::DeleteKvIfMatches {
+            proposer,
+            key,
+            expected,
+        } => {
+            put_proposer(buf, *proposer);
             put_str(buf, key);
             put_blob(buf, expected);
         }
         MetadataCommand::PutKvIfMatches {
+            proposer,
             key,
             expected,
             value,
-            ..
         } => {
+            put_proposer(buf, *proposer);
             put_str(buf, key);
             put_blob(buf, expected);
             put_blob(buf, value);
         }
         MetadataCommand::TransferStream {
+            proposer,
             stream_id,
             from_node,
             to_node,
-            ..
         } => {
+            put_proposer(buf, *proposer);
             buf.put_u64_le(*stream_id);
             buf.put_i32_le(*from_node);
             buf.put_i32_le(*to_node);
         }
-        MetadataCommand::CreateStreams { count, .. }
-        | MetadataCommand::AllocateProducerIds { count, .. } => {
+        MetadataCommand::CreateStreams { proposer, count }
+        | MetadataCommand::AllocateProducerIds { proposer, count } => {
+            put_proposer(buf, *proposer);
             buf.put_u32_le(*count);
         }
         MetadataCommand::PlaceStream {
-            stream_id, node_id, ..
+            proposer,
+            stream_id,
+            node_id,
         } => {
+            put_proposer(buf, *proposer);
             buf.put_u64_le(*stream_id);
             match node_id {
                 Some(node_id) => {
@@ -303,17 +366,22 @@ fn put_command_body(buf: &mut BytesMut, command: &MetadataCommand) {
     }
 }
 
-fn get_command_body(buf: &mut &[u8]) -> Result<MetadataCommand, CodecError> {
+fn get_command_body(buf: &mut &[u8], version: u8) -> Result<MetadataCommand, CodecError> {
     let type_code = get_u8(buf)?;
     if type_code == 10 {
-        return Ok(MetadataCommand::RegisterNode {
+        return Ok(MetadataCommand::RegisterNode(Registration {
             node_id: get_i32(buf)?,
             node_epoch: get_i64(buf)?,
             http_address: get_str(buf)?,
             slots: get_u32(buf)?,
             protocol_addresses: get_str_map(buf)?,
             wal: get_str(buf)?,
-        });
+            timeout: if version >= TIMEOUT_VERSION {
+                Duration::from_millis(get_u64(buf)?)
+            } else {
+                Duration::ZERO
+            },
+        }));
     }
 
     Ok(match type_code {
@@ -415,7 +483,8 @@ fn get_command_body(buf: &mut &[u8]) -> Result<MetadataCommand, CodecError> {
             stream_id: get_u64(buf)?,
             node_id: match get_u8(buf)? {
                 0 => None,
-                _ => Some(get_i32(buf)?),
+                1 => Some(get_i32(buf)?),
+                other => return Err(CodecError::Corrupt(format!("place stream tag {other}"))),
             },
         },
         19 => MetadataCommand::DeleteKvIfMatches {
@@ -437,7 +506,7 @@ fn get_command_body(buf: &mut &[u8]) -> Result<MetadataCommand, CodecError> {
             proposer: get_proposer(buf)?,
         },
         23 => MetadataCommand::FenceNode {
-            proposer: get_proposer(buf)?,
+            proposer: get_optional_proposer(buf, version)?,
             node_id: get_i32(buf)?,
             node_epoch: get_i64(buf)?,
             heartbeats: get_u64(buf)?,
@@ -446,6 +515,11 @@ fn get_command_body(buf: &mut &[u8]) -> Result<MetadataCommand, CodecError> {
             proposer: get_proposer(buf)?,
             node_id: get_i32(buf)?,
             slots: get_u32(buf)?,
+        },
+        25 => MetadataCommand::ReleaseNode {
+            proposer: get_optional_proposer(buf, version)?,
+            node_id: get_i32(buf)?,
+            node_epoch: get_i64(buf)?,
         },
         other => return Err(CodecError::UnknownCommand(other)),
     })
@@ -579,12 +653,12 @@ fn get_compact_request(buf: &mut &[u8]) -> Result<CompactStreamObjectRequest, Co
 
 // Primitive helpers: every read is bounds-checked, truncation is an error.
 
-fn check_version(buf: &mut &[u8]) -> Result<(), CodecError> {
+fn get_version(buf: &mut &[u8]) -> Result<u8, CodecError> {
     let version = get_u8(buf)?;
-    if version != CODEC_VERSION {
+    if version > CODEC_VERSION {
         return Err(CodecError::UnsupportedVersion(version));
     }
-    Ok(())
+    Ok(version)
 }
 
 fn ensure_drained(buf: &[u8]) -> Result<(), CodecError> {
@@ -633,8 +707,37 @@ fn get_str(buf: &mut &[u8]) -> Result<String, CodecError> {
     Ok(s)
 }
 
+fn put_proposer(buf: &mut BytesMut, proposer: Proposer) {
+    buf.put_i32_le(proposer.node_id);
+    buf.put_i64_le(proposer.node_epoch);
+}
+
 fn get_proposer(buf: &mut &[u8]) -> Result<Proposer, CodecError> {
     Ok(Proposer::new(get_i32(buf)?, get_i64(buf)?))
+}
+
+fn put_optional_proposer(buf: &mut BytesMut, proposer: Option<Proposer>) {
+    match proposer {
+        Some(proposer) => {
+            buf.put_u8(1);
+            put_proposer(buf, proposer);
+        }
+        None => buf.put_u8(0),
+    }
+}
+
+fn get_optional_proposer(buf: &mut &[u8], version: u8) -> Result<Option<Proposer>, CodecError> {
+    if version < OPERATOR_VERSION {
+        return Ok(Some(get_proposer(buf)?));
+    }
+
+    match get_u8(buf)? {
+        0 => Ok(None),
+        1 => Ok(Some(get_proposer(buf)?)),
+        other => Err(CodecError::Corrupt(format!(
+            "optional proposer tag {other}"
+        ))),
+    }
 }
 
 fn put_blob(buf: &mut BytesMut, value: &[u8]) {
@@ -763,7 +866,7 @@ mod tests {
                 proposer: Proposer::new(1, 10),
                 now_ms: 99,
             },
-            MetadataCommand::RegisterNode {
+            MetadataCommand::RegisterNode(Registration {
                 wal: "2@s3://wal/node-7".into(),
                 node_id: 7,
                 node_epoch: 100,
@@ -773,15 +876,15 @@ mod tests {
                     "kafka".to_owned(),
                     "127.0.0.1:9092".to_owned(),
                 )]),
-            },
-            MetadataCommand::RegisterNode {
-                wal: String::new(),
+                timeout: Duration::from_secs(30),
+            }),
+            MetadataCommand::RegisterNode(Registration {
                 node_id: 7,
                 node_epoch: 100,
                 http_address: "".into(),
                 slots: 1,
-                protocol_addresses: Default::default(),
-            },
+                ..Default::default()
+            }),
             MetadataCommand::PlaceStream {
                 proposer: Proposer::new(1, 10),
                 stream_id: 42,
@@ -796,10 +899,26 @@ mod tests {
                 proposer: Proposer::new(7, 100),
             },
             MetadataCommand::FenceNode {
-                proposer: Proposer::new(1, 10),
+                proposer: Some(Proposer::new(1, 10)),
                 node_id: 8,
                 node_epoch: 200,
                 heartbeats: 7,
+            },
+            MetadataCommand::FenceNode {
+                proposer: None,
+                node_id: 8,
+                node_epoch: 200,
+                heartbeats: 7,
+            },
+            MetadataCommand::ReleaseNode {
+                proposer: Some(Proposer::new(1, 10)),
+                node_id: 8,
+                node_epoch: 200,
+            },
+            MetadataCommand::ReleaseNode {
+                proposer: None,
+                node_id: 8,
+                node_epoch: 200,
             },
             MetadataCommand::SetNodeSlots {
                 proposer: Proposer::new(1, 10),
@@ -908,6 +1027,65 @@ mod tests {
     }
 
     #[test]
+    fn a_version_0_batch_decodes_with_no_timeout() {
+        let written = hex::decode("00020000000a010000000a000000000000001d000000687474703a2f2f7069636f2d312e7069636f6d712e696e7465726e616c0200000001000000050000006b61666b611a0000006b61666b612e7069636f6d712e696e7465726e616c3a39303932120000002d314073333a2f2f6275636b65742f77616c0a02000000140000000000000000000000010000000000000000000000").unwrap();
+
+        let commands = decode_batch(&written).unwrap();
+
+        assert_eq!(
+            commands,
+            [
+                MetadataCommand::RegisterNode(Registration {
+                    node_id: 1,
+                    node_epoch: 10,
+                    http_address: "http://pico-1.picomq.internal".into(),
+                    slots: 2,
+                    protocol_addresses: std::collections::BTreeMap::from([(
+                        "kafka".to_owned(),
+                        "kafka.picomq.internal:9092".to_owned(),
+                    )]),
+                    wal: "-1@s3://bucket/wal".into(),
+                    ..Default::default()
+                }),
+                MetadataCommand::RegisterNode(Registration {
+                    node_id: 2,
+                    node_epoch: 20,
+                    slots: 1,
+                    ..Default::default()
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_version_0_fence_decodes_with_its_proposer() {
+        let mut written = vec![0u8, 23];
+        written.extend(1i32.to_le_bytes());
+        written.extend(10i64.to_le_bytes());
+        written.extend(8i32.to_le_bytes());
+        written.extend(200i64.to_le_bytes());
+        written.extend(7u64.to_le_bytes());
+
+        let command = decode_command(&written).unwrap();
+
+        assert_eq!(
+            command,
+            MetadataCommand::FenceNode {
+                proposer: Some(Proposer::new(1, 10)),
+                node_id: 8,
+                node_epoch: 200,
+                heartbeats: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn a_command_is_written_at_the_current_version() {
+        assert_eq!(encode_command(&all_commands()[0])[0], CODEC_VERSION);
+        assert_eq!(encode_batch(&all_commands())[0], CODEC_VERSION);
+    }
+
+    #[test]
     fn rejects_unknown_version_type_and_tag() {
         let mut bytes = encode_command(&all_commands()[0]).to_vec();
         bytes[0] = CODEC_VERSION + 1;
@@ -917,7 +1095,7 @@ mod tests {
         ));
 
         // Unknown codes must be rejected, never misparsed.
-        for type_code in [0u8, 25, 200] {
+        for type_code in [0u8, 26, 200] {
             let bytes = [CODEC_VERSION, type_code];
             assert!(matches!(
                 decode_command(&bytes),
@@ -929,6 +1107,41 @@ mod tests {
         assert!(matches!(
             decode_result(&bytes),
             Err(CodecError::UnknownResult(4))
+        ));
+
+        // Option tags must be 0 or 1, never silently treated as Some.
+        for command in [
+            MetadataCommand::FenceNode {
+                proposer: Some(Proposer::new(1, 10)),
+                node_id: 8,
+                node_epoch: 200,
+                heartbeats: 7,
+            },
+            MetadataCommand::ReleaseNode {
+                proposer: Some(Proposer::new(1, 10)),
+                node_id: 8,
+                node_epoch: 200,
+            },
+        ] {
+            let mut bytes = encode_command(&command).to_vec();
+            bytes[2] = 2;
+            assert!(matches!(
+                decode_command(&bytes),
+                Err(CodecError::Corrupt(_))
+            ));
+        }
+
+        let mut place = encode_command(&MetadataCommand::PlaceStream {
+            proposer: Proposer::new(1, 10),
+            stream_id: 43,
+            node_id: Some(2),
+        })
+        .to_vec();
+        // version (1) + type_code (1) + proposer (4 + 8) + stream_id (8) = index 22
+        place[22] = 2;
+        assert!(matches!(
+            decode_command(&place),
+            Err(CodecError::Corrupt(_))
         ));
     }
 
@@ -993,18 +1206,28 @@ mod tests {
                 "[a-z/]{0,32}",
                 1u32..8,
                 proptest::collection::btree_map("[a-z]{1,8}", "[a-z:]{0,16}", 0..3),
-                "[a-z0-9@:/]{0,24}"
+                "[a-z0-9@:/]{0,24}",
+                any::<u32>()
             )
                 .prop_map(
-                    |(node_id, node_epoch, http_address, slots, protocol_addresses, wal)| {
-                        MetadataCommand::RegisterNode {
+                    |(
+                        node_id,
+                        node_epoch,
+                        http_address,
+                        slots,
+                        protocol_addresses,
+                        wal,
+                        timeout,
+                    )| {
+                        MetadataCommand::RegisterNode(Registration {
                             wal,
                             node_id,
                             node_epoch,
                             http_address,
                             slots,
                             protocol_addresses,
-                        }
+                            timeout: Duration::from_millis(u64::from(timeout)),
+                        })
                     }
                 ),
             (any::<u64>(), any::<Option<i32>>()).prop_map(|(stream_id, node_id)| {
@@ -1024,14 +1247,31 @@ mod tests {
                 any::<i64>(),
                 any::<i32>(),
                 any::<i64>(),
-                any::<u64>()
+                any::<u64>(),
+                any::<bool>()
             )
-                .prop_map(|(by, by_epoch, node_id, node_epoch, heartbeats)| {
-                    MetadataCommand::FenceNode {
-                        proposer: Proposer::new(by, by_epoch),
+                .prop_map(
+                    |(by, by_epoch, node_id, node_epoch, heartbeats, operator)| {
+                        MetadataCommand::FenceNode {
+                            proposer: (!operator).then_some(Proposer::new(by, by_epoch)),
+                            node_id,
+                            node_epoch,
+                            heartbeats,
+                        }
+                    }
+                ),
+            (
+                any::<i32>(),
+                any::<i64>(),
+                any::<i32>(),
+                any::<i64>(),
+                any::<bool>()
+            )
+                .prop_map(|(by, by_epoch, node_id, node_epoch, operator)| {
+                    MetadataCommand::ReleaseNode {
+                        proposer: (!operator).then_some(Proposer::new(by, by_epoch)),
                         node_id,
                         node_epoch,
-                        heartbeats,
                     }
                 }),
             (any::<i32>(), any::<i64>(), any::<i32>(), any::<u32>()).prop_map(

@@ -1,24 +1,59 @@
-region     = "us-east-1"
-project    = "picomq"
-node_count = 2
-domain     = "picomq.internal"
-image      = "ghcr.io/picomq/picomq:latest"
+region  = "us-east-1"
+project = "picomq"
+domain  = "picomq.internal"
 
-db_password = "change-me"
+# The image every node runs. An image in ECR needs no registry credentials.
+image = "ghcr.io/picomq/picomq:latest"
 
-# Existing VPC. Omit vpc_id and private_subnet_ids to create a network instead.
-vpc_id = "vpc-xxxxxxxx"
-private_subnet_ids = [
-  "subnet-aaaaaaaa",
-  "subnet-bbbbbbbb",
-]
+node_count = 3
 
-# Optional. Omit to generate and store a bootstrap token in Secrets Manager.
+# Existing VPC. Omit vpc_id and private_subnet_ids to create a network with two private subnets.
+# vpc_id = "vpc-xxxxxxxx"
+# private_subnet_ids = [
+#   "subnet-aaaaaaaa",
+#   "subnet-bbbbbbbb",
+# ]
+# create_s3_endpoint = true
+
+# Networks allowed to reach the protocol, admin and Kafka ports besides the VPC itself.
+# allowed_cidrs = ["10.8.0.0/16"]
+
+# Existing Postgres. Omit to create an RDS instance.
+# postgres_url = "postgres://picomq:secret@db.example.com:5432/picomq"
+
+# The created RDS instance.
+# postgres_multi_az       = true
+# postgres_instance_class = "db.t4g.micro"
+
+# Existing bucket. Omit to create one.
+# bucket = "my-picomq-data"
+
+# Bootstrap token, stored in Secrets Manager. Omit to generate one.
 # bootstrap_token = "BASE64URL(id).BASE64URL(32bytes)"
 
-# create_s3_endpoint = true
-# force_destroy      = false
-# db_multi_az        = true
-# db_instance_class  = "db.t4g.micro"
-# task_cpu           = 512
-# task_memory        = 1024
+# FARGATE runs each node as an ECS task of this size and architecture.
+# launch_type      = "FARGATE"
+# cpu_architecture = "X86_64"
+# task_cpu         = 512
+# task_memory      = 1024
+
+# EC2 runs the same image on an instance. The instance type sets the architecture.
+# launch_type   = "EC2"
+# instance_type = "m7i.large"
+
+# Disk WAL. Each node gets one volume of its own and acknowledges writes from it. Needs launch_type EC2.
+# gp3 is the default. io2 has lower, steadier write latency and costs more.
+# wal             = "disk"
+# wal_volume_type = "gp3"
+# wal_volume_size = 20
+# wal_volume_iops = 3000
+
+# Extra PICO_ settings for every node. On EC2 a change replaces the instances.
+# settings = {
+#   PICO_WAL_UPLOAD_INTERVAL_MS = "1000"
+#   PICO_NODE_TIMEOUT_SEC       = "10"
+# }
+
+# Lets terraform destroy remove the bucket contents, the secrets and the database
+# without a final snapshot.
+# force_destroy = true

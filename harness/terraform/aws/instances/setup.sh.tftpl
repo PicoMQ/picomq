@@ -1,0 +1,27 @@
+#!/bin/bash
+set -euo pipefail
+
+dnf install -y docker
+systemctl enable --now docker
+
+cat > /usr/local/bin/picomq-secret <<'SECRET'
+#!/bin/bash
+set -euo pipefail
+
+exec aws secretsmanager get-secret-value --region ${region} --secret-id "$1" --query SecretString --output text
+SECRET
+
+cat > /usr/local/bin/picomq-pull <<'PULL'
+#!/bin/bash
+set -euo pipefail
+
+%{ if ecr != null ~}
+if ! login=$(aws ecr get-login-password --region ${ecr.region} | docker login --username AWS --password-stdin ${ecr.registry} 2>&1); then
+  echo "$login" >&2
+  exit 1
+fi
+%{ endif ~}
+docker pull --quiet ${image} >/dev/null
+PULL
+
+chmod +x /usr/local/bin/picomq-secret /usr/local/bin/picomq-pull

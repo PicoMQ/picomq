@@ -64,8 +64,8 @@ pub struct ServeArgs {
     )]
     storage: String,
 
-    /// WAL location: a bucket URI, or a postgres:// URL to keep the WAL in
-    /// Postgres. Defaults to the data bucket with its own bucket id
+    /// WAL location: a bucket URI, or a disk of this node only as
+    /// `0@disk:///dev/...`. Defaults to the data bucket with its own bucket id
     #[arg(long, env = "PICO_WAL", allow_hyphen_values = true)]
     wal: Option<String>,
 
@@ -92,6 +92,7 @@ pub struct ServeArgs {
     heartbeat_interval_sec: u64,
 
     /// Seconds a node may miss heartbeats before its partitions fail over.
+    /// A node with a disk WAL that misses them this long pauses writes
     #[arg(long, env = "PICO_NODE_TIMEOUT_SEC", default_value_t = 30)]
     node_timeout_sec: u64,
 
@@ -133,6 +134,7 @@ pub struct ServeArgs {
     wal_upload_threshold: Option<u64>,
 
     /// Upload buffered WAL this often even below the threshold. 0 disables it.
+    /// Defaults to 10000 with a disk WAL and to 0 with a WAL in a bucket
     #[arg(long, env = "PICO_WAL_UPLOAD_INTERVAL_MS")]
     wal_upload_interval_ms: Option<u64>,
 
@@ -220,9 +222,6 @@ impl ServeArgs {
         if let Some(threshold) = self.wal_upload_threshold {
             engine.wal_upload_threshold = threshold;
         }
-        if let Some(interval) = self.wal_upload_interval_ms {
-            engine.wal_upload_interval_ms = interval;
-        }
 
         let bootstrap_token = match (self.auth_bootstrap_token, self.auth_bootstrap_token_file) {
             (token @ Some(_), None) => token,
@@ -251,6 +250,7 @@ impl ServeArgs {
             meta_backend: MetaBackend::parse(&self.meta_url)?,
             storage_uri: self.storage,
             wal_uri: self.wal,
+            wal_upload_interval: self.wal_upload_interval_ms.map(Duration::from_millis),
             cluster_id: self.cluster_id,
             routing_mode: match self.routing {
                 RoutingArg::Redirect => RoutingMode::Redirect,

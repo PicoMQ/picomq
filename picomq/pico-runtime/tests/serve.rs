@@ -28,10 +28,7 @@ fn config(dir: &Path, protocol: HttpProtocol, node_epoch: i64) -> ServerConfig {
             .unwrap(),
         storage_uri: format!("1@file://{}", dir.join("objects").display()),
         wal_uri: Some(format!("2@file://{}", dir.join("wal").display())),
-        engine: s3stream::Config {
-            wal_upload_interval_ms: 200,
-            ..Default::default()
-        },
+        wal_upload_interval: Some(Duration::from_millis(200)),
         ..Default::default()
     }
 }
@@ -196,6 +193,20 @@ async fn liveness_settings_are_validated() {
             Err(RuntimeError::Liveness { .. })
         ));
     }
+}
+
+#[tokio::test]
+async fn an_upload_interval_set_on_the_engine_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut misplaced = config(dir.path(), HttpProtocol::Pico, 1);
+    misplaced.engine.wal_upload_interval_ms = 1_000;
+
+    let refused = picomq_runtime::start(misplaced).await;
+
+    assert!(matches!(
+        refused,
+        Err(RuntimeError::EngineUploadInterval { interval_ms: 1_000 })
+    ));
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 use std::future::Future;
 use std::time::Duration;
 
-use crate::error::Result;
+use crate::error::{ClientError, Result};
 
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {
@@ -31,36 +31,57 @@ impl RetryPolicy {
     }
 
     fn backoff(&self, attempt: u32) -> Duration {
-        if self.initial_backoff.is_zero() || attempt == 0 {
+        if self.initial_backoff.is_zero() || self.max_backoff.is_zero() {
             return Duration::ZERO;
         }
-        let millis = self.initial_backoff.as_millis() as f64
-            * self
-                .multiplier
-                .powi(i32::try_from(attempt - 1).unwrap_or(i32::MAX));
-        Duration::from_millis(millis as u64).min(self.max_backoff)
+        let max = self.max_backoff;
+        if !self.multiplier.is_finite() || self.multiplier <= 0.0 {
+            return self.initial_backoff.min(max);
+        }
+        let exp = i32::try_from(attempt).unwrap_or(i32::MAX);
+        let scaled = self.initial_backoff.as_secs_f64() * self.multiplier.powi(exp);
+        if !scaled.is_finite() || scaled >= max.as_secs_f64() {
+            return max;
+        }
+        Duration::try_from_secs_f64(scaled).unwrap_or(max).min(max)
     }
 
     pub fn delay(&self, attempt: u32) -> Option<Duration> {
-        (attempt + 1 < self.max_attempts).then(|| self.backoff(attempt + 1))
+        (attempt.saturating_add(1) < self.max_attempts).then(|| self.backoff(attempt))
     }
 
-    pub async fn run<T, F, Fut>(&self, mut operation: F) -> Result<T>
+    pub(crate) async fn run_if<T, F, Fut, P>(
+        &self,
+        mut should_retry: P,
+        mut operation: F,
+    ) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: Future<Output = Result<T>>,
+        P: FnMut(&ClientError) -> bool,
+    {
+        let mut attempt = 0u32;
+        loop {
+            match operation().await {
+                Ok(value) => return Ok(value),
+                Err(error) if should_retry(&error) => match self.delay(attempt) {
+                    Some(delay) => {
+                        tokio::time::sleep(delay).await;
+                        attempt = attempt.saturating_add(1);
+                    }
+                    None => return Err(error),
+                },
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    pub async fn run<T, F, Fut>(&self, operation: F) -> Result<T>
     where
         F: FnMut() -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let mut attempt = 1;
-        loop {
-            match operation().await {
-                Ok(value) => return Ok(value),
-                Err(error) if attempt < self.max_attempts && error.retryable() => {
-                    tokio::time::sleep(self.backoff(attempt)).await;
-                    attempt += 1;
-                }
-                Err(error) => return Err(error),
-            }
-        }
+        self.run_if(ClientError::retryable, operation).await
     }
 }
 
@@ -108,5 +129,20 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert_eq!(calls.load(Ordering::Relaxed), 1, "404 is not retryable");
+    }
+
+    #[test]
+    fn backoff_preserves_sub_ms_and_saturates_large_attempts() {
+        let policy = RetryPolicy {
+            max_attempts: u32::MAX,
+            initial_backoff: Duration::from_micros(500),
+            max_backoff: Duration::from_millis(10),
+            multiplier: 2.0,
+        };
+        assert_eq!(policy.delay(0), Some(Duration::from_micros(500)));
+        assert_eq!(policy.delay(1), Some(Duration::from_millis(1)));
+        assert_eq!(policy.delay(1000), Some(Duration::from_millis(10)));
+        assert_eq!(policy.delay(u32::MAX - 2), Some(Duration::from_millis(10)));
+        assert_eq!(policy.delay(u32::MAX - 1), None);
     }
 }

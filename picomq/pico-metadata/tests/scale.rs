@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use picomq_metadata::{MetadataCommand, MetadataState, Proposer, apply};
+use picomq_metadata::{MetadataCommand, MetadataState, Proposer, Registration, apply};
 
 const NODE_A: i32 = 1;
 const NODE_B: i32 = 2;
@@ -20,14 +20,12 @@ fn build(total: u64, open_every: u64) -> MetadataState {
     for node_id in [NODE_A, NODE_B] {
         apply(
             &mut state,
-            &MetadataCommand::RegisterNode {
-                wal: String::new(),
+            &MetadataCommand::RegisterNode(Registration {
                 node_id,
                 node_epoch: EPOCH,
-                http_address: String::new(),
                 slots: 1,
-                protocol_addresses: Default::default(),
-            },
+                ..Default::default()
+            }),
         )
         .unwrap();
     }

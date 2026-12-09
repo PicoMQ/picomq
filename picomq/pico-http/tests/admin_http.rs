@@ -322,6 +322,40 @@ async fn update_node_slots() {
 }
 
 #[tokio::test]
+async fn a_release_of_an_unknown_node_is_not_found() {
+    let server = common::picomq_server().await;
+
+    let unknown = release(&server, 99).await;
+
+    assert_eq!(unknown.status(), 404);
+}
+
+#[tokio::test]
+async fn a_node_does_not_release_itself() {
+    let server = common::picomq_server().await;
+
+    let itself = release(&server, 1).await;
+
+    assert_eq!(itself.status(), 400);
+    let body: serde_json::Value = itself.json().await.unwrap();
+    assert!(
+        body["error"].as_str().unwrap().contains("this node"),
+        "{body}"
+    );
+}
+
+async fn release(server: &common::TestServer, node_id: i32) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!(
+            "{}/admin/nodes/{node_id}/release",
+            server.admin_url
+        ))
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
 async fn transfer_validation() {
     let server = common::picomq_server().await;
     let client = reqwest::Client::new();

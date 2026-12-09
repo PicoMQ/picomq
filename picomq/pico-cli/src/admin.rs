@@ -70,28 +70,26 @@ pub enum AdminCommand {
         #[arg(long)]
         slots: u32,
     },
+    /// End a fenced disk WAL node's ownership, so its streams continue
+    /// on other nodes. Writes that node acknowledged and had not uploaded
+    /// are lost. Refused until the node was fenced for its node timeout.
+    Release {
+        node: i32,
+        /// Confirms that the writes still only on that node's disk may be lost.
+        #[arg(long)]
+        yes: bool,
+        /// Release through the metadata log instead of a running node, when no
+        /// other node runs. Refused if the node heartbeats within its node timeout.
+        #[arg(long)]
+        meta_url: Option<String>,
+    },
 }
 
 pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
-    let token = match args.token {
-        Some(token) => Some(token),
-        None => match std::env::var("PICO_TOKEN") {
-            Ok(token) => Some(token),
-            Err(_) => crate::auth::lookup(&crate::auth::profile_name(None)?)?,
-        },
-    };
-    let api = Api {
-        base: args.admin_endpoint.trim_end_matches('/').to_owned(),
-        http: picomq_client::http_client(&ClientConfig {
-            ca_certificate: flags.ca_certificate()?,
-            ..Default::default()
-        })
-        .map_err(|error| error.to_string())?,
-        token,
-    };
+    let connect = || Api::connect(&args.admin_endpoint, args.token.as_deref(), flags);
     match args.command {
         AdminCommand::Cluster => {
-            let body = api.get("/admin/cluster").await?;
+            let body = connect()?.get("/admin/cluster").await?;
             if args.json {
                 return print_json(&body);
             }
@@ -114,13 +112,13 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             );
         }
         AdminCommand::Nodes => {
-            let nodes = api.every("/admin/nodes").await?;
+            let nodes = connect()?.every("/admin/nodes").await?;
             if args.json {
                 return print_json(&Value::Array(nodes));
             }
             for node in &nodes {
                 println!(
-                    "node={} epoch={} address={} slots={} open={} closed={} fenced={}{}",
+                    "node={} epoch={} address={} slots={} open={} closed={} fenced={} wal_kind={} timeout_ms={}{}",
                     node["nodeId"],
                     node["nodeEpoch"],
                     node["advertisedAddress"].as_str().unwrap_or("-"),
@@ -128,6 +126,8 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                     node["openingCount"],
                     node["placedCount"],
                     node["fenced"],
+                    node["walKind"].as_str().unwrap_or("-"),
+                    node["timeoutMs"],
                     if node["local"] == Value::Bool(true) {
                         " (this node)"
                     } else {
@@ -137,7 +137,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             }
         }
         AdminCommand::Transfers => {
-            let transfers = api.every("/admin/transfers").await?;
+            let transfers = connect()?.every("/admin/transfers").await?;
             if args.json {
                 return print_json(&Value::Array(transfers));
             }
@@ -155,7 +155,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             }
         }
         AdminCommand::Stream { stream, partition } => {
-            let body = api.get(&partition_path(&stream, partition)).await?;
+            let body = connect()?.get(&partition_path(&stream, partition)).await?;
             if args.json {
                 return print_json(&body);
             }
@@ -184,6 +184,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             partition,
             wait,
         } => {
+            let api = connect()?;
             let mut request = serde_json::json!({ "topic": stream, "toNode": to_node });
             if let Some(partition) = partition {
                 request["partition"] = partition.into();
@@ -207,13 +208,40 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             }
         }
         AdminCommand::SetSlots { node, slots } => {
-            let body = api
+            let body = connect()?
                 .post(
                     &format!("/admin/nodes/{node}"),
                     &serde_json::json!({ "slots": slots }),
                 )
                 .await?;
             note(format!("node={} slots={}", body["nodeId"], body["slots"]));
+            if args.json {
+                return print_json(&body);
+            }
+        }
+        AdminCommand::Release {
+            node,
+            yes,
+            meta_url,
+        } => {
+            if !yes {
+                return Err(format!(
+                    "releasing node {node} gives up the writes it acknowledged and had not uploaded. Pass --yes to go ahead"
+                ));
+            }
+
+            let body = match meta_url {
+                Some(meta_url) => release_through_metadata(&meta_url, node).await?,
+                None => {
+                    connect()?
+                        .post(&format!("/admin/nodes/{node}/release"), &Value::Null)
+                        .await?
+                }
+            };
+            note(format!(
+                "node={} epoch={} streams={}",
+                body["nodeId"], body["nodeEpoch"], body["streams"]
+            ));
             if args.json {
                 return print_json(&body);
             }
@@ -229,6 +257,28 @@ struct Api {
 }
 
 impl Api {
+    fn connect(
+        admin_endpoint: &str,
+        token: Option<&str>,
+        flags: &Endpoint,
+    ) -> Result<Self, String> {
+        let token = match token {
+            Some(token) => Some(token.to_owned()),
+            None => match std::env::var("PICO_TOKEN") {
+                Ok(token) => Some(token),
+                Err(_) => crate::auth::lookup(&crate::auth::profile_name(None)?)?,
+            },
+        };
+        Ok(Self {
+            base: admin_endpoint.trim_end_matches('/').to_owned(),
+            http: picomq_client::http_client(&ClientConfig {
+                ca_certificate: flags.ca_certificate()?,
+                ..Default::default()
+            })
+            .map_err(|error| error.to_string())?,
+            token,
+        })
+    }
     fn credentialed(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         match &self.token {
             Some(token) => request.bearer_auth(token),
@@ -321,6 +371,23 @@ async fn await_transfer(
         }
         tokio::time::sleep(TRANSFER_WAIT_POLL).await;
     }
+}
+
+async fn release_through_metadata(meta_url: &str, node: i32) -> Result<Value, String> {
+    let backend =
+        picomq_runtime::MetaBackend::parse(meta_url).map_err(|error| error.to_string())?;
+    note(format!(
+        "checking that node {node} stays silent for its node timeout, then releasing it"
+    ));
+    let released = picomq_runtime::release_through_metadata(&backend, node)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    Ok(serde_json::json!({
+        "nodeId": released.node.node_id,
+        "nodeEpoch": released.node.node_epoch,
+        "streams": released.streams,
+    }))
 }
 
 fn print_json(body: &Value) -> Result<i32, String> {

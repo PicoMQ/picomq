@@ -60,4 +60,19 @@ async fn admin_commands() {
     // The target node is not registered, so the proposal is rejected.
     let rejected = admin(&server, &["transfer", "/streams/adm", "--to-node", "9"]);
     assert_eq!(rejected.code, 1, "{}", rejected.stderr);
+
+    let unconfirmed = admin(&server, &["release", "1"]);
+    assert_eq!(unconfirmed.code, 1, "{}", unconfirmed.stderr);
+    assert!(
+        unconfirmed.stderr.contains("Pass --yes"),
+        "{}",
+        unconfirmed.stderr
+    );
+
+    let own = admin(&server, &["release", "1", "--yes"]);
+    assert_eq!(own.code, 1, "{}", own.stderr);
+    assert!(own.stderr.contains("400"), "{}", own.stderr);
+
+    let unknown = admin(&server, &["release", "9", "--yes"]);
+    assert_eq!(unknown.code, 1, "{}", unknown.stderr);
 }
