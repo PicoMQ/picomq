@@ -9,9 +9,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use picomq_auth::Operation;
+use picomq_common::page::Page;
 use picomq_server::{
-    AppendCommand, Log, LogRecord, OffsetToken, Page, ServiceError, StreamRecord, Topic,
-    partition_log,
+    AppendCommand, Log, LogRecord, OffsetToken, ServiceError, StreamRecord, Topic, partition_log,
 };
 use serde_json::{Value, json};
 
