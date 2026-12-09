@@ -6,9 +6,9 @@ use kafka_protocol::messages::delete_records_response::{
     DeleteRecordsPartitionResult, DeleteRecordsResponse, DeleteRecordsTopicResult,
 };
 use kafka_protocol::protocol::Decodable;
-use picomq_server::Topic;
 
 use picomq_auth::Operation;
+use picomq_core::topic::Topic;
 
 use crate::broker::BrokerContext;
 use crate::dispatch::RequestContext;

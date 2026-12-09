@@ -4,7 +4,8 @@ use kafka_protocol::messages::create_partitions_response::{
     CreatePartitionsResponse, CreatePartitionsTopicResult,
 };
 use kafka_protocol::protocol::{Decodable, StrBytes};
-use picomq_server::{MAX_NEW_PARTITIONS, UpdateTopicCommand};
+use picomq_core::topic::MAX_NEW_PARTITIONS;
+use picomq_server::UpdateTopicCommand;
 
 use picomq_auth::Operation;
 

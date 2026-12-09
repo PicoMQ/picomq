@@ -3,16 +3,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use picomq_core::record::{LogRecord, batch_header, encode_batch};
+use picomq_core::topic::{MAX_NEW_PARTITIONS, Retention, Topic};
 use picomq_metadata::sink::Proposed;
 use picomq_metadata::{
     CommandSink, LocalSink, MetadataCommand, MetadataError, MetadataState, ViewPublisher, apply,
 };
 use picomq_server::ownership::OwnershipService as _;
-use picomq_server::record::encode_batch;
 use picomq_server::wal::ObjectWal;
 use picomq_server::{
-    AppendBatchResult, AppendCommand, CreateCommand, ErrorKind, Log, LogRecord, MAX_NEW_PARTITIONS,
-    NodeConfig, OffsetToken, PicoNode, Retention, ServiceError, Topic, Topics, partition_log,
+    AppendBatchResult, AppendCommand, CreateCommand, ErrorKind, Log, NodeConfig, OffsetToken,
+    PicoNode, ServiceError, Topics, partition_log,
 };
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait, StreamState};
 
@@ -132,11 +133,7 @@ async fn create_append_read_close_via_topics() {
         .map(|r| r.record.value.as_deref().unwrap())
         .collect();
     assert_eq!(values, [b"a".as_slice(), b"bb", b"ccc"]);
-    let offsets: Vec<u64> = all
-        .records
-        .iter()
-        .map(|r| r.offset.record_offset())
-        .collect();
+    let offsets: Vec<u64> = all.records.iter().map(|r| r.offset).collect();
     assert_eq!(offsets, [0, 1, 2]);
     assert!(all.up_to_date);
 
@@ -222,7 +219,7 @@ async fn concurrent_producers_on_one_topic_pipeline() {
     assert_eq!(all.records.len(), 128);
     assert!(all.up_to_date);
     for (i, record) in all.records.iter().enumerate() {
-        assert_eq!(record.offset.record_offset(), i as u64, "offsets dense");
+        assert_eq!(record.offset, i as u64, "offsets dense");
     }
     for producer in 0..8u8 {
         let seen: Vec<u8> = all
@@ -250,7 +247,7 @@ async fn list_and_match_seq_via_topics() {
         topics.create(create(name, "text/plain")).await.unwrap();
     }
 
-    let names = |page: &picomq_server::Page<String, picomq_server::Topic>| -> Vec<String> {
+    let names = |page: &picomq_server::Page<String, picomq_core::topic::Topic>| -> Vec<String> {
         page.items
             .iter()
             .map(|(_, topic)| topic.name.spelling().to_owned())
@@ -891,7 +888,7 @@ async fn kafka_batch_append_read_and_idempotency() {
         .map(|r| r.record.value.as_deref().unwrap())
         .collect();
     assert_eq!(values, [b"k2", b"k3"]);
-    assert_eq!(records.records[0].offset.record_offset(), 1);
+    assert_eq!(records.records[0].offset, 1);
     assert!(records.up_to_date);
 
     let id = created.meta.topic.id;
@@ -899,7 +896,7 @@ async fn kafka_batch_append_read_and_idempotency() {
     assert_eq!(by_id.name.spelling(), "/topics/demo");
     assert!(
         topics
-            .by_id(&picomq_server::TopicId([7u8; 16]))
+            .by_id(&picomq_core::topic::TopicId([7u8; 16]))
             .await
             .unwrap()
             .is_none()
@@ -1013,11 +1010,7 @@ async fn http_and_kafka_writers_share_one_log() {
         .map(|r| r.record.value.as_deref().unwrap())
         .collect();
     assert_eq!(values, [b"h1", b"h2", b"k1", b"h3"]);
-    let offsets: Vec<u64> = all
-        .records
-        .iter()
-        .map(|r| r.offset.record_offset())
-        .collect();
+    let offsets: Vec<u64> = all.records.iter().map(|r| r.offset).collect();
     assert_eq!(offsets, [0, 1, 2, 3]);
 
     let ts: Vec<i64> = all.records.iter().map(|r| r.record.timestamp_ms).collect();
@@ -1039,7 +1032,7 @@ async fn http_and_kafka_writers_share_one_log() {
         [(0, 2), (2, 3), (3, 4)]
     );
     for batch in &batches.batches {
-        let header = picomq_server::record::batch_header(&batch.payload).unwrap();
+        let header = batch_header(&batch.payload).unwrap();
         assert_eq!(header.base_offset, batch.base_offset);
         assert_eq!(header.record_count, batch.count);
     }
@@ -1140,7 +1133,7 @@ async fn kafka_multi_batch_spans() {
         .await
         .unwrap();
     assert_eq!(records.records.len(), 5);
-    assert_eq!(records.records[4].offset.record_offset(), 4);
+    assert_eq!(records.records[4].offset, 4);
 
     let with_producer = kafka_batch(Some((9, 0, 0)), &[b"x"]);
     let rejected = produce(
@@ -1323,8 +1316,9 @@ async fn a_filtered_list_spends_its_budget_and_resumes() {
             .await
             .unwrap();
     }
-    let wanted =
-        |topic: &picomq_server::Topic| ["/page/15", "/page/25"].contains(&topic.name.spelling());
+    let wanted = |topic: &picomq_core::topic::Topic| {
+        ["/page/15", "/page/25"].contains(&topic.name.spelling())
+    };
 
     let first = topics.list("/page/", None, 1, wanted);
     assert!(first.items.is_empty());
@@ -2361,13 +2355,13 @@ async fn timestamp_lookups_skip_records_trimmed_inside_a_batch() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(found.offset.record_offset(), 1);
+    assert_eq!(found.offset, 1);
     let newest = topics
         .record_with_max_timestamp(&topic, 0)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(newest.offset.record_offset(), 1);
+    assert_eq!(newest.offset, 1);
 
     node.close().await;
 }
@@ -2441,7 +2435,7 @@ async fn the_max_timestamp_is_found_before_a_later_older_batch() {
     let log = log_of(&topics, "/skewed").await;
     let stream_id = node.service().stream_id(&log).unwrap().unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while node.views().load().state.object_spans(stream_id).is_empty() {
+    while node.views().load().state.extents(stream_id).is_empty() {
         assert!(tokio::time::Instant::now() < deadline, "no upload");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -2455,7 +2449,7 @@ async fn the_max_timestamp_is_found_before_a_later_older_batch() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(newest.offset.record_offset(), 1);
+    assert_eq!(newest.offset, 1);
     assert_eq!(newest.record.timestamp_ms, 500);
 
     node.close().await;
@@ -2480,7 +2474,7 @@ async fn append_object(node: &PicoNode, name: &str, value: &[u8], objects: usize
     let stream_id = node.service().stream_id(&log).unwrap().unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while node.views().load().state.object_spans(stream_id).len() < objects {
+    while node.views().load().state.extents(stream_id).len() < objects {
         assert!(tokio::time::Instant::now() < deadline, "no upload");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -2608,7 +2602,7 @@ async fn retention_bytes_keeps_the_newest_object_of_an_open_partition() {
         .unwrap();
     append_object(&node, "/sized", b"first", 1).await;
     let stream_id = append_object(&node, "/sized", b"second", 2).await;
-    let spans = node.views().load().state.object_spans(stream_id);
+    let spans = node.views().load().state.extents(stream_id);
     let retention = Retention {
         ms: None,
         bytes: Some(spans[1].bytes),

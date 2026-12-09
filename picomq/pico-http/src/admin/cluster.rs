@@ -8,8 +8,9 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use picomq_auth::Operation;
+use picomq_core::topic::Topic;
 use picomq_metadata::PendingTransfer;
-use picomq_server::{Log, Page, ServiceError, Topic, partition_log};
+use picomq_server::{Log, Page, ServiceError, partition_log};
 use serde_json::{Value, json};
 
 use super::{AdminState, missing_topic};

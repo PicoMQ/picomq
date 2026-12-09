@@ -3764,7 +3764,7 @@ async fn topic_configs_set_describe_and_remove_retention() {
         alter_config(&broker, "events", "retention.bytes", 0, Some("-1"), false).await,
         0
     );
-    assert_eq!(retention().await, picomq_server::Retention::default());
+    assert_eq!(retention().await, picomq_core::topic::Retention::default());
 
     let described = describe_configs(&broker, 2, "events", Some(&["retention.ms"])).await;
     assert_eq!(described.configs[0].value.as_deref(), Some("-1"));

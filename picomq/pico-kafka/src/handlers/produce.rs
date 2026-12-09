@@ -4,7 +4,8 @@ use kafka_protocol::messages::produce_response::{
     PartitionProduceResponse, ProduceResponse, TopicProduceResponse,
 };
 use kafka_protocol::protocol::Decodable;
-use picomq_server::{SubmittedBatchAppend, Topic};
+use picomq_core::topic::Topic;
+use picomq_server::SubmittedBatchAppend;
 
 use picomq_auth::Operation;
 

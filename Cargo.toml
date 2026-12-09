@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "picomq/pico-common",
+    "picomq/pico-core",
     "picomq/pico-protocol",
     "picomq/pico-auth",
     "picomq/pico-metadata",
@@ -18,6 +19,7 @@ members = [
 ]
 default-members = [
     "picomq/pico-common",
+    "picomq/pico-core",
     "picomq/pico-protocol",
     "picomq/pico-auth",
     "picomq/pico-metadata",
@@ -44,6 +46,7 @@ flate2 = "1.1.11"
 s3stream = { git = "https://github.com/PicoMQ/s3stream", tag = "v0.1.2" }
 s3stream-wal = { git = "https://github.com/PicoMQ/s3stream", tag = "v0.1.2" }
 picomq-common = { path = "picomq/pico-common" }
+picomq-core = { path = "picomq/pico-core" }
 picomq-protocol = { path = "picomq/pico-protocol", version = "0.1.3" }
 picomq-auth = { path = "picomq/pico-auth" }
 picomq-metadata = { path = "picomq/pico-metadata" }

@@ -5,9 +5,10 @@ use axum::routing::get;
 use axum::{Json, Router};
 use bytes::Bytes;
 use picomq_auth::Operation;
+use picomq_core::topic::Topic;
 use picomq_protocol::config::{ConfigUpdate, TopicConfig};
 use picomq_protocol::pico::CT_JSON;
-use picomq_server::{Topic, UpdateTopicCommand};
+use picomq_server::UpdateTopicCommand;
 use serde_json::json;
 
 use super::{CommonState, service_error};

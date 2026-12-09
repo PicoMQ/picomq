@@ -2,13 +2,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use picomq_common::now_ms;
+use picomq_core::topic::{Topic, TopicId};
 use picomq_metadata::{MetadataState, ViewPublisher};
 use tokio::sync::Mutex;
 
 use crate::error::{ErrorKind, ServiceError};
 use crate::log::Log;
 use crate::partition::Partition;
-use crate::topic::{Topic, TopicId};
 use crate::topics::live_topics;
 
 const REFRESH_MS: i64 = 60_000;

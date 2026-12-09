@@ -9,7 +9,8 @@ use kafka_protocol::messages::{
     IncrementalAlterConfigsResponse,
 };
 use kafka_protocol::protocol::{Decodable, StrBytes};
-use picomq_server::{Topic, UpdateTopicCommand};
+use picomq_core::topic::Topic;
+use picomq_server::UpdateTopicCommand;
 
 use picomq_auth::Operation;
 

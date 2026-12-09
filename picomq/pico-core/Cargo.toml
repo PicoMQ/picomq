@@ -1,0 +1,23 @@
+[package]
+name = "picomq-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "PicoMQ rules shared by every engine: no I/O, builds for wasm"
+repository.workspace = true
+
+[features]
+compression = ["dep:kafka-protocol"]
+
+[dependencies]
+bytes = { workspace = true }
+crc32c = { workspace = true }
+hex = { workspace = true }
+kafka-protocol = { workspace = true, optional = true }
+picomq-common = { workspace = true }
+picomq-protocol = { workspace = true }
+thiserror = { workspace = true }
+
+[lints]
+workspace = true

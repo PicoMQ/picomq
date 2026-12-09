@@ -863,7 +863,7 @@ async fn transfers_list_the_partitions_and_group_logs_in_flight() {
                 "/moving",
                 partition,
                 picomq_server::AppendCommand {
-                    records: vec![picomq_server::LogRecord::value("x")],
+                    records: vec![picomq_core::record::LogRecord::value("x")],
                     ..Default::default()
                 },
             )

@@ -329,7 +329,7 @@ fn create_streams(state: &mut MetadataState, count: u32) -> Result<MetadataResul
         });
     }
     let first = state.next_stream_id;
-    for stream_id in first..first + count as u64 {
+    for stream_id in first..first + u64::from(count) {
         state.put_stream(StreamRow {
             stream_id,
             epoch: -1,
@@ -340,7 +340,7 @@ fn create_streams(state: &mut MetadataState, count: u32) -> Result<MetadataResul
             stored_bytes: 0,
         });
     }
-    state.next_stream_id = first + count as u64;
+    state.next_stream_id = first + u64::from(count);
     Ok(MetadataResult::Id(first))
 }
 
@@ -391,7 +391,7 @@ fn least_loaded(state: &MetadataState) -> Option<i32> {
             continue;
         }
         let streams = state.streams_by_node.get(node_id).copied().unwrap_or(0);
-        let score = streams * 1000 / node.slots as u64;
+        let score = streams * 1000 / u64::from(node.slots);
         match winner {
             None => winner = Some((*node_id, score)),
             Some((best_id, best_score))
@@ -712,7 +712,7 @@ fn allocate_producer_ids(
         });
     }
     let first = state.next_producer_id;
-    state.next_producer_id += count as u64;
+    state.next_producer_id += u64::from(count);
     Ok(MetadataResult::Id(first))
 }
 
@@ -728,9 +728,9 @@ fn prepare_object(
         });
     }
     let first = state.next_object_id;
-    state.next_object_id += count as u64;
+    state.next_object_id += u64::from(count);
     let deadline = now_ms + ttl_ms.max(0);
-    for id in first..first + count as u64 {
+    for id in first..first + u64::from(count) {
         state.put_prepared(id, deadline);
     }
     Ok(MetadataResult::Id(first))
@@ -1175,7 +1175,7 @@ mod tests {
     use imbl::OrdMap;
     use s3stream::ObjectStreamRange;
 
-    use crate::state::ObjectSpan;
+    use picomq_core::topic::Extent;
 
     const NODE_1: i32 = 1;
     const NODE_2: i32 = 2;
@@ -1870,26 +1870,26 @@ mod tests {
     }
 
     #[test]
-    fn object_spans_list_live_objects_in_offset_order() {
+    fn extents_list_live_objects_in_offset_order() {
         let mut state = setup();
         let stream_id = create(&mut state, NODE_1, EPOCH_1);
         open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
         commit_at(&mut state, stream_id, 1, 0, 4, 10);
         commit_split(&mut state, stream_id, &[(4, 8)], 20);
 
-        let span = |start_offset, end_offset, bytes, last_write_ms| ObjectSpan {
+        let extent = |start_offset, end_offset, bytes, last_write_ms| Extent {
             start_offset,
             end_offset,
             bytes,
             last_write_ms,
         };
         assert_eq!(
-            state.object_spans(stream_id),
-            [span(0, 4, 64, 10), span(4, 8, 32, 20)]
+            state.extents(stream_id),
+            [extent(0, 4, 64, 10), extent(4, 8, 32, 20)]
         );
 
         trim(&mut state, NODE_1, EPOCH_1, stream_id, 1, 4).unwrap();
-        assert_eq!(state.object_spans(stream_id), [span(4, 8, 32, 20)]);
+        assert_eq!(state.extents(stream_id), [extent(4, 8, 32, 20)]);
     }
 
     #[test]

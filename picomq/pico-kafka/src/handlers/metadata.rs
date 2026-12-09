@@ -6,9 +6,10 @@ use kafka_protocol::messages::metadata_response::{
 };
 use kafka_protocol::messages::{DescribeClusterRequest, MetadataRequest};
 use kafka_protocol::protocol::{Decodable, StrBytes};
-use picomq_server::record::leader_epoch;
-use picomq_server::topic::is_kafka_name;
-use picomq_server::{CreateCommand, OwnershipService, Topic, partition_log};
+use picomq_core::record::leader_epoch;
+use picomq_core::topic::Topic;
+use picomq_core::topic::is_kafka_name;
+use picomq_server::{CreateCommand, OwnershipService, partition_log};
 use uuid::Uuid;
 
 use picomq_auth::Operation;

@@ -32,7 +32,7 @@ async fn committed(node: &PicoNode, name: &str, records: u64) {
     }
 }
 
-fn names(ranked: &[(picomq_server::Topic, impl Copy)]) -> Vec<&str> {
+fn names(ranked: &[(picomq_core::topic::Topic, impl Copy)]) -> Vec<&str> {
     ranked
         .iter()
         .map(|(topic, _)| topic.name.spelling())

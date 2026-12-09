@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use picomq_auth::{Audience, AuthError, Authorizer, Operation, Resource, Scope};
+use picomq_core::topic::Topic;
 use picomq_protocol::groups::{
     self as wire, AssignmentResponse, CommitRequest, HeartbeatRequest, JoinRequest, JoinResponse,
     OffsetsResponse, Q_GENERATION, Q_INSTANCE_ID, Q_STREAM,
@@ -20,7 +21,7 @@ use picomq_protocol::pico::{
 use picomq_server::ownership::OwnershipService;
 use picomq_server::{
     CommittedOffset, GroupCoordinator, GroupDescription, GroupError, JoinInput, Joined,
-    MemberFence, MemberRole, Membership, OffsetCommit, Partition, Topic, Topics,
+    MemberFence, MemberRole, Membership, OffsetCommit, Partition, Topics,
 };
 use serde_json::json;
 

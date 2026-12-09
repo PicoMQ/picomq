@@ -1,9 +1,8 @@
 //! Kafka RecordBatch v2 encode/decode.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+#[cfg(feature = "compression")]
 use kafka_protocol::compression::{self as codec, Decompressor};
-
-use crate::types::{NumericProducer, OffsetToken};
 
 pub const BATCH_HEADER_PREFIX: usize = 12;
 pub const BATCH_HEADER_LEN: usize = 61;
@@ -55,8 +54,15 @@ impl LogRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamRecord {
-    pub offset: OffsetToken,
+    pub offset: u64,
     pub record: LogRecord,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NumericProducer {
+    pub id: i64,
+    pub epoch: i16,
+    pub first_seq: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +79,7 @@ pub struct BatchHeader {
     pub len: usize,
 }
 
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RecordError {
     #[error("record batch truncated")]
     Truncated,
@@ -83,8 +89,24 @@ pub enum RecordError {
     Empty,
     #[error("record batch crc does not match its contents")]
     Crc,
-    #[error("record batch: {0}")]
-    Decode(String),
+    #[error("record batch compression {0} is not supported")]
+    Compression(i16),
+    #[error("record batch compression {0} could not be read")]
+    Decompress(i16),
+    #[error("record batch: shifted base offset out of range")]
+    OffsetOutOfRange,
+    #[error("record batch: negative record length")]
+    NegativeRecordLength,
+    #[error("record batch: negative offset delta")]
+    NegativeOffsetDelta,
+    #[error("record batch: negative header count")]
+    NegativeHeaderCount,
+    #[error("record batch: header name is null")]
+    NullHeaderName,
+    #[error("record batch: header name is not UTF-8")]
+    HeaderNameNotUtf8,
+    #[error("record batch: varint is too long")]
+    VarintTooLong,
 }
 
 pub fn leader_epoch(stream_epoch: u64) -> i32 {
@@ -102,13 +124,13 @@ pub fn encode_batch(
     let mut buf = BytesMut::with_capacity(
         BATCH_HEADER_LEN + records.iter().map(|r| r.size_hint() + 16).sum::<usize>(),
     );
-    buf.put_i64(base_offset as i64);
+    buf.put_i64(i64::try_from(base_offset).expect("record offsets fit in i64"));
     buf.put_i32(0); // batchLength, patched below
     buf.put_i32(leader_epoch);
     buf.put_i8(MAGIC_V2);
     buf.put_u32(0); // crc, patched below
     buf.put_i16(ATTR_LOG_APPEND_TIME);
-    buf.put_i32(records.len() as i32 - 1);
+    buf.put_i32(length(records.len()) - 1);
     buf.put_i64(timestamp_ms);
     buf.put_i64(timestamp_ms);
     match producer {
@@ -123,12 +145,12 @@ pub fn encode_batch(
             buf.put_i32(NO_SEQUENCE);
         }
     }
-    buf.put_i32(records.len() as i32);
-    for (delta, record) in records.iter().enumerate() {
-        put_record(&mut buf, delta as i32, record);
+    buf.put_i32(length(records.len()));
+    for (delta, record) in (0..).zip(records) {
+        put_record(&mut buf, delta, record);
     }
 
-    let batch_length = (buf.len() - BATCH_HEADER_PREFIX) as i32;
+    let batch_length = length(buf.len() - BATCH_HEADER_PREFIX);
     buf[8..12].copy_from_slice(&batch_length.to_be_bytes());
     let crc = crc32c::crc32c(&buf[21..]);
     buf[17..21].copy_from_slice(&crc.to_be_bytes());
@@ -142,66 +164,73 @@ fn put_record(buf: &mut BytesMut, offset_delta: i32, record: &LogRecord) {
     put_varint(&mut body, offset_delta);
     match &record.key {
         Some(key) => {
-            put_varint(&mut body, key.len() as i32);
+            put_varint(&mut body, length(key.len()));
             body.put_slice(key);
         }
         None => put_varint(&mut body, -1),
     }
     match &record.value {
         Some(value) => {
-            put_varint(&mut body, value.len() as i32);
+            put_varint(&mut body, length(value.len()));
             body.put_slice(value);
         }
         None => put_varint(&mut body, -1),
     }
-    put_varint(&mut body, record.headers.len() as i32);
+    put_varint(&mut body, length(record.headers.len()));
     for (name, value) in &record.headers {
-        put_varint(&mut body, name.len() as i32);
+        put_varint(&mut body, length(name.len()));
         body.put_slice(name.as_bytes());
         match value {
             Some(value) => {
-                put_varint(&mut body, value.len() as i32);
+                put_varint(&mut body, length(value.len()));
                 body.put_slice(value);
             }
             None => put_varint(&mut body, -1),
         }
     }
-    put_varint(buf, body.len() as i32);
+    put_varint(buf, length(body.len()));
     buf.put_slice(&body);
 }
 
+fn length(len: usize) -> i32 {
+    i32::try_from(len).expect("record batch lengths fit in i32")
+}
+
 fn put_varint(buf: &mut BytesMut, value: i32) {
-    put_unsigned_varint(buf, ((value << 1) ^ (value >> 31)) as u32 as u64);
+    put_unsigned_varint(
+        buf,
+        u64::from(((value << 1) ^ (value >> 31)).cast_unsigned()),
+    );
 }
 
 fn put_varlong(buf: &mut BytesMut, value: i64) {
-    put_unsigned_varint(buf, ((value << 1) ^ (value >> 63)) as u64);
+    put_unsigned_varint(buf, ((value << 1) ^ (value >> 63)).cast_unsigned());
 }
 
 fn put_unsigned_varint(buf: &mut BytesMut, mut value: u64) {
     while value >= 0x80 {
-        buf.put_u8((value as u8 & 0x7f) | 0x80);
+        buf.put_u8((value.to_le_bytes()[0] & 0x7f) | 0x80);
         value >>= 7;
     }
-    buf.put_u8(value as u8);
+    buf.put_u8(value.to_le_bytes()[0]);
 }
 
 pub fn batch_header(payload: &[u8]) -> Result<BatchHeader, RecordError> {
     if payload.len() < BATCH_HEADER_LEN {
         return Err(RecordError::Truncated);
     }
-    let magic = payload[16] as i8;
+    let magic = i8::from_be_bytes([payload[16]]);
     if magic != MAGIC_V2 {
         return Err(RecordError::Magic(magic));
     }
     let base_offset = i64::from_be_bytes(payload[0..8].try_into().expect("8 bytes"));
     let batch_length = i32::from_be_bytes(payload[8..12].try_into().expect("4 bytes"));
     let leader_epoch = i32::from_be_bytes(payload[12..16].try_into().expect("4 bytes"));
-    if batch_length < 0 {
+    let Ok(batch_length) = usize::try_from(batch_length) else {
         return Err(RecordError::Truncated);
-    }
-    let len = BATCH_HEADER_PREFIX + batch_length as usize;
-    if len > payload.len() {
+    };
+    let len = BATCH_HEADER_PREFIX + batch_length;
+    if len < BATCH_HEADER_LEN || len > payload.len() {
         return Err(RecordError::Truncated);
     }
     let attributes = i16::from_be_bytes(payload[21..23].try_into().expect("2 bytes"));
@@ -211,18 +240,19 @@ pub fn batch_header(payload: &[u8]) -> Result<BatchHeader, RecordError> {
     let producer_epoch = i16::from_be_bytes(payload[51..53].try_into().expect("2 bytes"));
     let base_sequence = i32::from_be_bytes(payload[53..57].try_into().expect("4 bytes"));
     let record_count = i32::from_be_bytes(payload[57..61].try_into().expect("4 bytes"));
-    if record_count <= 0 {
-        return Err(RecordError::Empty);
-    }
+    let record_count = match u32::try_from(record_count) {
+        Ok(0) | Err(_) => return Err(RecordError::Empty),
+        Ok(record_count) => record_count,
+    };
     let producer = (producer_id >= 0 && base_sequence >= 0).then_some(NumericProducer {
         id: producer_id,
         epoch: producer_epoch,
         first_seq: base_sequence,
     });
     Ok(BatchHeader {
-        base_offset: base_offset.max(0) as u64,
+        base_offset: u64::try_from(base_offset).unwrap_or(0),
         leader_epoch,
-        record_count: record_count as u32,
+        record_count,
         first_timestamp_ms,
         max_timestamp_ms,
         compression: attributes & ATTR_COMPRESSION,
@@ -246,9 +276,21 @@ pub fn verify_crc(batch: &[u8]) -> Result<(), RecordError> {
     Ok(())
 }
 
-pub fn stamp(payload: &mut [u8], at: usize, base_offset: u64, leader_epoch: i32) {
-    payload[at..at + 8].copy_from_slice(&(base_offset as i64).to_be_bytes());
+pub fn stamp(
+    payload: &mut [u8],
+    at: usize,
+    base_offset: u64,
+    leader_epoch: i32,
+) -> Result<(), RecordError> {
+    put_base_offset(payload, at, base_offset)?;
     payload[at + 12..at + 16].copy_from_slice(&leader_epoch.to_be_bytes());
+    Ok(())
+}
+
+fn put_base_offset(payload: &mut [u8], at: usize, base_offset: u64) -> Result<(), RecordError> {
+    let offset = i64::try_from(base_offset).map_err(|_| RecordError::OffsetOutOfRange)?;
+    payload[at..at + 8].copy_from_slice(&offset.to_be_bytes());
+    Ok(())
 }
 
 pub fn batch_headers(payload: &[u8]) -> Result<Vec<BatchHeader>, RecordError> {
@@ -272,26 +314,44 @@ pub fn decode_batches(payload: &Bytes) -> Result<Vec<StreamRecord>, RecordError>
         let mut section = payload.slice(pos + BATCH_HEADER_LEN..pos + batch.len);
         pos += batch.len;
 
-        let records = match batch.compression {
-            0 => codec::None::decompress(&mut section, |buf| Ok(decode_records(buf, &batch))),
-            1 => codec::Gzip::decompress(&mut section, |buf| Ok(decode_records(buf, &batch))),
-            2 => codec::Snappy::decompress(&mut section, |buf| Ok(decode_records(buf, &batch))),
-            3 => codec::Lz4::decompress(&mut section, |buf| Ok(decode_records(buf, &batch))),
-            4 => codec::Zstd::decompress(&mut section, |buf| Ok(decode_records(buf, &batch))),
-            other => return Err(RecordError::Decode(format!("unknown compression {other}"))),
-        };
-        out.extend(records.map_err(|error| RecordError::Decode(error.to_string()))??);
+        out.extend(decompress(&mut section, &batch)?);
     }
 
     Ok(out)
 }
 
+#[cfg(feature = "compression")]
+fn decompress(section: &mut Bytes, batch: &BatchHeader) -> Result<Vec<StreamRecord>, RecordError> {
+    let records = match batch.compression {
+        0 => codec::None::decompress(section, |buf| Ok(decode_records(buf, batch))),
+        1 => codec::Gzip::decompress(section, |buf| Ok(decode_records(buf, batch))),
+        2 => codec::Snappy::decompress(section, |buf| Ok(decode_records(buf, batch))),
+        3 => codec::Lz4::decompress(section, |buf| Ok(decode_records(buf, batch))),
+        4 => codec::Zstd::decompress(section, |buf| Ok(decode_records(buf, batch))),
+        other => return Err(RecordError::Compression(other)),
+    };
+
+    records.map_err(|_| RecordError::Decompress(batch.compression))?
+}
+
+#[cfg(not(feature = "compression"))]
+fn decompress(section: &mut Bytes, batch: &BatchHeader) -> Result<Vec<StreamRecord>, RecordError> {
+    match batch.compression {
+        0 => decode_records(section, batch),
+        other => Err(RecordError::Compression(other)),
+    }
+}
+
 fn decode_records(buf: &mut Bytes, batch: &BatchHeader) -> Result<Vec<StreamRecord>, RecordError> {
-    let mut records = Vec::with_capacity(batch.record_count as usize);
+    let mut records = Vec::with_capacity(
+        usize::try_from(batch.record_count)
+            .unwrap_or(usize::MAX)
+            .min(buf.remaining()),
+    );
 
     for _ in 0..batch.record_count {
-        let length = usize::try_from(get_varint(buf)?)
-            .map_err(|_| RecordError::Decode("negative record length".to_owned()))?;
+        let length =
+            usize::try_from(get_varint(buf)?).map_err(|_| RecordError::NegativeRecordLength)?;
         let mut encoded = split(buf, length)?;
         if !encoded.has_remaining() {
             return Err(RecordError::Truncated);
@@ -300,27 +360,27 @@ fn decode_records(buf: &mut Bytes, batch: &BatchHeader) -> Result<Vec<StreamReco
 
         let timestamp_delta = get_varlong(&mut encoded)?;
         let offset_delta = u64::try_from(get_varint(&mut encoded)?)
-            .map_err(|_| RecordError::Decode("negative offset delta".to_owned()))?;
+            .map_err(|_| RecordError::NegativeOffsetDelta)?;
         let key = get_nullable(&mut encoded)?;
         let value = get_nullable(&mut encoded)?;
 
-        let header_count = get_varint(&mut encoded)?;
+        let header_count = usize::try_from(get_varint(&mut encoded)?)
+            .map_err(|_| RecordError::NegativeHeaderCount)?;
         let mut headers = Vec::new();
         for _ in 0..header_count {
-            let name = get_nullable(&mut encoded)?
-                .ok_or_else(|| RecordError::Decode("header name is null".to_owned()))?;
-            let name = String::from_utf8(name.to_vec())
-                .map_err(|_| RecordError::Decode("header name is not UTF-8".to_owned()))?;
+            let name = get_nullable(&mut encoded)?.ok_or(RecordError::NullHeaderName)?;
+            let name =
+                String::from_utf8(name.to_vec()).map_err(|_| RecordError::HeaderNameNotUtf8)?;
             headers.push((name, get_nullable(&mut encoded)?));
         }
 
         records.push(StreamRecord {
-            offset: OffsetToken::of_record_offset(batch.base_offset + offset_delta),
+            offset: batch.base_offset + offset_delta,
             record: LogRecord {
                 timestamp_ms: if batch.log_append_time {
                     batch.max_timestamp_ms
                 } else {
-                    batch.first_timestamp_ms + timestamp_delta
+                    batch.first_timestamp_ms.saturating_add(timestamp_delta)
                 },
                 key,
                 value,
@@ -347,13 +407,14 @@ fn split(buf: &mut Bytes, length: usize) -> Result<Bytes, RecordError> {
 }
 
 fn get_varint(buf: &mut Bytes) -> Result<i32, RecordError> {
-    let raw = get_unsigned_varint(buf, 5)? as u32;
-    Ok((raw >> 1) as i32 ^ -((raw & 1) as i32))
+    let raw =
+        u32::try_from(get_unsigned_varint(buf, 5)?).map_err(|_| RecordError::VarintTooLong)?;
+    Ok((raw >> 1).cast_signed() ^ -(raw & 1).cast_signed())
 }
 
 fn get_varlong(buf: &mut Bytes) -> Result<i64, RecordError> {
     let raw = get_unsigned_varint(buf, 10)?;
-    Ok((raw >> 1) as i64 ^ -((raw & 1) as i64))
+    Ok((raw >> 1).cast_signed() ^ -(raw & 1).cast_signed())
 }
 
 fn get_unsigned_varint(buf: &mut Bytes, max_bytes: u32) -> Result<u64, RecordError> {
@@ -370,12 +431,34 @@ fn get_unsigned_varint(buf: &mut Bytes, max_bytes: u32) -> Result<u64, RecordErr
         }
     }
 
-    Err(RecordError::Decode("varint is too long".to_owned()))
+    Err(RecordError::VarintTooLong)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_length_shorter_than_its_header_is_truncated() {
+        let mut batch = encode_batch(0, 0, 1, None, &[LogRecord::value("v")]).to_vec();
+        batch[8..12].copy_from_slice(&10i32.to_be_bytes());
+
+        assert!(matches!(batch_header(&batch), Err(RecordError::Truncated)));
+        assert!(decode_batches(&Bytes::from(batch)).is_err());
+    }
+
+    #[test]
+    fn a_forged_record_count_does_not_reserve_memory_for_it() {
+        let mut batch = encode_batch(0, 0, 1, None, &[LogRecord::value("v")]).to_vec();
+        batch[57..61].copy_from_slice(&i32::MAX.to_be_bytes());
+        let crc = crc32c::crc32c(&batch[21..]);
+        batch[17..21].copy_from_slice(&crc.to_be_bytes());
+
+        assert!(matches!(
+            decode_batches(&Bytes::from(batch)),
+            Err(RecordError::Truncated)
+        ));
+    }
 
     fn records() -> Vec<LogRecord> {
         vec![
@@ -402,8 +485,8 @@ mod tests {
 
         let decoded = decode_batches(&encoded).unwrap();
         assert_eq!(decoded.len(), 3);
-        for (i, stream_record) in decoded.iter().enumerate() {
-            assert_eq!(stream_record.offset.record_offset(), 40 + i as u64);
+        for (offset, stream_record) in (40..).zip(&decoded) {
+            assert_eq!(stream_record.offset, offset);
             assert_eq!(stream_record.record.timestamp_ms, 1_700_000_000_000);
         }
         let expected = records();
@@ -443,6 +526,7 @@ mod tests {
         assert_eq!(error.to_string(), "record batch: header name is null");
     }
 
+    #[cfg(feature = "compression")]
     #[test]
     fn compressed_create_time_batches_decode_like_the_kafka_decoder() {
         use kafka_protocol::indexmap::IndexMap;
@@ -493,7 +577,7 @@ mod tests {
             let decoded = decode_batches(&encoded.freeze()).unwrap();
             assert_eq!(decoded.len(), 3, "{compression:?}");
             for (record, stream_record) in written.iter().zip(&decoded) {
-                assert_eq!(stream_record.offset.record_offset(), record.offset as u64);
+                assert_eq!(stream_record.offset, u64::try_from(record.offset).unwrap());
                 assert_eq!(stream_record.record.timestamp_ms, record.timestamp);
                 assert_eq!(stream_record.record.key, record.key);
                 assert_eq!(stream_record.record.value, record.value);
@@ -514,7 +598,7 @@ mod tests {
         assert_eq!(headers.len(), 2);
         assert_eq!((headers[0].base_offset, headers[1].base_offset), (0, 1));
         let decoded = decode_batches(&payload).unwrap();
-        let offsets: Vec<u64> = decoded.iter().map(|r| r.offset.record_offset()).collect();
+        let offsets: Vec<u64> = decoded.iter().map(|r| r.offset).collect();
         assert_eq!(offsets, [0, 1, 2]);
         assert_eq!(decoded[2].record.timestamp_ms, 2);
     }
@@ -536,7 +620,7 @@ mod tests {
         assert!(verify_crc(&encoded).is_ok());
 
         let mut patched = encoded.clone();
-        stamp(&mut patched, 0, 99, 4);
+        stamp(&mut patched, 0, 99, 4).unwrap();
         assert!(verify_crc(&patched).is_ok());
 
         let mut corrupted = encoded;
@@ -574,7 +658,7 @@ mod tests {
         encoded[53..57].copy_from_slice(&40i32.to_be_bytes());
         let crc = crc32c::crc32c(&encoded[21..]);
         encoded[17..21].copy_from_slice(&crc.to_be_bytes());
-        stamp(&mut encoded, 0, 1234, 6);
+        stamp(&mut encoded, 0, 1234, 6).unwrap();
 
         let header = batch_header(&encoded).unwrap();
         assert_eq!(header.base_offset, 1234);
@@ -588,7 +672,7 @@ mod tests {
             })
         );
         let decoded = decode_batches(&Bytes::from(encoded)).unwrap();
-        assert_eq!(decoded[0].offset.record_offset(), 1234);
+        assert_eq!(decoded[0].offset, 1234);
 
         let mut empty = encode_batch(0, 1, 1, None, &records()).to_vec();
         empty[57..61].copy_from_slice(&0i32.to_be_bytes());

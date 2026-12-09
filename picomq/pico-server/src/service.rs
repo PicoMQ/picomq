@@ -4,19 +4,22 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use picomq_common::now_ms;
+use picomq_core::producer::ProducerDecision;
+use picomq_core::record::{
+    self, BatchHeader, LogRecord, NumericProducer, RecordError, StreamRecord,
+};
+use picomq_core::topic::{Extent, Retention};
 use picomq_metadata::state::StreamRow;
-use picomq_metadata::{MetadataKvClient, ObjectSpan, ViewPublisher};
+use picomq_metadata::{MetadataKvClient, ViewPublisher};
 use s3stream::{AppendContext, FetchContext, PendingAppend, RecordBatch, Stream, StreamState};
 
 use crate::error::{ErrorKind, ServiceError};
 use crate::log::{Log, decode_stream_id, encode_stream_id, stream_id_key};
-use crate::producers::{self, Admission, IdLease, ProducerDecision, Producers, Session};
-use crate::record::{self, BatchHeader, LogRecord};
-use crate::retention::Retention;
+use crate::producers::{self, Admission, IdLease, Producers, Session};
 use crate::streams::Streams;
 use crate::types::{
-    AppendBatchResult, BatchReadResult, LogOffsets, LogRead, NumericProducer, OffsetToken,
-    Producer, StreamBatch, StreamRecord, StreamWatermarks, SubmittedBatchAppend,
+    AppendBatchResult, BatchReadResult, LogOffsets, LogRead, OffsetToken, Producer, StreamBatch,
+    StreamWatermarks, SubmittedBatchAppend,
 };
 use crate::waiter::StreamWaiterRegistry;
 
@@ -346,7 +349,7 @@ impl S3StreamService {
 
         let base_offset = stream.next_offset();
         let leader_epoch = record::leader_epoch(stream.stream_epoch());
-        let (payload, batches) = stamp_batches(&payload, &headers, base_offset, leader_epoch);
+        let (payload, batches) = stamp_batches(&payload, &headers, base_offset, leader_epoch)?;
         let timestamp_ms = headers
             .iter()
             .map(|h| h.max_timestamp_ms)
@@ -518,9 +521,9 @@ impl S3StreamService {
             .collect())
     }
 
-    pub(crate) fn object_spans(&self, log: &Log) -> Result<Vec<ObjectSpan>, ServiceError> {
+    pub(crate) fn extents(&self, log: &Log) -> Result<Vec<Extent>, ServiceError> {
         let stream_id = self.require_stream_id(log)?;
-        Ok(self.views.load().state.object_spans(stream_id))
+        Ok(self.views.load().state.extents(stream_id))
     }
 
     pub async fn live_offsets(&self, log: &Log) -> Result<LogOffsets, ServiceError> {
@@ -674,7 +677,8 @@ impl S3StreamService {
             return None;
         }
 
-        let start = retention.start_offset(&view.state.object_spans(stream_id), now_ms)?;
+        let extents = view.state.extents(stream_id);
+        let start = retention.start_offset(&extents, now_ms)?;
         (start > row.start_offset).then_some((row, start))
     }
 
@@ -1127,31 +1131,34 @@ fn stamp_batches(
     headers: &[BatchHeader],
     base_offset: u64,
     leader_epoch: i32,
-) -> (Bytes, Vec<StreamBatch>) {
+) -> Result<(Bytes, Vec<StreamBatch>), RecordError> {
     let mut stamped = payload.to_vec();
     let mut assigned = base_offset;
     let mut pos = 0usize;
     let mut spans = Vec::with_capacity(headers.len());
 
     for header in headers {
-        record::stamp(&mut stamped, pos, assigned, leader_epoch);
-        spans.push((pos, pos + header.len, assigned, header.record_count));
+        record::stamp(&mut stamped, pos, assigned, leader_epoch)?;
+        let last = assigned
+            .checked_add(u64::from(header.record_count))
+            .ok_or(RecordError::OffsetOutOfRange)?;
+        spans.push((pos, pos + header.len, assigned, last, header.record_count));
         pos += header.len;
-        assigned += header.record_count as u64;
+        assigned = last;
     }
 
     let stamped = Bytes::from(stamped);
     let batches = spans
         .into_iter()
-        .map(|(from, to, base, count)| StreamBatch {
+        .map(|(from, to, base, last, count)| StreamBatch {
             base_offset: base,
-            last_offset: base + count as u64,
+            last_offset: last,
             count,
             payload: stamped.slice(from..to),
         })
         .collect();
 
-    (stamped, batches)
+    Ok((stamped, batches))
 }
 
 fn collect_records(
@@ -1174,7 +1181,7 @@ fn collect_records(
         }
 
         for stream_record in record::decode_batches(&batch.payload)? {
-            let offset = stream_record.offset.record_offset();
+            let offset = stream_record.offset;
             if offset < start {
                 continue;
             }
@@ -1326,7 +1333,7 @@ mod tests {
         let headers = parse_batches(&payload).unwrap();
         assert_eq!(headers.len(), 2);
 
-        let (stored, stamped) = stamp_batches(&payload, &headers, 100, 7);
+        let (stored, stamped) = stamp_batches(&payload, &headers, 100, 7).unwrap();
         assert_eq!(stored.len(), payload.len());
         assert_eq!(
             stamped
@@ -1344,11 +1351,11 @@ mod tests {
         );
 
         let decoded = record::decode_batches(&stamped[1].payload).unwrap();
-        assert_eq!(decoded[0].offset.record_offset(), 102);
+        assert_eq!(decoded[0].offset, 102);
         assert_eq!(decoded[0].record.value.as_deref(), Some(&b"c"[..]));
 
         let all = record::decode_batches(&stored).unwrap();
-        let offsets: Vec<u64> = all.iter().map(|r| r.offset.record_offset()).collect();
+        let offsets: Vec<u64> = all.iter().map(|r| r.offset).collect();
         assert_eq!(offsets, [100, 101, 102]);
 
         assert!(parse_batches(&Bytes::new()).is_err());

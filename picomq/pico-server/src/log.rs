@@ -1,10 +1,10 @@
 use bytes::{BufMut, Bytes, BytesMut};
+use picomq_core::topic::TopicId;
 use picomq_metadata::MetadataState;
 
 use crate::codec::{expect_end, expect_version, get_u64};
 use crate::error::ServiceError;
 use crate::partition::Partition;
-use crate::topic::TopicId;
 
 const VERSION: u8 = 1;
 const PARTITION_PREFIX: &str = "log/partition/";

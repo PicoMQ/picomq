@@ -8,10 +8,11 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use picomq_auth::{AuthError, AuthPrincipal, Operation, Scope};
 use picomq_common::name::canonical;
+use picomq_core::topic::{Topic, TopicId};
 use picomq_metadata::MetadataState;
 use picomq_server::{
     CommittedOffset, GroupCoordinator, GroupError, ListedGroup, MemberDescription, MemberRole,
-    OffsetCommit, Page, Partition, Topic, TopicId,
+    OffsetCommit, Page, Partition,
 };
 use s3stream::StreamState;
 use serde_json::{Value, json};

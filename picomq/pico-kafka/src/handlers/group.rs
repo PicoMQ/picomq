@@ -41,10 +41,11 @@ use crate::handlers::common::{
     topic_name,
 };
 use crate::handlers::{HandlerError, HandlerOutcome};
+use picomq_core::topic::{Topic, TopicId};
 use picomq_server::group::consumer;
 use picomq_server::{
     CommittedOffset, GroupError, JoinInput, JoinProtocol, Joined, MemberFence, MemberRole,
-    Membership, OffsetCommit, Partition, SyncInput, Topic, TopicId,
+    Membership, OffsetCommit, Partition, SyncInput,
 };
 
 fn error_code(error: GroupError) -> i16 {

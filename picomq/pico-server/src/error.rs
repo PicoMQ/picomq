@@ -4,9 +4,10 @@
 //! companions (`next_offset`, `closed`, producer epoch and expected/received
 //! seq) so handlers never parse messages.
 
+use picomq_core::record::RecordError;
+use picomq_core::topic::TopicError;
 use picomq_metadata::MetadataError;
 
-use crate::record::RecordError;
 use crate::types::OffsetToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,6 +115,25 @@ impl From<RecordError> for ServiceError {
     }
 }
 
+impl From<TopicError> for ServiceError {
+    fn from(error: TopicError) -> Self {
+        let kind = match error {
+            TopicError::EmptyName | TopicError::ReservedName => ErrorKind::InvalidName,
+            TopicError::ZeroRetention
+            | TopicError::ClosePartitioned
+            | TopicError::Shrink(_)
+            | TopicError::TooManyPartitions
+            | TopicError::Owners
+            | TopicError::EmptyBody => ErrorKind::BadRequest,
+            TopicError::Closed => ErrorKind::Closed,
+            TopicError::Conflict => ErrorKind::Conflict,
+            TopicError::MatchFailed { .. } => ErrorKind::MatchFailed,
+        };
+
+        Self::with_message(kind, None, false, error.to_string())
+    }
+}
+
 impl From<MetadataError> for ServiceError {
     fn from(error: MetadataError) -> Self {
         match error {
@@ -137,5 +157,37 @@ impl From<s3stream::Error> for ServiceError {
         };
 
         Self::with_message(kind, None, false, e.to_string())
+    }
+}
+
+pub fn at_offset(error: TopicError, next: OffsetToken) -> ServiceError {
+    let closed = error == TopicError::Closed;
+
+    ServiceError {
+        next_offset: Some(next),
+        closed,
+        ..error.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topic_errors_keep_their_status_and_message() {
+        let invalid = ServiceError::from(TopicError::ReservedName);
+        assert_eq!(invalid.kind, ErrorKind::InvalidName);
+        assert_eq!(invalid.message, "the _ namespace is reserved");
+
+        let closed = at_offset(TopicError::Closed, OffsetToken::of_record_offset(7));
+        assert_eq!(closed.kind, ErrorKind::Closed);
+        assert_eq!(closed.message, "Closed");
+        assert!(closed.closed);
+
+        let empty = at_offset(TopicError::EmptyBody, OffsetToken::of_record_offset(7));
+        assert_eq!(empty.message, "Empty body");
+        assert_eq!(empty.next_offset, Some(OffsetToken::of_record_offset(7)));
+        assert!(!empty.closed);
     }
 }

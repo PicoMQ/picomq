@@ -1,10 +1,11 @@
 //! Read-side queries, implemented directly on [`MetadataState`].
 //!
 
+use picomq_core::topic::Extent;
 use s3stream::{CompactOperations, S3ObjectMetadata, StreamMetadata};
 
 use crate::command::Proposer;
-use crate::state::{MetadataState, ObjectSpan};
+use crate::state::MetadataState;
 
 impl MetadataState {
     /// Whether `node` is still that node's current, unfenced incarnation.
@@ -82,33 +83,33 @@ impl MetadataState {
 
     /// The committed objects still holding data of `stream_id`, in offset
     /// order. Reads only that stream's index entries.
-    pub fn object_spans(&self, stream_id: u64) -> Vec<ObjectSpan> {
+    pub fn extents(&self, stream_id: u64) -> Vec<Extent> {
         let Some(stream) = self.streams.get(&stream_id) else {
             return Vec::new();
         };
         let keys = (stream_id, 0, 0)..=(stream_id, u64::MAX, u64::MAX);
 
         let slices = self.sso_ranges.range(keys.clone()).map(
-            |(&(_, start_offset, object_id), &(end_offset, bytes))| ObjectSpan {
+            |(&(_, start_offset, object_id), &(end_offset, bytes))| Extent {
                 start_offset,
                 end_offset,
                 bytes,
                 last_write_ms: self.stream_set_objects[&object_id].last_write_ms,
             },
         );
-        let objects = self.stream_objects.range(keys).map(|(_, row)| ObjectSpan {
+        let objects = self.stream_objects.range(keys).map(|(_, row)| Extent {
             start_offset: row.object.offset_ranges[0].start_offset,
             end_offset: row.object.offset_ranges[0].end_offset,
             bytes: row.object.object_size,
             last_write_ms: row.last_write_ms,
         });
 
-        let mut spans: Vec<ObjectSpan> = slices
+        let mut extents: Vec<Extent> = slices
             .chain(objects)
-            .filter(|span| span.end_offset > stream.start_offset)
+            .filter(|extent| extent.end_offset > stream.start_offset)
             .collect();
-        spans.sort_by_key(|span| span.start_offset);
-        spans
+        extents.sort_by_key(|extent| extent.start_offset);
+        extents
     }
 
     /// All objects (stream-set slices + stream objects) of `stream_id`

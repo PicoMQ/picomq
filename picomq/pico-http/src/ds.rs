@@ -22,6 +22,7 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 
 use picomq_auth::{Audience, Authorizer};
+use picomq_core::record::LogRecord;
 use picomq_protocol::ds::{
     DEFAULT_CT, H_PRODUCER_EPOCH, H_PRODUCER_EXPECTED_SEQ, H_PRODUCER_ID, H_PRODUCER_RECEIVED_SEQ,
     H_PRODUCER_SEQ, H_STREAM_CLOSED, H_STREAM_CURSOR, H_STREAM_EXPIRES_AT, H_STREAM_NEXT_OFFSET,
@@ -33,8 +34,7 @@ use picomq_protocol::mime::{is_json, mime_of};
 use picomq_server::ownership::OwnershipService;
 use picomq_server::types::Producer;
 use picomq_server::{
-    AppendCommand, CreateCommand, ErrorKind, LogRecord, OffsetToken, ReadResult, ServiceError,
-    Topics,
+    AppendCommand, CreateCommand, ErrorKind, OffsetToken, ReadResult, ServiceError, Topics,
 };
 
 use crate::http::{

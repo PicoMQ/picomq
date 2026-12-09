@@ -9,8 +9,9 @@ use kafka_protocol::messages::delete_topics_response::{
 };
 use kafka_protocol::messages::{CreateTopicsRequest, DeleteTopicsRequest};
 use kafka_protocol::protocol::{Decodable, StrBytes};
-use picomq_server::topic::is_kafka_name;
-use picomq_server::{CreateCommand, MAX_NEW_PARTITIONS, Retention};
+use picomq_core::topic::is_kafka_name;
+use picomq_core::topic::{MAX_NEW_PARTITIONS, Retention};
+use picomq_server::CreateCommand;
 use uuid::Uuid;
 
 use picomq_auth::Operation;

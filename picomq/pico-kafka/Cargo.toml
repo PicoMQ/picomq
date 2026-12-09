@@ -17,6 +17,7 @@ picomq-auth = { workspace = true }
 picomq-listener = { workspace = true }
 picomq-metrics = { workspace = true }
 picomq-common = { workspace = true }
+picomq-core = { workspace = true }
 picomq-metadata = { workspace = true }
 picomq-server = { workspace = true }
 thiserror = { workspace = true }

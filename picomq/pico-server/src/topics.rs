@@ -3,31 +3,37 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use picomq_common::name::canonical;
 use picomq_common::now_ms;
+use picomq_core::producer::ProducerDecision;
+use picomq_core::record::{LogRecord, StreamRecord};
+use picomq_core::topic::{
+    ClosedBy, Retention, Topic, TopicError, TopicId, TopicName, deadline_of, is_kafka_name,
+};
 use picomq_metadata::{MetadataKvClient, MetadataState, ViewPublisher};
-use picomq_protocol::mime::mime_equals;
 use tokio::sync::RwLock;
 
-use crate::error::{ErrorKind, ServiceError};
+use crate::codec::{
+    expect_end, expect_version, get_bytes, get_opt_i64, get_opt_u64, get_str, get_u8, get_u32,
+    get_u64, put_opt_i64, put_opt_u64, put_str,
+};
+use crate::error::{ErrorKind, ServiceError, at_offset};
 use crate::log::Log;
 use crate::page::{self, Page};
 use crate::partition::Partition;
-use crate::producers::ProducerDecision;
-use crate::record::{LogRecord, StreamRecord};
 use crate::service::S3StreamService;
-use crate::topic::{ClosedBy, Topic, TopicId, TopicName, deadline_of};
 use crate::types::{
     AppendBatchResult, AppendCommand, AppendResult, BatchReadResult, CloseResult, CreateCommand,
-    CreateResult, LogOffsets, MAX_NEW_PARTITIONS, OffsetToken, ReadResult, StreamWatermarks,
-    SubmittedBatchAppend, TopicMeta, UpdateTopicCommand,
+    CreateResult, LogOffsets, OffsetToken, ReadResult, StreamWatermarks, SubmittedBatchAppend,
+    TopicMeta, UpdateTopicCommand,
 };
 
 const MAX_WRITE_ATTEMPTS: usize = 16;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
 const TOPIC_PREFIX: &str = "topic/";
 const TOPIC_ID_PREFIX: &str = "topic-id/";
+const VERSION: u8 = 3;
 
 pub struct Topics {
     service: Arc<S3StreamService>,
@@ -53,17 +59,18 @@ impl Topics {
     pub async fn create(&self, command: CreateCommand) -> Result<CreateResult, ServiceError> {
         command.validate()?;
 
-        let name = TopicName::parse(&command.name)?;
+        let requested = requested(&command)?;
+        let name = requested.name.clone();
         let lock = self.lock(name.canonical());
         let _exclusive = lock.write().await;
 
         if let Some((existing, stored)) = self.record(name.canonical())? {
             if !existing.expired(now_ms()) {
-                return self.existing(existing, &command);
+                return self.existing(existing, &requested);
             }
             self.remove(&existing, &stored).await;
         }
-        let id = TopicId::random();
+        let id = requested.id;
         self.kv
             .put_kv(&id_key(&id), Bytes::from(name.canonical().to_owned()))
             .await?;
@@ -77,31 +84,23 @@ impl Topics {
         }
 
         let candidate = Topic {
-            id,
-            name: name.clone(),
-            partitions: command.partitions,
-            content_type: command.content_type.clone(),
-            ttl_seconds: command.ttl_seconds,
-            expires_at_ms: command.expires_at_ms,
-            deadline_ms: deadline_of(command.ttl_seconds, command.expires_at_ms),
             closed: false,
-            closed_by: None,
-            retention: command.retention,
+            ..requested.clone()
         };
 
         let stored = self
             .kv
-            .put_kv_if_absent(&topic_key(name.canonical()), candidate.encode())
+            .put_kv_if_absent(&topic_key(name.canonical()), encode_topic(&candidate))
             .await;
         let current = match stored
             .map_err(ServiceError::from)
-            .and_then(|stored| Topic::decode(&stored))
+            .and_then(|stored| decode_topic(&stored))
         {
             Ok(current) if current.id == id => current,
             outcome => {
                 self.unprovision(id, 0..command.partitions).await;
                 let _ = self.kv.del_kv(&id_key(&id)).await;
-                return self.existing(outcome?, &command);
+                return self.existing(outcome?, &requested);
             }
         };
 
@@ -136,7 +135,7 @@ impl Topics {
     }
 
     pub async fn get_kafka(&self, kafka_name: &str) -> Result<Option<Topic>, ServiceError> {
-        if !crate::topic::is_kafka_name(kafka_name) {
+        if !is_kafka_name(kafka_name) {
             return Ok(None);
         }
         self.get(kafka_name).await
@@ -244,7 +243,7 @@ impl Topics {
             .into_iter()
             .map(|(key, value)| {
                 let name = key[TOPIC_PREFIX.len()..].to_owned();
-                (name, Topic::decode(&value).ok())
+                (name, decode_topic(&value).ok())
             });
         let page = Page::scan(entries, limit, |_, topic| {
             topic
@@ -272,7 +271,7 @@ impl Topics {
 
         let added = command
             .partitions
-            .map(|partitions| added_partitions(&topic, partitions, &command.owners))
+            .map(|partitions| topic.added_partitions(partitions, &command.owners))
             .transpose()?
             .unwrap_or_default();
         self.provision(topic.id, added.clone(), &command.owners, None)
@@ -330,13 +329,8 @@ impl Topics {
         };
 
         let topic = self.require_live(name.canonical()).await?;
-        if command.close_after && topic.partitions > 1 {
-            return Err(ServiceError::with_message(
-                ErrorKind::BadRequest,
-                None,
-                false,
-                "a topic with more than one partition cannot be closed",
-            ));
+        if command.close_after {
+            topic.check_close()?;
         }
         let log = partition_log(&topic, partition)?;
         let append = self.service.begin_append(&log).await?;
@@ -360,36 +354,17 @@ impl Topics {
         if topic.closed {
             return append_to_closed(&topic, &command, next);
         }
-        if let Some(match_seq) = command.match_seq
-            && match_seq != next.record_offset()
-        {
-            return Err(ServiceError::with_message(
-                ErrorKind::MatchFailed,
-                Some(next),
-                false,
-                format!(
-                    "match failed: expected tail {match_seq}, actual {}",
-                    next.record_offset()
-                ),
-            ));
-        }
+        topic
+            .check_append(
+                command.content_type.as_deref(),
+                command.match_seq,
+                command.records.is_empty(),
+                command.close_after,
+                next.record_offset(),
+            )
+            .map_err(|error| at_offset(error, next))?;
 
         let close_only = command.records.is_empty() && command.close_after;
-        if !close_only {
-            if let Some(content_type) = command.content_type.as_deref()
-                && !mime_equals(Some(&topic.content_type), Some(content_type))
-            {
-                return Err(ServiceError::at(ErrorKind::Conflict, next, false));
-            }
-            if command.records.is_empty() {
-                return Err(ServiceError::with_message(
-                    ErrorKind::BadRequest,
-                    Some(next),
-                    false,
-                    "Empty body",
-                ));
-            }
-        }
         append.check_stream_seq(command.stream_seq.as_deref(), decision)?;
         if !command.close_after {
             self.touch(&topic).await?;
@@ -650,17 +625,13 @@ impl Topics {
         *cursor = page.last().map(|(key, _)| key.clone());
 
         page.into_iter()
-            .filter_map(|(_, value)| Some((Topic::decode(&value).ok()?, value)))
+            .filter_map(|(_, value)| Some((decode_topic(&value).ok()?, value)))
             .collect()
     }
 
-    fn existing(
-        &self,
-        existing: Topic,
-        command: &CreateCommand,
-    ) -> Result<CreateResult, ServiceError> {
-        if !config_matches(&existing, command) {
-            return Err(ServiceError::kind(ErrorKind::Conflict));
+    fn existing(&self, existing: Topic, requested: &Topic) -> Result<CreateResult, ServiceError> {
+        if !existing.config_matches(requested) {
+            return Err(TopicError::Conflict.into());
         }
 
         Ok(CreateResult {
@@ -723,7 +694,7 @@ impl Topics {
                 if closed_by.is_some() {
                     topic.closed_by = closed_by.clone();
                 }
-                topic.touched()
+                topic.touched(now_ms())
             })
             .await?;
 
@@ -735,11 +706,11 @@ impl Topics {
     }
 
     async fn touch(&self, topic: &Topic) -> Result<Topic, ServiceError> {
-        if topic.clone().touched() == *topic {
+        if topic.clone().touched(now_ms()) == *topic {
             return Ok(topic.clone());
         }
 
-        self.modify(topic, Topic::touched).await
+        self.modify(topic, |topic| topic.touched(now_ms())).await
     }
 
     async fn modify(
@@ -766,7 +737,7 @@ impl Topics {
 
             if self
                 .kv
-                .put_kv_if(&key, &stored, next.encode())
+                .put_kv_if(&key, &stored, encode_topic(&next))
                 .await?
                 .is_some()
             {
@@ -880,7 +851,7 @@ impl Topics {
         let Some(stored) = self.kv.get_kv(&topic_key(canonical)) else {
             return Ok(None);
         };
-        let topic = Topic::decode(&stored)?;
+        let topic = decode_topic(&stored)?;
 
         Ok(Some((topic, stored)))
     }
@@ -901,7 +872,7 @@ pub fn live_topics(state: &MetadataState, now_ms: i64) -> impl Iterator<Item = T
         .kv()
         .range(TOPIC_PREFIX.to_owned()..)
         .take_while(|(key, _)| key.starts_with(TOPIC_PREFIX))
-        .filter_map(|(_, value)| Topic::decode(value).ok())
+        .filter_map(|(_, value)| decode_topic(value).ok())
         .filter(move |topic| !topic.expired(now_ms))
 }
 
@@ -925,15 +896,6 @@ fn topic_key(canonical: &str) -> String {
 
 fn id_key(id: &TopicId) -> String {
     format!("{TOPIC_ID_PREFIX}{}", id.hex())
-}
-
-fn config_matches(topic: &Topic, command: &CreateCommand) -> bool {
-    mime_equals(Some(&topic.content_type), Some(&command.content_type))
-        && topic.partitions == command.partitions
-        && topic.ttl_seconds == command.ttl_seconds
-        && topic.expires_at_ms == command.expires_at_ms
-        && topic.closed == command.closed
-        && topic.retention == command.retention
 }
 
 fn producer_reject(
@@ -965,47 +927,19 @@ fn producer_reject(
     }
 }
 
-fn append_to_closed(
-    topic: &Topic,
-    command: &AppendCommand,
-    next: OffsetToken,
-) -> Result<AppendResult, ServiceError> {
-    let has_producer = command.producer.is_some();
-
-    if command.close_after && command.records.is_empty() {
-        if has_producer && !matches_closed_by(topic, command) && topic.closed_by.is_some() {
-            return Err(ServiceError::at(ErrorKind::Closed, next, true));
-        }
-
-        let echoed_seq = command.producer.as_ref().map(|producer| {
-            topic
-                .closed_by
-                .as_ref()
-                .map(|c| c.seq)
-                .unwrap_or(producer.seq)
-        });
-        return Ok(AppendResult {
-            next_offset: next,
-            applied: false,
-            timestamp_ms: None,
-            closed: true,
-            producer_epoch: command.producer.as_ref().map(|p| p.epoch),
-            producer_seq: echoed_seq,
-        });
-    }
-
-    if has_producer && matches_closed_by(topic, command) {
-        return Ok(AppendResult {
-            next_offset: next,
-            applied: false,
-            timestamp_ms: None,
-            closed: true,
-            producer_epoch: command.producer.as_ref().map(|p| p.epoch),
-            producer_seq: topic.closed_by.as_ref().map(|c| c.seq),
-        });
-    }
-
-    Err(ServiceError::at(ErrorKind::Closed, next, true))
+fn requested(command: &CreateCommand) -> Result<Topic, ServiceError> {
+    Ok(Topic {
+        id: TopicId(*uuid::Uuid::new_v4().as_bytes()),
+        name: TopicName::parse(&command.name)?,
+        partitions: command.partitions,
+        content_type: command.content_type.clone(),
+        ttl_seconds: command.ttl_seconds,
+        expires_at_ms: command.expires_at_ms,
+        deadline_ms: deadline_of(command.ttl_seconds, command.expires_at_ms, now_ms()),
+        closed: command.closed,
+        closed_by: None,
+        retention: command.retention,
+    })
 }
 
 fn closed_by(command: &AppendCommand) -> Option<ClosedBy> {
@@ -1016,47 +950,135 @@ fn closed_by(command: &AppendCommand) -> Option<ClosedBy> {
     })
 }
 
-fn matches_closed_by(topic: &Topic, command: &AppendCommand) -> bool {
-    match (&topic.closed_by, &command.producer) {
-        (Some(closed_by), Some(producer)) => {
-            closed_by.producer_id == producer.producer_id
-                && closed_by.epoch == producer.epoch
-                && closed_by.seq == producer.seq
-        }
-        _ => false,
-    }
-}
-
-fn bad_request(message: impl Into<String>) -> ServiceError {
-    ServiceError::with_message(ErrorKind::BadRequest, None, false, message)
-}
-
-fn added_partitions(
+fn append_to_closed(
     topic: &Topic,
-    partitions: u32,
-    owners: &[i32],
-) -> Result<Range<u32>, ServiceError> {
-    if topic.closed {
-        return Err(ServiceError::kind(ErrorKind::Closed));
-    }
-    if partitions <= topic.partitions {
-        return Err(bad_request(format!(
-            "topic already has {} partitions, it can only grow",
-            topic.partitions
-        )));
-    }
-    if partitions - topic.partitions > MAX_NEW_PARTITIONS {
-        return Err(bad_request(format!(
-            "at most {MAX_NEW_PARTITIONS} partitions can be added at once"
-        )));
+    command: &AppendCommand,
+    next: OffsetToken,
+) -> Result<AppendResult, ServiceError> {
+    let close_only = command.close_after && command.records.is_empty();
+    if !topic.retries_close(closed_by(command).as_ref(), close_only) {
+        return Err(at_offset(TopicError::Closed, next));
     }
 
-    let added = topic.partitions..partitions;
-    if !owners.is_empty() && owners.len() != added.len() {
-        return Err(bad_request(
-            "owners must name a node for every added partition",
-        ));
+    Ok(AppendResult {
+        next_offset: next,
+        applied: false,
+        timestamp_ms: None,
+        closed: true,
+        producer_epoch: command.producer.as_ref().map(|p| p.epoch),
+        producer_seq: command.producer.as_ref().map(|p| p.seq),
+    })
+}
+
+fn encode_topic(topic: &Topic) -> Bytes {
+    let mut buf = BytesMut::new();
+    buf.put_u8(VERSION);
+    buf.put_slice(&topic.id.0);
+    put_str(&mut buf, topic.name.spelling());
+    buf.put_u32(topic.partitions);
+    put_str(&mut buf, &topic.content_type);
+    put_opt_u64(&mut buf, topic.ttl_seconds);
+    put_opt_i64(&mut buf, topic.expires_at_ms);
+    put_opt_i64(&mut buf, topic.deadline_ms);
+    buf.put_u8(u8::from(topic.closed));
+    buf.put_u8(u8::from(topic.closed_by.is_some()));
+    if let Some(closed_by) = &topic.closed_by {
+        put_str(&mut buf, &closed_by.producer_id);
+        buf.put_u64(closed_by.epoch);
+        buf.put_u64(closed_by.seq);
+    }
+    put_opt_u64(&mut buf, topic.retention.ms);
+    put_opt_u64(&mut buf, topic.retention.bytes);
+    buf.freeze()
+}
+
+fn decode_topic(bytes: &[u8]) -> Result<Topic, ServiceError> {
+    let mut buf = bytes;
+    expect_version(&mut buf, VERSION, "topic")?;
+
+    let id = TopicId(get_bytes(&mut buf)?);
+    let name = TopicName::parse(&get_str(&mut buf)?)?;
+    let partitions = get_u32(&mut buf)?;
+    let content_type = get_str(&mut buf)?;
+    let ttl_seconds = get_opt_u64(&mut buf)?;
+    let expires_at_ms = get_opt_i64(&mut buf)?;
+    let deadline_ms = get_opt_i64(&mut buf)?;
+    let closed = get_u8(&mut buf)? == 1;
+    let closed_by = match get_u8(&mut buf)? {
+        0 => None,
+        _ => Some(ClosedBy {
+            producer_id: get_str(&mut buf)?,
+            epoch: get_u64(&mut buf)?,
+            seq: get_u64(&mut buf)?,
+        }),
+    };
+    let retention = Retention {
+        ms: get_opt_u64(&mut buf)?,
+        bytes: get_opt_u64(&mut buf)?,
+    };
+    expect_end(buf, "topic")?;
+
+    Ok(Topic {
+        id,
+        name,
+        partitions,
+        content_type,
+        ttl_seconds,
+        expires_at_ms,
+        deadline_ms,
+        closed,
+        closed_by,
+        retention,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn topic() -> Topic {
+        Topic {
+            id: TopicId(*b"0123456789abcdef"),
+            name: TopicName::parse("/acct/orders").unwrap(),
+            partitions: 1,
+            content_type: "application/json".into(),
+            ttl_seconds: Some(60),
+            expires_at_ms: None,
+            deadline_ms: Some(12345),
+            closed: true,
+            closed_by: Some(ClosedBy {
+                producer_id: "p1".into(),
+                epoch: 2,
+                seq: 41,
+            }),
+            retention: Retention {
+                ms: Some(86_400_000),
+                bytes: Some(1 << 30),
+            },
+        }
     }
 
-    Ok(added)
+    #[test]
+    fn roundtrips() {
+        for value in [
+            topic(),
+            Topic {
+                ttl_seconds: None,
+                expires_at_ms: Some(999),
+                closed: false,
+                closed_by: None,
+                ..topic()
+            },
+        ] {
+            assert_eq!(decode_topic(&encode_topic(&value)).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn rejects_truncation() {
+        let encoded = encode_topic(&topic());
+        for len in 0..encoded.len() {
+            assert!(decode_topic(&encoded[..len]).is_err(), "truncated at {len}");
+        }
+    }
 }

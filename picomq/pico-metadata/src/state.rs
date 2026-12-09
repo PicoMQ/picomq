@@ -85,15 +85,6 @@ pub struct StreamObjectRow {
     pub last_write_ms: i64,
 }
 
-/// One committed object's slice of a stream, as retention sees it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ObjectSpan {
-    pub start_offset: u64,
-    pub end_offset: u64,
-    pub bytes: u64,
-    pub last_write_ms: i64,
-}
-
 /// Composite key for offset-sorted per-stream object indexes. Ordering
 /// `(stream_id, start_offset, object_id)` makes "objects of stream S
 /// overlapping [a, b)" one bounded range scan; `object_id` keeps keys unique.

@@ -13,12 +13,9 @@ pub mod ownership;
 pub mod page;
 pub mod partition;
 pub mod producers;
-pub mod record;
-pub mod retention;
 pub mod service;
 pub mod streams;
 mod timestamps;
-pub mod topic;
 pub mod topics;
 pub mod transfer;
 pub mod types;
@@ -38,18 +35,13 @@ pub use node::{NodeConfig, PicoNode};
 pub use ownership::{MetadataOwnershipService, OwnershipService};
 pub use page::Page;
 pub use partition::Partition;
-pub use producers::ProducerDecision;
-pub use record::{LogRecord, StreamRecord};
-pub use retention::Retention;
 pub use service::S3StreamService;
 pub use streams::Streams;
-pub use topic::{ClosedBy, Topic, TopicId, TopicName};
 pub use topics::{Topics, partition_log};
 pub use transfer::TransferWatcher;
 pub use types::{
     AppendBatchResult, AppendCommand, AppendResult, BatchReadResult, CloseResult, CreateCommand,
-    CreateResult, LogOffsets, LogRead, MAX_NEW_PARTITIONS, NodeMeta, NumericProducer, OffsetToken,
-    Owner, ReadResult, StreamBatch, StreamWatermarks, SubmittedBatchAppend, TopicMeta,
-    UpdateTopicCommand,
+    CreateResult, LogOffsets, LogRead, NodeMeta, OffsetToken, Owner, ReadResult, StreamBatch,
+    StreamWatermarks, SubmittedBatchAppend, TopicMeta, UpdateTopicCommand,
 };
 pub use waiter::StreamWaiterRegistry;

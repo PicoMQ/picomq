@@ -3,12 +3,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use picomq_auth::{Access, Operation, ReadWrite, ResourceSet, Scope};
+use picomq_core::topic::TopicId;
 use picomq_metadata::{CommandSink, LocalSink, ViewPublisher};
 use picomq_server::wal::ObjectWal;
 use picomq_server::{
     CommittedOffset, CreateCommand, GroupCoordinator, GroupError, GroupState, JoinInput,
     JoinOutcome, JoinProtocol, Joined, MemberFence, MemberRole, Membership, NodeConfig,
-    OffsetCommit, Partition, PicoNode, SyncInput, SyncOutcome, TopicId,
+    OffsetCommit, Partition, PicoNode, SyncInput, SyncOutcome,
 };
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait};
 use tokio::task::JoinHandle;

@@ -11,14 +11,13 @@ use std::time::Instant;
 use crate::log::Log;
 use crate::page::{self, Page};
 use crate::partition::Partition;
-use crate::topic::TopicId;
 use crate::topics::Topics;
-use crate::{
-    ErrorKind, LogRecord, MetadataOwnershipService, OffsetToken, OwnershipService, S3StreamService,
-};
+use crate::{ErrorKind, MetadataOwnershipService, OffsetToken, OwnershipService, S3StreamService};
 use bytes::Bytes;
 use picomq_auth::{Operation, Scope};
 use picomq_common::name::canonical;
+use picomq_core::record::LogRecord;
+use picomq_core::topic::TopicId;
 use picomq_metadata::ViewPublisher;
 use tokio::sync::{Mutex, oneshot};
 

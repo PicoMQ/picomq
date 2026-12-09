@@ -7,7 +7,8 @@ use futures::future::select_all;
 use kafka_protocol::messages::fetch_response::{FetchableTopicResponse, PartitionData};
 use kafka_protocol::messages::{FetchRequest, fetch_request};
 use kafka_protocol::protocol::Decodable;
-use picomq_server::{OffsetToken, StreamWatermarks, Topic, TopicId};
+use picomq_core::topic::{Topic, TopicId};
+use picomq_server::{OffsetToken, StreamWatermarks};
 use uuid::Uuid;
 
 use picomq_auth::Operation;

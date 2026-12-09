@@ -11,6 +11,7 @@ repository.workspace = true
 picomq-protocol = { workspace = true }
 picomq-server = { workspace = true }
 picomq-common = { workspace = true }
+picomq-core = { workspace = true }
 picomq-auth = { workspace = true }
 picomq-metadata = { workspace = true }
 picomq-listener = { workspace = true }

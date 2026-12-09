@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use common::{Console, create, issue};
 use picomq_auth::{Audience, Operation, ResourceSet, Scope};
-use picomq_server::{AppendCommand, CreateCommand, LogRecord};
+use picomq_core::record::LogRecord;
+use picomq_server::{AppendCommand, CreateCommand};
 use serde_json::{Value, json};
 
 fn offsets(items: &[Value]) -> Vec<u64> {

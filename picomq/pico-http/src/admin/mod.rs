@@ -28,8 +28,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use picomq_auth::{AuthError, AuthPrincipal, Authorizer, Operation};
+use picomq_core::topic::Topic;
 use picomq_metrics::Metrics;
-use picomq_server::{OwnershipService as _, PicoNode, Topic, partition_log};
+use picomq_server::{OwnershipService as _, PicoNode, partition_log};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 

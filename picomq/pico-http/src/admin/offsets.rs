@@ -6,8 +6,9 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use picomq_auth::{AuthError, Operation};
+use picomq_core::topic::{Topic, TopicId};
 use picomq_metadata::{MetadataState, StreamRow};
-use picomq_server::{Partition, Topic, TopicId, partition_log};
+use picomq_server::{Partition, partition_log};
 use s3stream::StreamState;
 use serde_json::{Value, json};
 
@@ -183,7 +184,7 @@ async fn local(
                 .record_at_or_after(topic, index, timestamp)
                 .await
                 .ok()?
-                .map_or(next, |record| record.offset.record_offset()),
+                .map_or(next, |record| record.offset),
         ),
         None => None,
     };

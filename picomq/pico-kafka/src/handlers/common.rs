@@ -2,11 +2,10 @@ use bytes::{Bytes, BytesMut};
 use kafka_protocol::messages::{BrokerId, ResponseHeader, TopicName};
 use kafka_protocol::protocol::{Encodable, HeaderVersion, StrBytes};
 use picomq_auth::Operation;
+use picomq_core::record::leader_epoch;
+use picomq_core::topic::Topic;
 use picomq_metadata::MetadataState;
-use picomq_server::record::leader_epoch;
-use picomq_server::{
-    ErrorKind, Log, OwnershipService, Partition, ServiceError, StreamWatermarks, Topic,
-};
+use picomq_server::{ErrorKind, Log, OwnershipService, Partition, ServiceError, StreamWatermarks};
 use uuid::Uuid;
 
 use crate::broker::BrokerContext;

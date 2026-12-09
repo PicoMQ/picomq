@@ -5,10 +5,10 @@ use kafka_protocol::messages::list_offsets_response::{
 };
 use kafka_protocol::protocol::Decodable;
 
-use picomq_server::Topic;
-use picomq_server::record::leader_epoch;
+use picomq_core::record::leader_epoch;
 
 use picomq_auth::Operation;
+use picomq_core::topic::Topic;
 
 use crate::broker::BrokerContext;
 use crate::dispatch::RequestContext;
@@ -125,7 +125,7 @@ async fn list_offset(
     .map_err(|error| service_error_code(&error))?;
 
     Ok(found.map_or(NOT_FOUND, |record| {
-        at(record.offset.record_offset(), record.record.timestamp_ms)
+        at(record.offset, record.record.timestamp_ms)
     }))
 }
 

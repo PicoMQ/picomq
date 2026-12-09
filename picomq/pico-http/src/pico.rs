@@ -20,6 +20,8 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 
 use picomq_auth::{Audience, Authorizer, Resource};
+use picomq_core::record::{LogRecord, StreamRecord};
+use picomq_core::topic::Topic;
 use picomq_protocol::mime::mime_of;
 use picomq_protocol::pico::{
     CT_BATCH_BINARY, CT_BATCH_JSON, CT_EVENT_STREAM, CT_JSON, DEFAULT_CT, E_BAD_REQUEST, E_CLOSED,
@@ -37,8 +39,8 @@ use picomq_protocol::record::{
 };
 use picomq_server::ownership::OwnershipService;
 use picomq_server::{
-    AppendCommand, CreateCommand, ErrorKind, LogOffsets, LogRecord, OffsetToken, ReadResult,
-    ServiceError, StreamRecord, Topic, Topics,
+    AppendCommand, CreateCommand, ErrorKind, LogOffsets, OffsetToken, ReadResult, ServiceError,
+    Topics,
 };
 
 use crate::auth::Permit;
@@ -831,7 +833,7 @@ fn to_sequenced(records: &[StreamRecord]) -> Vec<SequencedRecord> {
     records
         .iter()
         .map(|record| SequencedRecord {
-            seq: record.offset.record_offset(),
+            seq: record.offset,
             record: PicoRecord {
                 timestamp: record.record.timestamp_ms,
                 key: record.record.key.clone(),

@@ -8,12 +8,12 @@ pub(crate) fn put_str(buf: &mut BytesMut, value: &str) {
 }
 
 pub(crate) fn put_opt_i64(buf: &mut BytesMut, value: Option<i64>) {
-    buf.put_u8(value.is_some() as u8);
+    buf.put_u8(u8::from(value.is_some()));
     buf.put_i64(value.unwrap_or(0));
 }
 
 pub(crate) fn put_opt_u64(buf: &mut BytesMut, value: Option<u64>) {
-    buf.put_u8(value.is_some() as u8);
+    buf.put_u8(u8::from(value.is_some()));
     buf.put_u64(value.unwrap_or(0));
 }
 

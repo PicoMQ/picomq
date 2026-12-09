@@ -1,6 +1,7 @@
 use axum::http::Uri;
+use picomq_core::topic::Topic;
 use picomq_protocol::pico::Q_PARTITION;
-use picomq_server::{ErrorKind, LogOffsets, ServiceError, Topic, Topics};
+use picomq_server::{ErrorKind, LogOffsets, ServiceError, Topics};
 
 use crate::http::{bad_request, parse_strict_u64, query_param};
 

@@ -8,10 +8,10 @@ mod common;
 use std::time::Duration;
 
 use bytes::Bytes;
+use picomq_core::record::{LogRecord, encode_batch};
 use picomq_protocol::record::{PicoRecord, decode_batch_read, encode_batch_append};
 use picomq_server::ownership::OwnershipService;
-use picomq_server::record::encode_batch;
-use picomq_server::{CreateCommand, Log, LogRecord, NodeMeta, Owner, ServiceError};
+use picomq_server::{CreateCommand, Log, NodeMeta, Owner, ServiceError};
 use serde_json::{Value, json};
 
 use common::picomq_server;

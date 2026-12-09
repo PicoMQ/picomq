@@ -1,14 +1,10 @@
 //! Service model types.
 
 use bytes::Bytes;
+use picomq_core::record::{LogRecord, StreamRecord};
+use picomq_core::topic::{MAX_NEW_PARTITIONS, Retention, Topic};
 
 use crate::error::{ErrorKind, ServiceError};
-use crate::record::LogRecord;
-pub use crate::record::StreamRecord;
-use crate::retention::Retention;
-use crate::topic::Topic;
-
-pub const MAX_NEW_PARTITIONS: u32 = 10_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct OffsetToken {
@@ -90,13 +86,6 @@ impl Producer {
             seq,
         })
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NumericProducer {
-    pub id: i64,
-    pub epoch: i16,
-    pub first_seq: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

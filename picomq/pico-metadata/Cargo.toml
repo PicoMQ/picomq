@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 s3stream = { workspace = true }
 picomq-common = { workspace = true }
+picomq-core = { workspace = true }
 
 arc-swap = { workspace = true }
 async-trait = { workspace = true }

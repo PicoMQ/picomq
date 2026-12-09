@@ -4,10 +4,10 @@ use kafka_protocol::messages::offset_for_leader_epoch_response::{
     EpochEndOffset, OffsetForLeaderEpochResponse, OffsetForLeaderTopicResult,
 };
 use kafka_protocol::protocol::Decodable;
-use picomq_server::Topic;
-use picomq_server::record::leader_epoch;
+use picomq_core::record::leader_epoch;
 
 use picomq_auth::Operation;
+use picomq_core::topic::Topic;
 
 use crate::broker::BrokerContext;
 use crate::dispatch::RequestContext;

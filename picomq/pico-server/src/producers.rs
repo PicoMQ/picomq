@@ -1,6 +1,10 @@
 use std::collections::BTreeMap;
 
 use bytes::{BufMut, Bytes, BytesMut};
+use picomq_core::producer::{
+    self, NumericDecision, ProducerDecision, SEQ_SPACE, Span, Window, next_seq, validate_numeric,
+};
+use picomq_core::record::{self, NumericProducer};
 use s3stream::{FetchContext, Stream};
 
 use crate::codec::{
@@ -8,22 +12,17 @@ use crate::codec::{
     get_u64, put_opt_u64, put_str,
 };
 use crate::error::{ErrorKind, ServiceError};
-use crate::record;
 use crate::service::live_start_offset;
-use crate::types::{NumericProducer, Producer};
+use crate::types::Producer;
 
 const CHECKPOINT_VERSION: u8 = 1;
 const SESSION_VERSION: u8 = 1;
 const STREAM_SEQ_VERSION: u8 = 1;
 const REPLAY_BYTES: usize = 8 * 1024 * 1024;
-const SEQ_SPACE: u64 = 1 << 31;
 
 /// Checkpoint cadence in offsets. Replay from the last checkpoint covers the
 /// rest, so a lost checkpoint only costs replay time.
 pub const CHECKPOINT_INTERVAL: u64 = 4096;
-
-/// Dedup window, matching Kafka's `max.in.flight.requests.per.connection`.
-pub const SPAN_WINDOW: usize = 5;
 
 /// Idle expiry, matching Kafka's `producer.id.expiration.ms` default.
 pub const EXPIRY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -59,7 +58,7 @@ impl IdLease {
         if self.remaining == 0 {
             return None;
         }
-        let id = self.next as i64;
+        let id = i64::try_from(self.next).ok()?;
         self.next += 1;
         self.remaining -= 1;
         Some(id)
@@ -98,30 +97,15 @@ pub fn decode_session(value: &[u8]) -> Result<Session, ServiceError> {
     Ok(session)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Span {
-    pub first_seq: i32,
-    pub last_seq: i32,
-    pub base_offset: u64,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Kafka {
-    pub epoch: i16,
-    pub spans: Vec<Span>,
+    pub window: Window,
     pub last_touched_ms: i64,
 }
 
 impl Kafka {
     fn record(&mut self, epoch: i16, span: Span, now_ms: i64) {
-        if epoch != self.epoch {
-            self.epoch = epoch;
-            self.spans.clear();
-        }
-        self.spans.push(span);
-        if self.spans.len() > SPAN_WINDOW {
-            self.spans.remove(0);
-        }
+        self.window.record(epoch, span);
         self.last_touched_ms = now_ms;
     }
 }
@@ -145,15 +129,6 @@ impl Tracked {
             Tracked::Http(http) => http.last_touched_ms,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProducerDecision {
-    Accepted { epoch: u64, seq: u64 },
-    Duplicate { last_seq: u64 },
-    StaleEpoch { current_epoch: u64 },
-    InvalidEpochSeq,
-    SequenceGap { expected: u64, received: u64 },
 }
 
 pub(crate) enum Admission {
@@ -293,39 +268,18 @@ impl Producers {
     }
 
     pub fn decide(&self, producer: &Producer) -> ProducerDecision {
-        let Some(session) = self.session(&producer.producer_id) else {
-            return new_epoch(producer);
-        };
-        if producer.epoch < session.epoch {
-            return ProducerDecision::StaleEpoch {
-                current_epoch: session.epoch,
-            };
-        }
-        if producer.epoch > session.epoch {
-            return new_epoch(producer);
-        }
-
-        let last_seq = match self.tracked.get(&session.id) {
+        let session = self.session(&producer.producer_id);
+        let last_seq = session.and_then(|session| match self.tracked.get(&session.id) {
             Some(Tracked::Http(http)) => http.last_seq,
             _ => None,
-        };
-        if let Some(last_seq) = last_seq
-            && producer.seq <= last_seq
-        {
-            return ProducerDecision::Duplicate { last_seq };
-        }
-        let expected = last_seq.map_or(0, |last| last + 1);
-        if producer.seq == expected {
-            return ProducerDecision::Accepted {
-                epoch: producer.epoch,
-                seq: producer.seq,
-            };
-        }
+        });
 
-        ProducerDecision::SequenceGap {
-            expected,
-            received: producer.seq,
-        }
+        producer::decide(
+            session.map(|session| session.epoch),
+            last_seq,
+            producer.epoch,
+            producer.seq,
+        )
     }
 
     /// A producer's new epoch. The previous epoch's id is forgotten with it.
@@ -392,7 +346,7 @@ impl Producers {
                 Some(Tracked::Http(http)) => {
                     http.last_seq = Some(match http.last_seq {
                         Some(last) => last + 1,
-                        None => producer.first_seq as u64,
+                        None => u64::from(producer.first_seq.cast_unsigned()),
                     });
                     http.last_touched_ms = now_ms;
                 }
@@ -404,7 +358,7 @@ impl Producers {
                     self.tracked.insert(
                         producer.id,
                         Tracked::Http(Http {
-                            last_seq: Some(producer.first_seq as u64),
+                            last_seq: Some(u64::from(producer.first_seq.cast_unsigned())),
                             last_touched_ms: now_ms,
                         }),
                     );
@@ -433,18 +387,26 @@ impl Producers {
             _ => None,
         };
 
-        match validate_numeric(known, producer.epoch, producer.first_seq, last_seq) {
-            Decision::Accepted => Ok(Admission::Accepted(Some((producer, last_seq)))),
-            Decision::Duplicate { base_offset } => {
+        match validate_numeric(
+            known.map(|kafka| &kafka.window),
+            producer.epoch,
+            producer.first_seq,
+            last_seq,
+        ) {
+            NumericDecision::Accepted => Ok(Admission::Accepted(Some((producer, last_seq)))),
+            NumericDecision::Duplicate { base_offset } => {
                 if let Some(Tracked::Kafka(kafka)) = self.tracked.get_mut(&producer.id) {
                     kafka.last_touched_ms = now_ms;
                 }
                 Ok(Admission::Duplicate { base_offset })
             }
-            Decision::Fenced { current_epoch } => Err(ServiceError::fenced(current_epoch as u64)),
-            Decision::OutOfOrder { expected, received } => {
-                Err(ServiceError::sequence_gap(expected as u64, received as u64))
-            }
+            NumericDecision::Fenced { current_epoch } => Err(ServiceError::fenced(u64::from(
+                current_epoch.cast_unsigned(),
+            ))),
+            NumericDecision::OutOfOrder { expected, received } => Err(ServiceError::sequence_gap(
+                u64::from(expected.cast_unsigned()),
+                u64::from(received.cast_unsigned()),
+            )),
         }
     }
 
@@ -578,16 +540,19 @@ impl Producers {
         let mut buf = BytesMut::new();
         buf.put_u8(CHECKPOINT_VERSION);
         buf.put_u64(self.covered);
-        buf.put_u32(self.tracked.len() as u32);
+        buf.put_u32(u32::try_from(self.tracked.len()).expect("tracked producers fit in u32"));
         for (id, tracked) in &self.tracked {
             buf.put_i64(*id);
             match tracked {
                 Tracked::Kafka(kafka) => {
                     buf.put_u8(0);
-                    buf.put_i16(kafka.epoch);
+                    buf.put_i16(kafka.window.epoch);
                     buf.put_i64(kafka.last_touched_ms);
-                    buf.put_u8(kafka.spans.len() as u8);
-                    for span in &kafka.spans {
+                    buf.put_u8(
+                        u8::try_from(kafka.window.spans.len())
+                            .expect("a window holds at most SPAN_WINDOW spans"),
+                    );
+                    for span in &kafka.window.spans {
                         buf.put_i32(span.first_seq);
                         buf.put_i32(span.last_seq);
                         buf.put_u64(span.base_offset);
@@ -604,19 +569,9 @@ impl Producers {
     }
 }
 
-fn new_epoch(producer: &Producer) -> ProducerDecision {
-    if producer.seq != 0 {
-        return ProducerDecision::InvalidEpochSeq;
-    }
-    ProducerDecision::Accepted {
-        epoch: producer.epoch,
-        seq: producer.seq,
-    }
-}
-
 /// The sequence an HTTP session's batch carries in the 31-bit header field.
 pub fn header_seq(seq: u64) -> i32 {
-    (seq % SEQ_SPACE) as i32
+    i32::try_from(seq % u64::from(SEQ_SPACE)).unwrap_or(i32::MAX)
 }
 
 fn decode_checkpoint(bytes: &[u8]) -> Result<(u64, BTreeMap<i64, Tracked>), ServiceError> {
@@ -631,8 +586,8 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<(u64, BTreeMap<i64, Tracked>), Serv
             0 => {
                 let epoch = get_i16(&mut buf)?;
                 let last_touched_ms = get_i64(&mut buf)?;
-                let span_count = get_u8(&mut buf)? as usize;
-                let mut spans = Vec::with_capacity(span_count.min(SPAN_WINDOW));
+                let span_count = usize::from(get_u8(&mut buf)?);
+                let mut spans = Vec::with_capacity(span_count.min(producer::SPAN_WINDOW));
                 for _ in 0..span_count {
                     spans.push(Span {
                         first_seq: get_i32(&mut buf)?,
@@ -641,8 +596,7 @@ fn decode_checkpoint(bytes: &[u8]) -> Result<(u64, BTreeMap<i64, Tracked>), Serv
                     });
                 }
                 Tracked::Kafka(Kafka {
-                    epoch,
-                    spans,
+                    window: Window { epoch, spans },
                     last_touched_ms,
                 })
             }
@@ -673,7 +627,7 @@ fn encode_stream_seq(epoch: u64, ledger: &Ledger<String>) -> Bytes {
         }
         None => buf.put_u8(0),
     }
-    buf.put_u32(ledger.pending.len() as u32);
+    buf.put_u32(u32::try_from(ledger.pending.len()).expect("pending values fit in u32"));
     for (value, base_offset) in &ledger.pending {
         put_str(&mut buf, value);
         buf.put_u64(*base_offset);
@@ -717,73 +671,11 @@ fn moved(stream_id: u64, epoch: u64) -> ServiceError {
     )
 }
 
-/// Kafka sequences occupy `[0, i32::MAX]` and wrap to 0.
-pub fn next_seq(seq: i32, increment: u32) -> i32 {
-    let increment = increment as i64;
-    let wrapped = (seq as i64 + increment) % (i32::MAX as i64 + 1);
-    wrapped as i32
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Decision {
-    Accepted,
-    Duplicate { base_offset: u64 },
-    OutOfOrder { expected: i32, received: i32 },
-    Fenced { current_epoch: i16 },
-}
-
-/// Decision table per Kafka's ProducerStateManager.
-fn validate_numeric(known: Option<&Kafka>, epoch: i16, first_seq: i32, last_seq: i32) -> Decision {
-    let Some(state) = known else {
-        if first_seq != 0 {
-            return Decision::OutOfOrder {
-                expected: 0,
-                received: first_seq,
-            };
-        }
-        return Decision::Accepted;
-    };
-    if epoch < state.epoch {
-        return Decision::Fenced {
-            current_epoch: state.epoch,
-        };
-    }
-    if epoch > state.epoch {
-        if first_seq != 0 {
-            return Decision::OutOfOrder {
-                expected: 0,
-                received: first_seq,
-            };
-        }
-        return Decision::Accepted;
-    }
-    if let Some(span) = state
-        .spans
-        .iter()
-        .find(|s| s.first_seq == first_seq && s.last_seq == last_seq)
-    {
-        return Decision::Duplicate {
-            base_offset: span.base_offset,
-        };
-    }
-    let expected = state
-        .spans
-        .last()
-        .map(|s| next_seq(s.last_seq, 1))
-        .unwrap_or(0);
-    if first_seq == expected {
-        return Decision::Accepted;
-    }
-    Decision::OutOfOrder {
-        expected,
-        received: first_seq,
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use picomq_core::record::{LogRecord, encode_batch};
+
     use super::*;
-    use crate::record::{LogRecord, encode_batch};
 
     fn producers() -> Producers {
         Producers {
@@ -825,76 +717,6 @@ mod tests {
             .map(|value| LogRecord::value(value.to_string()))
             .collect();
         encode_batch(base_offset, 1, 1, Some(producer), &records)
-    }
-
-    #[test]
-    fn numeric_decision_table() {
-        assert_eq!(validate_numeric(None, 0, 0, 2), Decision::Accepted);
-        assert_eq!(
-            validate_numeric(None, 0, 3, 5),
-            Decision::OutOfOrder {
-                expected: 0,
-                received: 3
-            }
-        );
-
-        let state = kafka(2, &[(0, 4, 10), (5, 9, 15)]);
-        let known = Some(&state);
-        assert_eq!(
-            validate_numeric(known, 1, 0, 0),
-            Decision::Fenced { current_epoch: 2 }
-        );
-        assert_eq!(validate_numeric(known, 3, 0, 0), Decision::Accepted);
-        assert_eq!(
-            validate_numeric(known, 3, 1, 1),
-            Decision::OutOfOrder {
-                expected: 0,
-                received: 1
-            }
-        );
-        assert_eq!(
-            validate_numeric(known, 2, 0, 4),
-            Decision::Duplicate { base_offset: 10 }
-        );
-        assert_eq!(
-            validate_numeric(known, 2, 5, 9),
-            Decision::Duplicate { base_offset: 15 }
-        );
-        assert_eq!(validate_numeric(known, 2, 10, 12), Decision::Accepted);
-        assert_eq!(
-            validate_numeric(known, 2, 12, 14),
-            Decision::OutOfOrder {
-                expected: 10,
-                received: 12
-            }
-        );
-        assert_eq!(
-            validate_numeric(known, 2, 5, 7),
-            Decision::OutOfOrder {
-                expected: 10,
-                received: 5
-            }
-        );
-    }
-
-    #[test]
-    fn span_window_and_epoch_reset() {
-        let spans: Vec<(i32, i32, u64)> = (0..7).map(|i| (i, i, i as u64)).collect();
-        let mut state = kafka(1, &spans);
-        assert_eq!(state.spans.len(), SPAN_WINDOW);
-        assert_eq!(state.spans.first().unwrap().first_seq, 2);
-
-        state.record(
-            2,
-            Span {
-                first_seq: 0,
-                last_seq: 3,
-                base_offset: 100,
-            },
-            0,
-        );
-        assert_eq!(state.epoch, 2);
-        assert_eq!(state.spans.len(), 1);
     }
 
     #[test]
@@ -966,11 +788,11 @@ mod tests {
         let mut p = producers();
         let session = Session { epoch: 1, id: 9 };
         p.establish("p".into(), session, 0);
-        p.record_http(session, SEQ_SPACE - 1, 0);
+        p.record_http(session, u64::from(SEQ_SPACE) - 1, 0);
         let wrapped = NumericProducer {
             id: 9,
             epoch: 0,
-            first_seq: header_seq(SEQ_SPACE),
+            first_seq: header_seq(u64::from(SEQ_SPACE)),
         };
         let kafka = NumericProducer {
             id: 42,
@@ -982,16 +804,16 @@ mod tests {
         p.fold(&batch(2, kafka, &["c", "d"]), 0);
 
         assert_eq!(
-            p.decide(&named(1, SEQ_SPACE)),
+            p.decide(&named(1, u64::from(SEQ_SPACE))),
             ProducerDecision::Duplicate {
-                last_seq: SEQ_SPACE
+                last_seq: u64::from(SEQ_SPACE)
             }
         );
         assert_eq!(
-            p.decide(&named(1, SEQ_SPACE + 1)),
+            p.decide(&named(1, u64::from(SEQ_SPACE) + 1)),
             ProducerDecision::Accepted {
                 epoch: 1,
-                seq: SEQ_SPACE + 1
+                seq: u64::from(SEQ_SPACE) + 1
             }
         );
         assert_eq!(p.tracked[&42], Tracked::Kafka(self::kafka(0, &[(0, 1, 2)])));
@@ -1113,22 +935,19 @@ mod tests {
     #[test]
     fn expiry_drops_sessions_with_their_state() {
         let mut p = producers();
-        let over = MAX_TRACKED + 10;
+        let over = i64::try_from(MAX_TRACKED).unwrap() + 10;
         for i in 0..over {
-            let session = Session {
-                epoch: 0,
-                id: i as i64,
-            };
-            p.establish(format!("p{i:05}"), session, i as i64);
+            let session = Session { epoch: 0, id: i };
+            p.establish(format!("p{i:05}"), session, i);
         }
 
-        let expired = p.expire(over as i64);
+        let expired = p.expire(over);
         assert_eq!(p.tracked.len(), MAX_TRACKED);
         assert_eq!(expired.len(), 10);
         assert!(expired.contains(&"p00009".to_string()));
         assert!(p.sessions.contains_key("p00010"));
 
-        let expired = p.expire(over as i64 + EXPIRY_MS + 1);
+        let expired = p.expire(over + EXPIRY_MS + 1);
         assert_eq!(expired.len(), MAX_TRACKED);
         assert!(p.tracked.is_empty());
         assert!(p.sessions.is_empty());
@@ -1144,10 +963,7 @@ mod tests {
     }
 
     #[test]
-    fn seq_wraps_at_i32_max() {
-        assert_eq!(next_seq(0, 5), 5);
-        assert_eq!(next_seq(i32::MAX, 1), 0);
-        assert_eq!(next_seq(i32::MAX - 1, 3), 1);
-        assert_eq!(header_seq(SEQ_SPACE + 7), 7);
+    fn header_seq_wraps_at_i32_max() {
+        assert_eq!(header_seq(u64::from(SEQ_SPACE) + 7), 7);
     }
 }
