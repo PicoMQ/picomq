@@ -22,6 +22,7 @@ pub use error::MetadataError;
 pub use lifecycle::{MetadataLifecycle, ObjectCleaner};
 pub use manager::{
     MetadataKvClient, MetadataNodeHandle, MetadataObjectManager, MetadataStreamManager,
+    release_node,
 };
 pub use sink::{CommandSink, LocalSink, SinkStats, SnapshotStats};
 pub use state::{MetadataState, NodeRow, ObjectSpan, PendingTransfer, StreamOffsetKey, StreamRow};

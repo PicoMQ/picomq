@@ -15,7 +15,7 @@ The workspace is split into two areas with a hard boundary between them:
 
 Keeping the engine boundary intact is a review criterion. If a change in `picomq/*` needs something from inside the engine, the right move is to widen the facade.
 
-The docs are at `website/` (`VitePress`). And the deployment harnesses live in `harness/` (`aio` for the all-in-one compose stacks, `byo` for an existing Postgres and object store, `terraform` and more).
+The docs are at `website/` (`VitePress`). And the deployment harnesses live in `harness/` (`aio` for the all-in-one compose stacks, `byo` for an existing Postgres and object store, and `terraform`).
 
 ## Build and test
 
@@ -29,11 +29,8 @@ cargo test --workspace
 Postgres-backed tests need a database URL and are skipped or ignored without one:
 
 ```bash
-PICOMQ_PG_URL=postgres://user:pass@localhost:5432/picomq \
-    cargo test -p picomq-sql --test pg_contract --test pg_e2e
-
 PICO_TEST_PG_URL=postgres://user:pass@localhost:5432/picomq \
-    cargo test -p picomq-runtime --test postgres -- --ignored
+    cargo test -p picomq-sql --test pg_contract --test pg_e2e
 ```
 
 ### End to end

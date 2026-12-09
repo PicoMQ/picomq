@@ -2278,7 +2278,6 @@ dependencies = [
  "picomq-protocol",
  "picomq-runtime",
  "reqwest 0.13.5",
- "s3stream",
  "tempfile",
  "thiserror",
  "tokio",
@@ -3100,7 +3099,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "s3stream"
 version = "0.2.0"
-source = "git+https://github.com/PicoMQ/s3stream?rev=65807361d224bd3206a07cd60d7bc19d299fda63#65807361d224bd3206a07cd60d7bc19d299fda63"
+source = "git+https://github.com/PicoMQ/s3stream?rev=76bde24376b404937891c9424b86f299e213b22b#76bde24376b404937891c9424b86f299e213b22b"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3116,7 +3115,7 @@ dependencies = [
 [[package]]
 name = "s3stream-codec"
 version = "0.2.0"
-source = "git+https://github.com/PicoMQ/s3stream?rev=65807361d224bd3206a07cd60d7bc19d299fda63#65807361d224bd3206a07cd60d7bc19d299fda63"
+source = "git+https://github.com/PicoMQ/s3stream?rev=76bde24376b404937891c9424b86f299e213b22b#76bde24376b404937891c9424b86f299e213b22b"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3126,7 +3125,7 @@ dependencies = [
 [[package]]
 name = "s3stream-core"
 version = "0.2.0"
-source = "git+https://github.com/PicoMQ/s3stream?rev=65807361d224bd3206a07cd60d7bc19d299fda63#65807361d224bd3206a07cd60d7bc19d299fda63"
+source = "git+https://github.com/PicoMQ/s3stream?rev=76bde24376b404937891c9424b86f299e213b22b#76bde24376b404937891c9424b86f299e213b22b"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3144,7 +3143,7 @@ dependencies = [
 [[package]]
 name = "s3stream-object"
 version = "0.2.0"
-source = "git+https://github.com/PicoMQ/s3stream?rev=65807361d224bd3206a07cd60d7bc19d299fda63#65807361d224bd3206a07cd60d7bc19d299fda63"
+source = "git+https://github.com/PicoMQ/s3stream?rev=76bde24376b404937891c9424b86f299e213b22b#76bde24376b404937891c9424b86f299e213b22b"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3162,13 +3161,12 @@ dependencies = [
 [[package]]
 name = "s3stream-wal"
 version = "0.2.0"
-source = "git+https://github.com/PicoMQ/s3stream?rev=65807361d224bd3206a07cd60d7bc19d299fda63#65807361d224bd3206a07cd60d7bc19d299fda63"
+source = "git+https://github.com/PicoMQ/s3stream?rev=76bde24376b404937891c9424b86f299e213b22b#76bde24376b404937891c9424b86f299e213b22b"
 dependencies = [
  "async-trait",
  "bytes",
  "futures",
  "hex",
- "libc",
  "md-5",
  "rustix",
  "s3stream-codec",

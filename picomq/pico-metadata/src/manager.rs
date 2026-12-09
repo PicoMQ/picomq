@@ -168,19 +168,7 @@ impl MetadataNodeHandle {
     }
 
     pub async fn release_node(&self, node_id: i32, node_epoch: i64) -> Result<u64, MetadataError> {
-        let proposed = self
-            .sink
-            .propose(MetadataCommand::ReleaseNode {
-                proposer: Some(self.proposer()),
-                node_id,
-                node_epoch,
-            })
-            .await?;
-
-        match proposed.result {
-            MetadataResult::Count(streams) => Ok(streams),
-            other => Err(unexpected_result(other)),
-        }
+        release_node(&*self.sink, Some(self.proposer()), node_id, node_epoch).await
     }
 
     /// A node that moved on is not fenced, and that is success.
@@ -294,6 +282,26 @@ impl MetadataNodeHandle {
             .await
             .map_err(|e| e.to_stream_error())?
             .result)
+    }
+}
+
+pub async fn release_node(
+    sink: &dyn CommandSink,
+    proposer: Option<Proposer>,
+    node_id: i32,
+    node_epoch: i64,
+) -> Result<u64, MetadataError> {
+    let proposed = sink
+        .propose(MetadataCommand::ReleaseNode {
+            proposer,
+            node_id,
+            node_epoch,
+        })
+        .await?;
+
+    match proposed.result {
+        MetadataResult::Count(streams) => Ok(streams),
+        other => Err(unexpected_result(other)),
     }
 }
 
