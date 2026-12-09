@@ -100,7 +100,7 @@ impl Liveness {
     fn new(timeout_beats: u64) -> Self {
         Self {
             timeout_beats,
-            elapsed: Elapsed::new(),
+            elapsed: Elapsed::default(),
         }
     }
 

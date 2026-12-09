@@ -29,7 +29,7 @@ impl Release {
             handle,
             views,
             started: Instant::now(),
-            fenced: Mutex::new(Elapsed::new()),
+            fenced: Mutex::new(Elapsed::default()),
         }
     }
 
