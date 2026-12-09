@@ -241,7 +241,7 @@ async fn scan(
             .await?;
     }
 
-    let budget = picomq_server::page::fetch_count(limit);
+    let budget = picomq_common::page::fetch_count(limit);
     let mut items = Vec::new();
     let mut scanned = 0;
     let mut bytes = 0;

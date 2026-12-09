@@ -2,7 +2,6 @@
 
 pub mod auth;
 mod codec;
-mod elapsed;
 pub mod error;
 pub mod failover;
 pub mod group;
@@ -10,7 +9,6 @@ pub mod log;
 pub mod node;
 pub mod overview;
 pub mod ownership;
-pub mod page;
 pub mod partition;
 pub mod producers;
 pub mod record;
@@ -40,7 +38,6 @@ pub use group::{
 pub use log::Log;
 pub use node::{NodeConfig, PicoNode};
 pub use ownership::{MetadataOwnershipService, OwnershipService};
-pub use page::Page;
 pub use partition::Partition;
 pub use producers::ProducerDecision;
 pub use record::{LogRecord, StreamRecord};

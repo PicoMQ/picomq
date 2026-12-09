@@ -1,4 +1,6 @@
+pub mod elapsed;
 pub mod name;
+pub mod page;
 pub mod watch;
 
 pub fn millis(duration: std::time::Duration) -> u64 {

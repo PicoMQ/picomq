@@ -9,7 +9,7 @@ use picomq_auth::{
     AccessToken, Audience, AuthError, Operation, TokenRecord, TokenStore as _, check_issue,
     scope_from_json, scope_to_json,
 };
-use picomq_server::Page;
+use picomq_common::page::Page;
 use serde_json::{Value, json};
 
 use super::AdminState;

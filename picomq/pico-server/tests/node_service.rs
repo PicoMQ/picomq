@@ -251,7 +251,7 @@ async fn list_and_match_seq_via_topics() {
         topics.create(create(name, "text/plain")).await.unwrap();
     }
 
-    let names = |page: &picomq_server::Page<String, picomq_server::Topic>| -> Vec<String> {
+    let names = |page: &picomq_common::page::Page<String, picomq_server::Topic>| -> Vec<String> {
         page.items
             .iter()
             .map(|(_, topic)| topic.name.spelling().to_owned())

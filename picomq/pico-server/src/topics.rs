@@ -12,7 +12,6 @@ use tokio::sync::RwLock;
 
 use crate::error::{ErrorKind, ServiceError};
 use crate::log::Log;
-use crate::page::{self, Page};
 use crate::partition::Partition;
 use crate::producers::ProducerDecision;
 use crate::record::{LogRecord, StreamRecord};
@@ -23,6 +22,7 @@ use crate::types::{
     CreateResult, LogOffsets, MAX_NEW_PARTITIONS, OffsetToken, ReadResult, StreamWatermarks,
     SubmittedBatchAppend, TopicMeta, UpdateTopicCommand,
 };
+use picomq_common::page::{self, Page};
 
 const MAX_WRITE_ATTEMPTS: usize = 16;
 const SYNC_TIMEOUT: Duration = Duration::from_secs(5);

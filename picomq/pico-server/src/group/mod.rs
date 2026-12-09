@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Instant;
 
 use crate::log::Log;
-use crate::page::{self, Page};
 use crate::partition::Partition;
 use crate::topic::TopicId;
 use crate::topics::Topics;
@@ -19,6 +18,7 @@ use crate::{
 use bytes::Bytes;
 use picomq_auth::{Operation, Scope};
 use picomq_common::name::canonical;
+use picomq_common::page::{self, Page};
 use picomq_metadata::ViewPublisher;
 use tokio::sync::{Mutex, oneshot};
 

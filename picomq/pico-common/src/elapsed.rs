@@ -1,30 +1,30 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-pub(crate) struct Elapsed<K> {
+pub struct Elapsed<K> {
     since: HashMap<K, u64>,
 }
 
 impl<K: Eq + Hash + Copy> Elapsed<K> {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             since: HashMap::new(),
         }
     }
 
-    pub(crate) fn forget(&mut self) {
+    pub fn forget(&mut self) {
         self.since.clear();
     }
 
-    pub(crate) fn retain(&mut self, tracked: impl Fn(&K) -> bool) {
+    pub fn retain(&mut self, tracked: impl Fn(&K) -> bool) {
         self.since.retain(|key, _| tracked(key));
     }
 
-    pub(crate) fn track(&mut self, key: K, clock: u64) {
+    pub fn track(&mut self, key: K, clock: u64) {
         self.since.entry(key).or_insert(clock);
     }
 
-    pub(crate) fn elapsed(&self, key: K, clock: u64) -> u64 {
+    pub fn elapsed(&self, key: K, clock: u64) -> u64 {
         self.since
             .get(&key)
             .map_or(0, |since| clock.saturating_sub(*since))

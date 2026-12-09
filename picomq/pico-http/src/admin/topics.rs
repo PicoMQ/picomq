@@ -9,9 +9,10 @@ use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use picomq_auth::{AuthError, Operation};
+use picomq_common::page::Page;
 use picomq_metadata::{MetadataState, StreamRow};
 use picomq_protocol::config::ConfigUpdate;
-use picomq_server::{CreateCommand, Page, Partition, Retention, Topic};
+use picomq_server::{CreateCommand, Partition, Retention, Topic};
 use s3stream::StreamState;
 use serde_json::{Value, json};
 

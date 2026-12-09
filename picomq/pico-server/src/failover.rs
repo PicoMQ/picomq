@@ -7,8 +7,8 @@ use std::time::Duration;
 use picomq_metadata::{MetadataNodeHandle, MetadataState, NodeRow, Proposer, ViewPublisher};
 use tokio::sync::watch;
 
-use crate::elapsed::Elapsed;
 use crate::error::ServiceError;
+use picomq_common::elapsed::Elapsed;
 
 use crate::log::stream_id_key;
 use crate::streams::Streams;

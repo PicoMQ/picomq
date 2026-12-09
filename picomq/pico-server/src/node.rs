@@ -29,7 +29,6 @@ use crate::group::GroupCoordinator;
 use crate::log::Log;
 use crate::overview::Overview;
 use crate::ownership::MetadataOwnershipService;
-use crate::page::Page;
 use crate::release::{Release, Released};
 use crate::service::LogService;
 use crate::streams::Streams;
@@ -38,6 +37,7 @@ use crate::topics::Topics;
 use crate::transfer::TransferWatcher;
 use crate::waiter::StreamWaiterRegistry;
 use crate::wal::{Wal, WalKind, same_wal};
+use picomq_common::page::Page;
 
 const DELETED_CLEANUP_TICK: Duration = Duration::from_secs(1);
 
