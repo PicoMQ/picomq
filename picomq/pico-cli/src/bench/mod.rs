@@ -170,6 +170,17 @@ pub async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, ClientError>
     }
 }
 
+pub(crate) fn run_id() -> String {
+    format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or_default()
+    )
+}
+
 pub(crate) struct Workload {
     pub(crate) writers: Vec<tokio::task::JoinHandle<()>>,
     pub(crate) readers: Vec<tokio::task::JoinHandle<()>>,
@@ -186,6 +197,7 @@ impl Workload {
         args: &BenchArgs,
         latency: &mut SyncHistogram<u64>,
     ) -> Duration {
+        let mut measured_from = Instant::now();
         if args.warmup > 0 {
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs(args.warmup)) => {
@@ -193,13 +205,13 @@ impl Workload {
                     self.read.reset();
                     latency.refresh_timeout(Duration::from_millis(200));
                     latency.reset();
+                    measured_from = Instant::now();
                     note(format!("warmup of {}s discarded", args.warmup));
                 }
                 () = self.failure.wait() => {}
             }
         }
 
-        let measured_from = Instant::now();
         if !self.failure.occurred() {
             tokio::select! {
                 () = report_progress(latency, &self.write, &self.read, measured_from, self.deadline, args) => {}

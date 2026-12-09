@@ -14,7 +14,7 @@ use crate::partition::Partition;
 use crate::topic::TopicId;
 use crate::topics::Topics;
 use crate::{
-    ErrorKind, LogRecord, MetadataOwnershipService, OffsetToken, OwnershipService, S3StreamService,
+    ErrorKind, LogRecord, LogService, MetadataOwnershipService, OffsetToken, OwnershipService,
 };
 use bytes::Bytes;
 use picomq_auth::{Operation, Scope};
@@ -207,7 +207,7 @@ pub struct ListedGroup {
 pub struct GroupCoordinator {
     node_id: i32,
     max_groups: usize,
-    service: Arc<S3StreamService>,
+    service: Arc<LogService>,
     topics: Arc<Topics>,
     ownership: Arc<MetadataOwnershipService>,
     views: Arc<ViewPublisher>,
@@ -218,7 +218,7 @@ impl GroupCoordinator {
     pub fn new(
         node_id: i32,
         max_groups: usize,
-        service: Arc<S3StreamService>,
+        service: Arc<LogService>,
         topics: Arc<Topics>,
         ownership: Arc<MetadataOwnershipService>,
         views: Arc<ViewPublisher>,

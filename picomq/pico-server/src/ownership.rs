@@ -13,11 +13,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use picomq_metadata::ViewPublisher;
-use s3stream::StreamState;
 
 use crate::error::ServiceError;
 use crate::log::Log;
-use crate::service::S3StreamService;
+use crate::service::LogService;
 use crate::types::{NodeMeta, Owner};
 
 #[async_trait]
@@ -31,7 +30,7 @@ pub struct MetadataOwnershipService {
     views: Arc<ViewPublisher>,
     node_id: i32,
     http_address: String,
-    service: Arc<S3StreamService>,
+    service: Arc<LogService>,
 }
 
 impl MetadataOwnershipService {
@@ -39,7 +38,7 @@ impl MetadataOwnershipService {
         views: Arc<ViewPublisher>,
         node_id: i32,
         http_address: String,
-        service: Arc<S3StreamService>,
+        service: Arc<LogService>,
     ) -> Self {
         Self {
             views,
@@ -79,10 +78,10 @@ impl OwnershipService for MetadataOwnershipService {
                 return Ok(Owner::local(Some(stream_id), epoch));
             }
             return Ok(match view.state.get_node_address(pending.to_node) {
-                Some(address) => {
+                Some(address) if !address.is_empty() => {
                     Owner::remote(stream_id, epoch, pending.to_node, address.to_owned())
                 }
-                None => Owner::local(Some(stream_id), epoch),
+                _ => Owner::local(Some(stream_id), epoch),
             });
         }
 
@@ -94,8 +93,7 @@ impl OwnershipService for MetadataOwnershipService {
             .nodes()
             .get(&row.node_id)
             .is_some_and(|node| !node.fenced);
-        let routable = owner_live && (row.state == StreamState::Opened || row.node_id != -1);
-        if !routable || row.node_id == self.node_id {
+        if !owner_live || row.node_id == self.node_id {
             return Ok(Owner::local(Some(stream_id), epoch));
         }
 

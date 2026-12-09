@@ -103,7 +103,7 @@ impl Gate {
     }
 }
 
-pub struct S3StreamService {
+pub struct LogService {
     streams: Arc<Streams>,
     kv: MetadataKvClient,
     views: Arc<ViewPublisher>,
@@ -115,7 +115,7 @@ pub struct S3StreamService {
 }
 
 pub struct Append<'a> {
-    service: &'a S3StreamService,
+    service: &'a LogService,
     key: String,
     gate: Arc<Gate>,
     op: tokio::sync::OwnedMutexGuard<()>,
@@ -129,7 +129,7 @@ pub struct Committed {
     pub timestamp_ms: Option<i64>,
 }
 
-impl S3StreamService {
+impl LogService {
     pub fn new(
         streams: Arc<Streams>,
         kv: MetadataKvClient,

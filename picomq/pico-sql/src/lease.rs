@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use tokio::sync::watch;
 
-use picomq_common::now_ms;
+use picomq_common::{now_ms, since_boot};
 
 use crate::store::{DEFAULT_LEASE_TTL_MS, MetaStore, StoreError};
 
@@ -94,21 +94,27 @@ async fn keeper_task(
     tx: watch::Sender<bool>,
     stop: Arc<tokio::sync::Notify>,
 ) {
-    // (owned epoch, wall-clock ms of the last successful acquire/renew).
-    let mut held: Option<(u64, i64)> = None;
+    let ttl = Duration::from_millis(u64::try_from(config.ttl_ms).unwrap_or(0));
+    // (owned epoch, monotonic clock at the last successful acquire/renew).
+    let mut held: Option<(u64, Duration)> = None;
     loop {
-        let now = now_ms();
+        let wall_now = now_ms();
+        let mono_now = since_boot();
         let attempt: Result<Option<u64>, StoreError> = match held {
-            None => store.acquire_lease(&holder, None, now, config.ttl_ms).await,
+            None => {
+                store
+                    .acquire_lease(&holder, None, wall_now, config.ttl_ms)
+                    .await
+            }
             Some((epoch, _)) => {
                 store
-                    .acquire_lease(&holder, Some(epoch), now, config.ttl_ms)
+                    .acquire_lease(&holder, Some(epoch), wall_now, config.ttl_ms)
                     .await
             }
         };
         match attempt {
             Ok(Some(epoch)) => {
-                held = Some((epoch, now));
+                held = Some((epoch, mono_now));
                 tx.send_if_modified(|leader| !std::mem::replace(leader, true));
             }
             Ok(None) => {
@@ -123,7 +129,7 @@ async fn keeper_task(
                 // successor may legitimately own it now.
                 tracing::warn!(%error, "lease store unreachable");
                 if let Some((_, last_ok)) = held
-                    && now - last_ok >= config.ttl_ms
+                    && since_boot().saturating_sub(last_ok) >= ttl
                 {
                     held = None;
                     tx.send_if_modified(|leader| std::mem::replace(leader, false));

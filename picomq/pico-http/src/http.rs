@@ -174,7 +174,7 @@ pub(crate) fn format_instant(epoch_ms: i64) -> String {
 
 /// 20s interval counter bumped past the client's value with
 /// jitter, keeping repeated polls cache-busting.
-pub(crate) fn cursor(raw: Option<&str>) -> u64 {
+pub(crate) fn poll_cursor(raw: Option<&str>) -> u64 {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system clock before unix epoch");
