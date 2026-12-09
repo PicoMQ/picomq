@@ -17,7 +17,6 @@ variables {
   region                  = "us-east-1"
   image                   = "ghcr.io/picomq/picomq:latest"
   ecr                     = null
-  create_repository       = false
   fargate                 = false
   cpu_architecture        = "X86_64"
   task_cpu                = 512

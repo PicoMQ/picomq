@@ -26,10 +26,6 @@ output "postgres_security_group" {
   value = one(aws_security_group.postgres[*].id)
 }
 
-output "client_security_group" {
-  value = one(aws_security_group.client[*].id)
-}
-
 output "node_target_group_arns" {
   value = { for key, group in aws_lb_target_group.node : key => group.arn }
 

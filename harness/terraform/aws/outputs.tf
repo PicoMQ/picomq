@@ -2,10 +2,6 @@ output "endpoints" {
   value = { for key, node in module.network.nodes : key => node.endpoint }
 }
 
-output "zones" {
-  value = { for key, node in module.network.nodes : key => node.zone }
-}
-
 output "http_dns_name" {
   value = module.network.http_dns_name
 }
@@ -46,26 +42,11 @@ output "node_security_group" {
   value = module.network.node_security_group
 }
 
-output "wal_volume_ids" {
-  value = module.storage.wal_volume_ids
-}
-
-output "repository_url" {
-  value = module.compute.repository_url
-}
-
 output "admin_endpoints" {
   value = { for key, node in module.network.nodes : key => node.admin_endpoint }
-}
-
-output "node_instance_ids" {
-  value = module.compute.instance_ids
 }
 
 output "log_group" {
   value = module.compute.log_group
 }
 
-output "client_instance_id" {
-  value = module.client.instance_id
-}

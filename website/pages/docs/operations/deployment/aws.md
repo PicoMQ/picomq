@@ -15,8 +15,6 @@ The Terraform harness under `harness/terraform/aws` stands up a PicoMQ cluster w
 | Internal NLB | The Kafka listener, one hostname with a port per node |
 | Private Route 53 | `pico-N.<domain>` for clients and redirects, `pico-N.admin.<domain>` for each node's admin listener |
 | Secrets Manager | The bootstrap token, and the URL of a created Postgres |
-| ECR (optional) | A repository named after the project, with `create_repository` |
-| Client (optional) | An instance in the VPC with `pico` set up, with `create_client` |
 
 - `node_count = 1` uses `--routing local` and a single hostname, `domain`.
 - `node_count >= 2` uses `--routing redirect` and per-node hosts.
@@ -51,7 +49,7 @@ kcat -b kafka.picomq.internal:9092 "${SASL[@]}" -t orders -P
 ## Prerequisites
 
 - Terraform `>= 1.15.8`
-- AWS credentials that can create the resources above: VPC and EC2, ECS, ELB, RDS, S3, IAM, Route 53, Cloud Map, Secrets Manager, ECR, CloudWatch Logs
+- AWS credentials that can create the resources above: VPC and EC2, ECS, ELB, RDS, S3, IAM, Route 53, Cloud Map, Secrets Manager, CloudWatch Logs
 - A container image, `ghcr.io/picomq/picomq:latest` by default, for `linux/amd64` or `linux/arm64`
 
 ## Configure and apply
@@ -70,8 +68,6 @@ node_count = 3
 
 launch_type = "EC2"
 wal         = "disk"
-
-create_client = true
 ```
 
 | Variable | Default | Effect |
@@ -83,8 +79,7 @@ create_client = true
 | `wal` | `object` | `object`, or `disk` on EC2 |
 | `wal_volume_type`, `wal_volume_size`, `wal_volume_iops` | `gp3`, `20` GiB, `3000` | The disk WAL volume. `io2` answers a write in about half the time of `gp3` and costs more |
 | `region`, `project`, `domain` | `us-east-1`, `picomq`, `picomq.internal` | Where the cluster runs, the prefix of its resource names, and its private zone |
-| `image` | `ghcr.io/picomq/picomq:latest` | The image every node and the client run |
-| `create_repository` | `false` | Creates an ECR repository to push builds to |
+| `image` | `ghcr.io/picomq/picomq:latest` | The image every node runs. An image in ECR is pulled with the instance role |
 | `vpc_id`, `private_subnet_ids`, `create_s3_endpoint` | none, none, `false` | An existing network, see [Existing VPC](#existing-vpc) |
 | `allowed_cidrs` | `[]` | Networks besides the VPC that reach the HTTP, admin, and Kafka ports |
 | `postgres_url` | none | An existing Postgres instead of RDS |
@@ -92,8 +87,7 @@ create_client = true
 | `bucket` | none | An existing bucket instead of a new one |
 | `bootstrap_token` | generated | A token in the form in [Authentication](/docs/operations/auth) |
 | `settings` | `{}` | Extra `PICO_*` settings for every node, such as `PICO_NODE_TIMEOUT_SEC` |
-| `create_client`, `client_instance_type` | `false`, `t3.small` | The client instance |
-| `force_destroy` | `false` | Lets destroy remove the bucket contents, repository images, secrets, and the database without a final snapshot |
+| `force_destroy` | `false` | Lets destroy remove the bucket contents, secrets, and the database without a final snapshot |
 
 Initialize with either local state or an S3 backend:
 
@@ -124,22 +118,11 @@ terraform apply
 | `admin_endpoints` | Admin and console URLs such as `http://pico-1.admin.picomq.internal:9090` |
 | `kafka_bootstrap`, `kafka_brokers` | `kafka.picomq.internal:9092`, and each node's advertised address |
 | `bootstrap_secret_arn` | The Secrets Manager ARN of the bootstrap token |
-| `client_instance_id` | The client instance, for Session Manager |
-| `node_instance_ids`, `wal_volume_ids`, `zones` | Each node's instance, WAL volume, and zone on EC2 |
 | `http_dns_name`, `kafka_dns_name` | The load balancers |
 | `vpc_id`, `private_subnet_ids`, `node_security_group` | The network, for wiring other workloads |
-| `bucket`, `postgres_address`, `repository_url`, `log_group` | Storage, the image repository, and node logs |
+| `bucket`, `postgres_address`, `log_group` | Storage and node logs |
 
-On the client, `pico` already points at node 1 and its admin listener, with the bootstrap token:
-
-```bash
-aws ssm start-session --target "$(terraform output -raw client_instance_id)"
-pico admin nodes
-pico create /orders --content-type text/plain
-echo hello | pico append /orders
-```
-
-Elsewhere in the VPC, fetch the bootstrap token from Secrets Manager:
+Clients run inside the VPC or a network in `allowed_cidrs`, with the bootstrap token from Secrets Manager:
 
 ```bash
 aws secretsmanager get-secret-value \

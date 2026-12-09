@@ -58,9 +58,3 @@ data "aws_iam_policy_document" "secrets" {
   }
 }
 
-data "aws_iam_policy_document" "bootstrap" {
-  statement {
-    actions   = ["secretsmanager:GetSecretValue"]
-    resources = [aws_secretsmanager_secret_version.bootstrap.secret_arn]
-  }
-}
