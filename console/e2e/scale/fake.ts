@@ -83,7 +83,7 @@ export async function fakeAdmin(page: Page): Promise<Fake> {
           advertisedAddress: 'http://node-1',
           registered: true,
           fenced: false,
-          appliedIndex: 1,
+          version: 1,
           streamCount: SCALE.topics,
           objectCount: 0,
           streamSetObjectCount: 0,
@@ -94,7 +94,6 @@ export async function fakeAdmin(page: Page): Promise<Fake> {
           kvBytes: 0,
           pendingTransferCount: 0,
           leaseHolder: true,
-          snapshot: { lastAppliedIndex: 0, lastBytes: 0, lastDurationMs: 0, lastAtMs: 0, taken: 0, failed: 0 },
         },
       })
     }

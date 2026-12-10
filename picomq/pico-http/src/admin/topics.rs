@@ -71,12 +71,12 @@ async fn detail(
 
     let view = state.node.views().load();
     let mut stored_bytes = 0;
-    let mut owners: BTreeMap<i32, u32> = BTreeMap::new();
+    let mut owners: BTreeMap<Option<i32>, u32> = BTreeMap::new();
     for index in 0..topic.partitions {
         let Some(row) = offsets::row_of(&state, &view.state, &topic, index) else {
             continue;
         };
-        stored_bytes += row.stored_bytes;
+        stored_bytes += view.state.stream_bytes(row.stream_id);
         *owners.entry(row.node_id).or_default() += 1;
     }
 
@@ -84,7 +84,7 @@ async fn detail(
     body["storedBytes"] = json!(stored_bytes);
     body["owners"] = owners
         .into_iter()
-        .map(|(node, partitions)| json!({ "nodeId": owner_id(node), "partitions": partitions }))
+        .map(|(node, partitions)| json!({ "nodeId": node, "partitions": partitions }))
         .collect();
     (StatusCode::OK, Json(body)).into_response()
 }
@@ -116,7 +116,7 @@ async fn partitions(
     let entries = (start..topic.partitions)
         .map(|index| (index, offsets::row_of(&state, &view.state, &topic, index)));
     let page = Page::scan(entries, paging.limit, |_, row| {
-        node.is_none_or(|node| row.is_some_and(|row| row.node_id == node))
+        node.is_none_or(|node| row.is_some_and(|row| row.node_id == Some(node)))
     });
 
     let rows: Vec<_> = page
@@ -268,10 +268,6 @@ async fn trim(
     }
 }
 
-fn owner_id(node: i32) -> Option<i32> {
-    (node != -1).then_some(node)
-}
-
 fn topic_json(topic: &Topic) -> Value {
     json!({
         "name": topic.name.spelling(),
@@ -301,7 +297,7 @@ fn partition_json(
     json!({
         "index": index,
         "streamId": row.map(|row| row.stream_id),
-        "ownerNodeId": row.and_then(|row| owner_id(row.node_id)),
+        "ownerNodeId": row.and_then(|row| row.node_id),
         "epoch": row.map(|row| row.epoch),
         "state": row.map(|row| match row.state {
             StreamState::Opened => "opened",
@@ -311,7 +307,7 @@ fn partition_json(
         "startOffset": offsets.map(|offsets| offsets.start),
         "nextOffset": offsets.map(|offsets| offsets.next),
         "current": current,
-        "storedBytes": row.map(|row| row.stored_bytes),
+        "storedBytes": row.map(|row| view.stream_bytes(row.stream_id)),
     })
 }
 

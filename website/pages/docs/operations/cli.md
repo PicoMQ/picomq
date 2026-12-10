@@ -86,7 +86,7 @@ pico admin set-slots 2 --slots 4
 
 | Command | Does |
 | --- | --- |
-| `cluster` | Prints the node's identity, the applied index, stream and object counts, the GC backlog, how many transfers are pending, and whether it holds the lease |
+| `cluster` | Prints the node's identity, the metadata version, stream and object counts, the GC backlog, how many transfers are pending, and whether it holds the lease |
 | `nodes` | Lists every registered node with its epoch, address, slots, open and closed log counts, and whether it is fenced |
 | `transfers` | Lists the partitions moving between nodes |
 | `stream` | Shows one partition's owner, state, epoch, offsets, and stored bytes |

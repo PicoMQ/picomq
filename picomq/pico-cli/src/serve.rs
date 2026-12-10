@@ -1,6 +1,6 @@
 //! `pico serve` arguments.
 //!
-//! One `--meta-url` points at the SQL metadata log, and `--protocol` picks
+//! One `--meta-url` points at the SQL metadata store, and `--protocol` picks
 //! which HTTP frontend is mounted. The Kafka listener always runs alongside it.
 //!
 //! This module only *parses*: every field maps to
@@ -52,7 +52,7 @@ pub struct ServeArgs {
     #[arg(long, env = "PICO_ADMIN_ADDRESS")]
     admin_address: Option<String>,
 
-    /// Metadata log: `sqlite::memory:`, `sqlite:<path>` or `postgres://…`
+    /// Metadata store: `sqlite::memory:`, `sqlite:<path>` or `postgres://…`
     #[arg(long, env = "PICO_META_URL", default_value = "sqlite:./data/meta.db")]
     meta_url: String,
 

@@ -11,6 +11,8 @@
 
 use s3stream::Error as StreamError;
 
+use crate::store::StoreError;
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MetadataError {
     #[error("stream {stream_id} not found")]
@@ -22,14 +24,14 @@ pub enum MetadataError {
     #[error("stream {stream_id} fenced: {message}")]
     StreamFenced {
         stream_id: u64,
-        epoch: i64,
+        epoch: u64,
         message: String,
     },
 
     #[error("stream {stream_id} expired epoch: {message}")]
     ExpiredEpoch {
         stream_id: u64,
-        epoch: i64,
+        epoch: u64,
         message: String,
     },
 
@@ -47,6 +49,12 @@ pub enum MetadataError {
     #[error("metadata store unavailable: {message}")]
     Unavailable { message: String },
 
+    #[error("metadata store data is invalid: {message}")]
+    Corrupt { message: String },
+
+    #[error("metadata sink is shut down")]
+    ShutDown,
+
     #[error("unexpected: {message}")]
     Unexpected { message: String },
 }
@@ -62,6 +70,8 @@ impl MetadataError {
             MetadataError::Redundant { .. } => 6,
             MetadataError::NoLiveNode { .. } => 7,
             MetadataError::Unavailable { .. } => 8,
+            MetadataError::Corrupt { .. } => 9,
+            MetadataError::ShutDown => 10,
             MetadataError::Unexpected { .. } => 99,
         }
     }
@@ -89,9 +99,22 @@ impl MetadataError {
                 stream_id, epoch, ..
             } => StreamError::Fenced {
                 stream_id: *stream_id,
-                epoch: (*epoch).max(0) as u64,
+                epoch: *epoch,
             },
             other => StreamError::Unexpected(other.to_string()),
+        }
+    }
+}
+
+impl From<StoreError> for MetadataError {
+    fn from(error: StoreError) -> Self {
+        match error {
+            StoreError::Unavailable(source) => MetadataError::Unavailable {
+                message: source.to_string(),
+            },
+            StoreError::Corrupt(source) => MetadataError::Corrupt {
+                message: source.to_string(),
+            },
         }
     }
 }

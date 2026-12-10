@@ -542,7 +542,7 @@ struct RemoteOwnership {
 impl OwnershipService for RemoteOwnership {
     async fn owner_of(&self, log: &Log) -> Result<Owner, ServiceError> {
         if *log == self.local {
-            return Ok(Owner::local(None, -1));
+            return Ok(Owner::local(None, 0));
         }
 
         Ok(Owner::remote(

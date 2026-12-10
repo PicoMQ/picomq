@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "PicoMQ metadata plane: the replicated control-plane state machine (consensus-free core)"
+description = "PicoMQ metadata plane: the control-plane state machine, its durable sink and lease election"
 repository.workspace = true
 
 [dependencies]

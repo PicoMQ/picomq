@@ -183,7 +183,7 @@ impl S3StreamService {
                     }
                 }
 
-                service.views.wait_past(view.applied_index, tick).await;
+                service.views.wait_past(view.version, tick).await;
             }
         })
     }
@@ -511,14 +511,7 @@ impl S3StreamService {
 
     pub fn epochs(&self, log: &Log) -> Result<Vec<(u64, u64)>, ServiceError> {
         let stream_id = self.require_stream_id(log)?;
-        Ok(self
-            .views
-            .load()
-            .state
-            .stream_epochs(stream_id)
-            .into_iter()
-            .map(|(epoch, start_offset)| (epoch.max(0) as u64, start_offset))
-            .collect())
+        Ok(self.views.load().state.stream_epochs(stream_id))
     }
 
     pub(crate) fn extents(&self, log: &Log) -> Result<Vec<Extent>, ServiceError> {
@@ -628,16 +621,14 @@ impl S3StreamService {
             return Ok(());
         };
 
-        match (
-            self.streams.held(row.stream_id),
-            row.state,
-            u64::try_from(row.epoch),
-        ) {
-            (Some(stream), _, _) => self.trim_open(stream.as_ref(), start).await.map(drop),
-            (None, StreamState::Closed, Ok(epoch)) => {
-                self.streams.trim_closed(row.stream_id, epoch, start).await
+        match (self.streams.held(row.stream_id), row.state) {
+            (Some(stream), _) => self.trim_open(stream.as_ref(), start).await.map(drop),
+            (None, StreamState::Closed) if row.epoch > 0 => {
+                self.streams
+                    .trim_closed(row.stream_id, row.epoch, start)
+                    .await
             }
-            (None, _, _) => Ok(()),
+            (None, _) => Ok(()),
         }
     }
 
@@ -673,7 +664,9 @@ impl S3StreamService {
     ) -> Option<(StreamRow, u64)> {
         let view = self.views.load();
         let row = view.state.streams().get(&stream_id).copied()?;
-        if row.node_id != self.streams.node().node_id() || retention.keeps_all(row.stored_bytes) {
+        if row.node_id != Some(self.streams.node().node_id())
+            || retention.keeps_all(view.state.stream_bytes(stream_id))
+        {
             return None;
         }
 
@@ -686,7 +679,7 @@ impl S3StreamService {
         self.waiters.notify_closed(&log.key());
     }
 
-    pub async fn release_for_transfer(&self, stream_id: u64) -> Result<Option<i64>, ServiceError> {
+    pub async fn release_for_transfer(&self, stream_id: u64) -> Result<Option<u64>, ServiceError> {
         let key = self
             .kv
             .get_kv(&stream_id_key(stream_id))

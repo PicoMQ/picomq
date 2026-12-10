@@ -20,8 +20,8 @@ pub trait Wal: Send + Sync {
     /// Opens this node's WAL. Writes fail once another node takes it over.
     async fn open(
         &self,
-        node_id: i32,
-        epoch: i64,
+        node_id: u32,
+        epoch: u64,
     ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError>;
 
     /// Opens a fenced node's WAL to recover it, fencing its writer.
@@ -89,10 +89,9 @@ impl Wal for ObjectWal {
 
     async fn open(
         &self,
-        node_id: i32,
-        epoch: i64,
+        node_id: u32,
+        epoch: u64,
     ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
-        let (node_id, epoch) = (node_id as u32, epoch as u64);
         let mut config = self.config(&self.location, node_id, epoch, OpenMode::ReadWrite)?;
         let reservation = self.reservation(&self.storage, &config);
         reservation.acquire(node_id, epoch, false).await?;

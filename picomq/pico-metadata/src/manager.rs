@@ -22,11 +22,11 @@ const RETRY_MIN: Duration = Duration::from_millis(50);
 const RETRY_MAX: Duration = Duration::from_secs(2);
 
 /// What a node announces when it registers. `node_epoch` is the requested
-/// epoch; the log may assign a higher one.
+/// epoch; registration may assign a higher one.
 #[derive(Debug, Clone, Default)]
 pub struct Registration {
     pub node_id: i32,
-    pub node_epoch: i64,
+    pub node_epoch: u64,
     pub http_address: String,
     pub slots: u32,
     pub protocol_addresses: std::collections::BTreeMap<String, String>,
@@ -39,13 +39,13 @@ pub struct Registration {
 #[derive(Clone)]
 pub struct MetadataNodeHandle {
     node_id: i32,
-    node_epoch: i64,
+    node_epoch: u64,
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
 }
 
 impl MetadataNodeHandle {
-    /// Returns the handle at the epoch the log assigned.
+    /// Returns the handle at the epoch registration assigned.
     pub async fn register(
         sink: Arc<dyn CommandSink>,
         views: Arc<ViewPublisher>,
@@ -71,9 +71,9 @@ impl MetadataNodeHandle {
             .await?;
 
         match proposed.result {
-            MetadataResult::Id(epoch) => Ok(Self {
+            MetadataResult::Epoch(node_epoch) => Ok(Self {
                 node_id,
-                node_epoch: epoch as i64,
+                node_epoch,
                 sink,
                 views,
             }),
@@ -106,15 +106,11 @@ impl MetadataNodeHandle {
         MetadataKvClient { node: self.clone() }
     }
 
-    pub fn sink_stats(&self) -> Arc<crate::sink::SinkStats> {
-        self.sink.stats()
-    }
-
     pub fn node_id(&self) -> i32 {
         self.node_id
     }
 
-    pub fn node_epoch(&self) -> i64 {
+    pub fn node_epoch(&self) -> u64 {
         self.node_epoch
     }
 
@@ -133,7 +129,7 @@ impl MetadataNodeHandle {
             .await?
             .result
         {
-            MetadataResult::Id(node_id) => Ok(node_id as i32),
+            MetadataResult::Node(node_id) => Ok(node_id),
             other => Err(MetadataError::Unexpected {
                 message: format!("unexpected place result {other:?}"),
             }),
@@ -182,7 +178,7 @@ impl MetadataNodeHandle {
     pub async fn fence_node(
         &self,
         node_id: i32,
-        node_epoch: i64,
+        node_epoch: u64,
         heartbeats: u64,
     ) -> Result<(), MetadataError> {
         match self
@@ -244,7 +240,7 @@ impl MetadataNodeHandle {
     }
 
     /// Finish a pending move. A redundant completion is success.
-    pub async fn complete_transfer(&self, stream_id: u64, epoch: i64) -> Result<(), MetadataError> {
+    pub async fn complete_transfer(&self, stream_id: u64, epoch: u64) -> Result<(), MetadataError> {
         match self
             .sink
             .propose(MetadataCommand::CompleteTransfer {
@@ -338,7 +334,7 @@ impl StreamManagerTrait for MetadataStreamManager {
             .propose_engine(MetadataCommand::OpenStream {
                 proposer: self.node.proposer(),
                 stream_id,
-                epoch: epoch as i64,
+                epoch,
             })
             .await?
         {
@@ -357,7 +353,7 @@ impl StreamManagerTrait for MetadataStreamManager {
             .propose_engine(MetadataCommand::TrimStream {
                 proposer: self.node.proposer(),
                 stream_id,
-                epoch: epoch as i64,
+                epoch,
                 new_start_offset,
             })
             .await?;
@@ -369,7 +365,7 @@ impl StreamManagerTrait for MetadataStreamManager {
             .propose_engine(MetadataCommand::CloseStream {
                 proposer: self.node.proposer(),
                 stream_id,
-                epoch: epoch as i64,
+                epoch,
             })
             .await?;
         Ok(())
@@ -380,7 +376,7 @@ impl StreamManagerTrait for MetadataStreamManager {
             .propose_engine(MetadataCommand::DeleteStream {
                 proposer: self.node.proposer(),
                 stream_id,
-                epoch: epoch as i64,
+                epoch,
             })
             .await?;
         Ok(())
@@ -394,12 +390,21 @@ pub struct MetadataObjectManager {
 #[async_trait]
 impl ObjectManagerTrait for MetadataObjectManager {
     async fn prepare_object(&self, count: usize, ttl_ms: u64) -> Result<u64, StreamError> {
+        let out_of_range = |field: &str| {
+            MetadataError::Unexpected {
+                message: format!("prepare {field} is out of range"),
+            }
+            .to_stream_error()
+        };
+        let count = u32::try_from(count).map_err(|_| out_of_range("count"))?;
+        let ttl_ms = i64::try_from(ttl_ms).map_err(|_| out_of_range("ttl"))?;
+
         match self
             .node
             .propose_engine(MetadataCommand::PrepareObject {
                 proposer: self.node.proposer(),
-                count: count as u32,
-                ttl_ms: ttl_ms as i64,
+                count,
+                ttl_ms,
                 now_ms: picomq_common::now_ms(),
             })
             .await?

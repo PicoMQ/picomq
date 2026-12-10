@@ -3,21 +3,23 @@
 //! Mirrors `pico-metadata/tests/engine_e2e.rs` (which runs over
 //! `LocalSink`) with the three things only this crate adds:
 //!
-//! - the durable log: the engine's control-plane traffic flows through
-//!   SQLite via `SqlSink`, with the snapshot cycle enabled and running
-//!   *underneath* live engine traffic.
+//! - the durable tables: the engine's control-plane traffic flows through
+//!   SQLite via `DurableSink`, one transaction per batch.
 //! - leader-gated lifecycle: a `LeaseKeeper` election drives the ported
 //!   `MetadataLifecycle` (prepared-object expiry) against the same sink.
-//! - restart: a fresh `SqlSink` over the same database restores the full
-//!   control-plane state (snapshot + log tail). Streams, epochs, KV.
+//! - restart: a fresh `DurableSink` over the same database restores the full
+//!   control-plane state from the tables. Streams, epochs, KV.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use picomq_metadata::lifecycle::{MetadataLifecycle, ObjectCleaner};
-use picomq_metadata::{CommandSink, MetadataCommand, MetadataNodeHandle, Proposer, Registration};
-use picomq_sql::{LeaseConfig, LeaseKeeper, MetaStore, SqlSink, SqlSinkConfig, SqliteStore};
+use picomq_metadata::{
+    CommandSink, DurableConfig, DurableSink, LeaseConfig, LeaseKeeper, MetadataCommand,
+    MetadataNodeHandle, Proposer, Registration,
+};
+use picomq_sql::SqlStore;
 use s3stream::{
     AppendContext, Config, CreateStreamOptions, FetchContext, MemoryObjectStorage,
     ObjectStorageTrait, ObjectWalConfig, ObjectWalService, OpenStreamOptions, RecordBatch,
@@ -25,15 +27,12 @@ use s3stream::{
 };
 
 const NODE_ID: i32 = 1;
-const NODE_EPOCH: i64 = 1;
+const NODE_EPOCH: u64 = 1;
 
-fn sink_config() -> SqlSinkConfig {
-    SqlSinkConfig {
+fn sink_config() -> DurableConfig {
+    DurableConfig {
         poll_interval: Duration::from_millis(1),
-        // Low threshold so the cycle actually runs under this test's traffic.
-        snapshot_every: 8,
-        snapshot_min_interval: Duration::ZERO,
-        ..SqlSinkConfig::default()
+        ..DurableConfig::default()
     }
 }
 
@@ -52,8 +51,10 @@ async fn engine_end_to_end_on_sql_metadata_plane() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("meta.db");
 
-    let store: Arc<dyn MetaStore> = Arc::new(SqliteStore::open(&db_path).await.unwrap());
-    let (sink, views) = SqlSink::open(store.clone(), sink_config()).await.unwrap();
+    let store = Arc::new(SqlStore::sqlite(&db_path).await.unwrap());
+    let (sink, views) = DurableSink::open(store.clone(), sink_config())
+        .await
+        .unwrap();
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let handle = MetadataNodeHandle::register(sink.clone(), views.clone(), registration())
         .await
@@ -64,7 +65,7 @@ async fn engine_end_to_end_on_sql_metadata_plane() {
     let mut wal_config = ObjectWalConfig::defaults();
     wal_config.cluster_id = "sql-e2e".into();
     wal_config.node_id = NODE_ID as u32;
-    wal_config.epoch = NODE_EPOCH as u64;
+    wal_config.epoch = NODE_EPOCH;
 
     let engine = S3StreamBuilder::new(Config::default())
         .object_storage(object_storage.clone())
@@ -203,15 +204,15 @@ async fn engine_end_to_end_on_sql_metadata_plane() {
     keeper.shutdown().await;
 
     // Restart: a fresh sink over the same DB restores everything.
-    let snapshot_state = views.load().state.clone();
+    let before = views.load().state.clone();
     drop(handle);
     drop(sink);
 
-    let store: Arc<dyn MetaStore> = Arc::new(SqliteStore::open(&db_path).await.unwrap());
-    let (sink, views) = SqlSink::open(store, sink_config()).await.unwrap();
+    let store = Arc::new(SqlStore::sqlite(&db_path).await.unwrap());
+    let (sink, views) = DurableSink::open(store, sink_config()).await.unwrap();
     let restored = views.load();
     assert_eq!(
-        restored.state, snapshot_state,
+        restored.state, before,
         "cold start must reproduce the exact state"
     );
     assert_eq!(restored.state.get_stream(stream_id).unwrap().end_offset, 10);

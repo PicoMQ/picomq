@@ -585,7 +585,7 @@ fn coordinator_of(state: &AdminState, view: &MetadataState, group: &str) -> Opti
         .stream_id(&GroupCoordinator::log(group))
         .ok()??;
     let row = view.streams().get(&stream_id)?;
-    (row.state == StreamState::Opened).then_some(row.node_id)
+    row.node_id.filter(|_| row.state == StreamState::Opened)
 }
 
 fn listed_json(listed: &ListedGroup) -> Value {

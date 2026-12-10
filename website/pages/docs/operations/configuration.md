@@ -45,14 +45,14 @@ Binding an unauthenticated listener to anything but loopback fails startup unles
 
 | Flag | Default | Purpose |
 | --- | --- | --- |
-| `--heartbeat-interval-sec` | `5` | How often the node heartbeats through the metadata log. |
+| `--heartbeat-interval-sec` | `5` | How often the node heartbeats through the metadata store. |
 | `--node-timeout-sec` | `30` | How long a node may stay silent before it is fenced and its streams fail over. |
 
 The timeout must be greater than the interval, and startup refuses anything else. The lease holder counts the timeout in its own heartbeats, so with the defaults a node is fenced after `6` of them pass without one of its own. How this works is in [Failover](/docs/design/failover), and choosing the values in [Tuning](/docs/operations/tuning#failover).
 
 ## Metadata
 
-`--meta-url` points at the SQL database holding the metadata log. Three forms are accepted.
+`--meta-url` points at the SQL database holding the cluster metadata. Three forms are accepted.
 
 ```bash
 --meta-url sqlite::memory:                        # tests, throwaway

@@ -16,7 +16,7 @@ use s3stream::{
 };
 
 const NODE_ID: i32 = 1;
-const NODE_EPOCH: i64 = 1;
+const NODE_EPOCH: u64 = 1;
 
 #[tokio::test]
 async fn engine_end_to_end_on_real_metadata_plane() {
@@ -40,7 +40,7 @@ async fn engine_end_to_end_on_real_metadata_plane() {
     let mut wal_config = ObjectWalConfig::defaults();
     wal_config.cluster_id = "metadata-e2e".into();
     wal_config.node_id = NODE_ID as u32;
-    wal_config.epoch = NODE_EPOCH as u64;
+    wal_config.epoch = NODE_EPOCH;
 
     let engine = S3StreamBuilder::new(Config::default())
         .object_storage(object_storage)

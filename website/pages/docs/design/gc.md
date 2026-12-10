@@ -34,9 +34,9 @@ WAL objects are the one exception. Their writer deletes them once a commit cover
 
 ## Two-phase deletion
 
-Marking and deleting are separate steps with the metadata log between them.
+Marking and deleting are separate steps with a metadata commit between them.
 
-The mark is part of whatever command created the garbage. Applying a trim, a delete, or a compaction commit atomically removes the objects from the live indexes and appends them to a destruction queue in the replicated state. From that moment no reader can reach them, but the bytes still exist.
+The mark is part of whatever command created the garbage. Applying a trim, a delete, or a compaction commit atomically removes the objects from the live indexes and appends them to a destruction queue in the metadata state. From that moment no reader can reach them, but the bytes still exist.
 
 The clean runs on the lease holder, described in [Leases](/docs/design/leases). Each pass peeks a batch from the queue, deletes those objects from storage, and proposes a command that removes them from the queue and the catalog. Objects whose mark says their data is shared by a newer composite object are dropped from the catalog without touching storage.
 
@@ -52,7 +52,7 @@ The clean runs on the lease holder, described in [Leases](/docs/design/leases). 
   <text x="100" y="112" text-anchor="middle" class="sub">trim, delete, compact</text>
   <rect x="240" y="70" width="170" height="56" class="box-accent"/>
   <text x="325" y="94" text-anchor="middle" class="label">destruction queue</text>
-  <text x="325" y="112" text-anchor="middle" class="sub">in replicated state</text>
+  <text x="325" y="112" text-anchor="middle" class="sub">in metadata state</text>
   <rect x="470" y="70" width="210" height="56" class="box"/>
   <text x="575" y="94" text-anchor="middle" class="label">cleaner, lease holder</text>
   <text x="575" y="112" text-anchor="middle" class="sub">delete bytes, then clean</text>
@@ -66,6 +66,6 @@ The ordering matters. Bytes are deleted from storage before the catalog entry go
 
 ## Compaction
 
-Left alone, a busy node produces a steady stream of small objects, and reading history through thousands of them costs a request each. Compaction runs on each node for the streams it owns, merging small committed objects into fewer, larger, stream-major ones. The rewrite is committed through the metadata log like any other object change: new objects in, old objects marked, one atomic step.
+Left alone, a busy node produces a steady stream of small objects, and reading history through thousands of them costs a request each. Compaction runs on each node for the streams it owns, merging small committed objects into fewer, larger, stream-major ones. The rewrite is committed as a metadata command like any other object change: new objects in, old objects marked, one atomic step.
 
 Compaction also completes what trim starts. The straddling object a trim left behind is rewritten without its dead prefix on the next compaction round, which is when those bytes are actually reclaimed.

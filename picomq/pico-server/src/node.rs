@@ -2,7 +2,7 @@
 //!
 //! Intentionally not here: the metadata layer is a
 //! [`picomq_metadata::CommandSink`] the host constructs (`LocalSink` or
-//! `picomq-sql`'s `SqlSink`) and owns, including its shutdown and any lease
+//! `DurableSink` over a store) and owns, including its shutdown and any lease
 //! keeper.
 
 use std::ops::Bound;
@@ -45,7 +45,7 @@ pub struct NodeConfig {
     pub node_id: i32,
     /// The requested epoch. The node runs at the epoch its registration is
     /// assigned, at least one past every earlier incarnation.
-    pub node_epoch: i64,
+    pub node_epoch: u64,
     /// Advertised address, used for redirects.
     pub http_address: String,
     /// Placement weight.
@@ -195,10 +195,18 @@ impl PicoNode {
         wal: Arc<dyn Wal>,
         fenced: &watch::Sender<bool>,
     ) -> Result<S3StreamEngine, ServiceError> {
-        let own = wal.open(handle.node_id(), handle.node_epoch()).await?;
+        let node_id = u32::try_from(config.node_id).map_err(|_| {
+            ServiceError::with_message(
+                crate::ErrorKind::BadRequest,
+                None,
+                false,
+                format!("node id {} is negative", config.node_id),
+            )
+        })?;
+        let own = wal.open(node_id, handle.node_epoch()).await?;
         let engine = Config {
-            node_id: config.node_id as u32,
-            node_epoch: handle.node_epoch() as u64,
+            node_id,
+            node_epoch: handle.node_epoch(),
             wal_config: wal.location(),
             ..config.engine.clone()
         };
@@ -365,13 +373,19 @@ impl PicoNode {
             ));
         }
 
+        let Some(from_node) = row.node_id else {
+            return Err(ServiceError::with_message(
+                crate::ErrorKind::BadRequest,
+                None,
+                false,
+                format!("stream {stream_id} has no owner to transfer from"),
+            ));
+        };
+
         self.handle
-            .propose_transfer(stream_id, row.node_id, to_node)
+            .propose_transfer(stream_id, from_node, to_node)
             .await?;
-        Ok(PendingTransfer {
-            from_node: row.node_id,
-            to_node,
-        })
+        Ok(PendingTransfer { from_node, to_node })
     }
 
     pub fn spawn_failover(
@@ -444,7 +458,7 @@ impl PicoNode {
 
 /// Keeps this node's membership: heartbeats every interval and stops the
 /// node once its registration is fenced or replaced. A node cut off from the
-/// metadata log keeps serving. If the cluster fences it meanwhile, taking
+/// metadata store keeps serving. If the cluster fences it meanwhile, taking
 /// over its WAL stops its writes, and it stops as soon as it can see the
 /// fence.
 fn spawn_liveness(
@@ -473,7 +487,7 @@ fn spawn_liveness(
                         Err(_) => tracing::warn!("heartbeat timed out"),
                     }
                 }
-                () = views.wait_past(view.applied_index, interval) => {}
+                () = views.wait_past(view.version, interval) => {}
             }
         }
     })

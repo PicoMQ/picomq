@@ -98,6 +98,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 sqlx = { version = "0.9.1", default-features = false, features = [
     "runtime-tokio",
+    "tls-rustls-aws-lc-rs",
     "sqlite",
     "postgres",
     "chrono",

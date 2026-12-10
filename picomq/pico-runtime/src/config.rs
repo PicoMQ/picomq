@@ -1,6 +1,6 @@
 //! What a PicoMQ process needs to know to start.
 //!
-//! One [`ServerConfig::meta_url`] points at the SQL metadata log (see
+//! One [`ServerConfig::meta_url`] points at the SQL metadata store (see
 //! `picomq_sql`). Argument parsing belongs to the binary (`pico serve`), which
 //! builds this struct.
 
@@ -12,7 +12,7 @@ use picomq_common::now_ms;
 use picomq_http::{HttpProtocol, RoutingMode};
 use picomq_listener::TlsConfig;
 
-/// Where the metadata command log lives.
+/// Where the metadata store lives.
 ///
 /// (`lite`) deployment. Postgres is the clustered one.
 #[derive(Debug, Clone)]
@@ -97,7 +97,7 @@ pub struct ServerConfig {
     pub node_id: i32,
     /// The requested epoch, the current time by default. Registration assigns
     /// at least one past the node's previous epoch.
-    pub node_epoch: i64,
+    pub node_epoch: u64,
     pub addr: SocketAddr,
     pub admin_addr: Option<SocketAddr>,
     pub advertised_url: Option<String>,
@@ -144,7 +144,7 @@ impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             node_id: 1,
-            node_epoch: now_ms(),
+            node_epoch: u64::try_from(now_ms()).expect("system clock before unix epoch"),
             addr: SocketAddr::from(([127, 0, 0, 1], 4437)),
             admin_addr: Some(SocketAddr::from(([127, 0, 0, 1], 9090))),
             advertised_url: None,

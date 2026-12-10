@@ -556,7 +556,7 @@ impl Topics {
                     format!("records below {offset} were not uploaded in time to delete"),
                 ));
             }
-            self.views.wait_past(view.applied_index, remaining).await;
+            self.views.wait_past(view.version, remaining).await;
         }
     }
 

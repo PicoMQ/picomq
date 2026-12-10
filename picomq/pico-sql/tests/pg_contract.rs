@@ -7,11 +7,15 @@
 //! ```
 //!
 //! Skipped (pass, with a note) when the variable is absent, so CI without a
-//! database stays green. The test WIPES the three metadata tables first.
+//! database stays green. The test WIPES the metadata tables first.
 //! Point it at a dedicated test database.
 
-use picomq_sql::PgStore;
-use picomq_sql::store::contract_suite;
+use picomq_sql::SqlStore;
+use picomq_sql::testing::{contract_suite, rows_suite};
+
+const DROP: &str = "DROP TABLE IF EXISTS meta_state, meta_streams, meta_nodes, meta_transfers, \
+     meta_epochs, meta_prepared, meta_stream_set_objects, meta_stream_objects, meta_destroyed, \
+     meta_kv, meta_lease";
 
 #[tokio::test]
 async fn postgres_contract() {
@@ -24,12 +28,22 @@ async fn postgres_contract() {
     let admin = sqlx::PgPool::connect(&url)
         .await
         .expect("connect for cleanup");
-    sqlx::query("DROP TABLE IF EXISTS meta_log, meta_snapshot, meta_lease")
+    sqlx::query(DROP)
         .execute(&admin)
         .await
         .expect("drop tables");
     admin.close().await;
 
-    let store = PgStore::connect(&url).await.expect("connect + migrate");
+    let store = SqlStore::postgres(&url).await.expect("connect + migrate");
     contract_suite(&store).await;
+
+    let admin = sqlx::PgPool::connect(&url)
+        .await
+        .expect("connect for cleanup");
+    sqlx::query(DROP)
+        .execute(&admin)
+        .await
+        .expect("drop tables");
+    admin.close().await;
+    rows_suite(&SqlStore::postgres(&url).await.expect("connect + migrate")).await;
 }

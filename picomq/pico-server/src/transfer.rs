@@ -37,7 +37,7 @@ async fn run(service: Arc<S3StreamService>, views: Arc<ViewPublisher>, node_id: 
     loop {
         let view = views.load();
         process(&service, &view, node_id, &mut incoming).await;
-        views.wait_past(view.applied_index, RETRY_TICK).await;
+        views.wait_past(view.version, RETRY_TICK).await;
     }
 }
 
@@ -63,11 +63,10 @@ async fn process(
         .collect();
     for stream_id in completed {
         incoming.remove(&stream_id);
-        let owned = view
-            .state
-            .streams()
-            .get(&stream_id)
-            .is_some_and(|row| row.node_id == node_id && row.state == StreamState::Closed);
+        let owned =
+            view.state.streams().get(&stream_id).is_some_and(|row| {
+                row.node_id == Some(node_id) && row.state == StreamState::Closed
+            });
         if owned && let Err(error) = service.streams().ensure_open(stream_id).await {
             tracing::debug!(%error, stream_id, "transfer pre-warm open failed");
         }
@@ -83,7 +82,7 @@ async fn release_and_complete(service: &S3StreamService, view: &MetadataView, st
     let node = service.streams().node();
     let epoch = match row.state {
         StreamState::Closed => row.epoch,
-        StreamState::Opened if row.node_id == node.node_id() => {
+        StreamState::Opened if row.node_id == Some(node.node_id()) => {
             match service.release_for_transfer(stream_id).await {
                 Ok(Some(epoch)) => epoch,
                 Ok(None) => return,

@@ -10,13 +10,14 @@ use picomq_auth::{AccessToken, Scope, TokenRecord, TokenStore, Verifier};
 use picomq_http::forward::{Forward, ForwardError};
 use picomq_http::{RunningServer, ServeOptions};
 use picomq_listener::{Listener, Tls};
-use picomq_metadata::{CommandSink, MetadataLifecycle, ObjectCleaner};
+use picomq_metadata::{
+    CommandSink, DurableConfig, DurableSink, Lease, LeaseConfig, LeaseKeeper, MetadataLifecycle,
+    ObjectCleaner, Store, StoreError,
+};
 use picomq_metrics::{ListenerKind, Metrics};
 use picomq_server::wal::ObjectWal;
 use picomq_server::{KvTokenStore, NodeConfig, PicoNode};
-use picomq_sql::{
-    LeaseConfig, LeaseKeeper, MetaStore, PgStore, SqlSink, SqlSinkConfig, SqliteStore,
-};
+use picomq_sql::SqlStore;
 use s3stream::{IdUri, ObjectStorageTrait, ObjectStoreAdapter};
 
 pub use config::{AuthMode, KafkaConfig, MetaBackend, ServerConfig};
@@ -24,13 +25,12 @@ pub use picomq_listener::TlsConfig;
 
 /// (`MetadataLifecycle`).
 const LIFECYCLE_TICK: Duration = Duration::from_secs(1);
+const PURGE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuntimeError {
-    #[error("metadata store: {0}")]
-    Store(#[from] picomq_sql::StoreError),
-    #[error("metadata log: {0}")]
-    MetadataLog(#[from] picomq_sql::SqlSinkError),
+    #[error(transparent)]
+    Store(#[from] picomq_metadata::StoreError),
     #[error("object storage: {0}")]
     Storage(#[from] s3stream::ObjectError),
     #[error("node startup: {0}")]
@@ -55,6 +55,8 @@ pub enum RuntimeError {
     BootstrapToken(#[from] picomq_auth::AuthError),
     #[error("bootstrap token {id:?} conflicts with a stored token of the same id")]
     BootstrapConflict { id: String },
+    #[error("node id {node_id} is negative")]
+    NodeId { node_id: i32 },
     #[error("node timeout {timeout:?} must exceed a non-zero heartbeat interval {interval:?}")]
     Liveness {
         interval: Duration,
@@ -68,7 +70,7 @@ pub enum RuntimeError {
     Forward(#[from] ForwardError),
 }
 
-/// A running PicoMQ process: metadata log, node, background maintenance and
+/// A running PicoMQ process: metadata store, node, background maintenance and
 /// the HTTP listeners.
 pub struct PicoServer {
     server: RunningServer,
@@ -81,17 +83,24 @@ pub struct PicoServer {
     retention_sweep: tokio::task::JoinHandle<()>,
     failover: tokio::task::JoinHandle<()>,
     compaction_check: tokio::task::JoinHandle<()>,
-    /// Kept alive for the process lifetime: dropping it aborts the log's
+    purge: tokio::task::JoinHandle<()>,
+    /// Kept alive for the process lifetime: dropping it aborts the sink's
     /// flusher/tailer tasks, so it must outlive the node.
-    sink: Arc<SqlSink>,
+    sink: Arc<DurableSink>,
 }
 
-/// Open the metadata log, start the node, and serve the configured listeners,
+/// Open the metadata store, start the node, and serve the configured listeners,
 /// in that order: metadata first (a node must be registered before it can
 /// own streams), then storage and the engine, then listeners.
 pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
     let metrics = Metrics::install();
     picomq_kafka::name_operations();
+
+    if config.node_id < 0 {
+        return Err(RuntimeError::NodeId {
+            node_id: config.node_id,
+        });
+    }
 
     if config.heartbeat_interval.is_zero() || config.node_timeout <= config.heartbeat_interval {
         return Err(RuntimeError::Liveness {
@@ -116,8 +125,8 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         }
     }
 
-    let store = open_store(&config.meta_backend).await?;
-    let (sink, views) = SqlSink::open(store.clone(), SqlSinkConfig::default()).await?;
+    let (store, lease) = open_store(&config.meta_backend).await?;
+    let (sink, views) = DurableSink::open(store, DurableConfig::default()).await?;
     let sink = Arc::new(sink);
 
     let storage_uri = config.storage_uri.clone();
@@ -125,8 +134,6 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
 
     let engine = s3stream::Config {
         cluster_id: config.cluster_id.clone(),
-        node_id: u32::try_from(config.node_id).unwrap_or_default(),
-        node_epoch: u64::try_from(config.node_epoch).unwrap_or_default(),
         data_buckets: vec![storage_uri],
         wal_config: config.wal_uri(),
         ..config.engine.clone()
@@ -192,7 +199,7 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
     }
 
     let lease = LeaseKeeper::spawn(
-        store,
+        lease,
         format!("node-{}-{}", config.node_id, config.node_epoch),
         LeaseConfig::default(),
     );
@@ -212,6 +219,7 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         .topics()
         .spawn_ttl_sweep(lease.leadership(), LIFECYCLE_TICK);
     let failover = node.spawn_failover(lease.leadership(), LIFECYCLE_TICK);
+    let purge = sink.spawn_purge(lease.leadership(), PURGE_INTERVAL);
     let retention_sweep = node.topics().spawn_retention_sweep(LIFECYCLE_TICK);
     let compaction_check = node
         .service()
@@ -256,6 +264,7 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         retention_sweep,
         failover,
         compaction_check,
+        purge,
         sink,
     })
 }
@@ -317,9 +326,11 @@ fn open_bucket(uri: &str) -> Result<Arc<dyn ObjectStorageTrait>, RuntimeError> {
     Ok(Arc::new(open_adapter(uri)?))
 }
 
-async fn open_store(backend: &MetaBackend) -> Result<Arc<dyn MetaStore>, RuntimeError> {
-    Ok(match backend {
-        MetaBackend::Sqlite(None) => Arc::new(SqliteStore::memory().await?),
+async fn open_store(
+    backend: &MetaBackend,
+) -> Result<(Arc<dyn Store>, Arc<dyn Lease>), RuntimeError> {
+    let store = match backend {
+        MetaBackend::Sqlite(None) => SqlStore::memory().await,
         MetaBackend::Sqlite(Some(path)) => {
             if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                 std::fs::create_dir_all(parent).map_err(|source| RuntimeError::DataDir {
@@ -327,10 +338,17 @@ async fn open_store(backend: &MetaBackend) -> Result<Arc<dyn MetaStore>, Runtime
                     source,
                 })?;
             }
-            Arc::new(SqliteStore::open(path).await?)
+            SqlStore::sqlite(path).await
         }
-        MetaBackend::Postgres(url) => Arc::new(PgStore::connect(url).await?),
-    })
+        MetaBackend::Postgres(url) => SqlStore::postgres(url).await,
+    };
+
+    Ok(shared(store.map_err(StoreError::from)?))
+}
+
+fn shared<B: Store + Lease + 'static>(backend: B) -> (Arc<dyn Store>, Arc<dyn Lease>) {
+    let backend = Arc::new(backend);
+    (backend.clone(), backend)
 }
 
 impl PicoServer {
@@ -367,6 +385,7 @@ impl PicoServer {
         self.ttl_sweep.abort();
         self.retention_sweep.abort();
         self.failover.abort();
+        self.purge.abort();
         self.compaction_check.abort();
         self.server.shutdown().await;
         self.lease.shutdown().await;

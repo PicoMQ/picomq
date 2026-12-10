@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/preact-query'
-import { Activity, Archive, GitCommitHorizontal, HardDrive, Layers, Network, Recycle } from 'lucide-preact'
+import { Activity, GitCommitHorizontal, HardDrive, Layers, Network, Recycle } from 'lucide-preact'
 
 import { cluster } from '../api/cluster'
 import { nodes } from '../api/nodes'
@@ -39,14 +39,9 @@ export default function Overview() {
             items={[
               { label: 'Streams', icon: Layers, value: format.count(state.data.streamCount) },
               { label: 'Objects', icon: HardDrive, value: format.count(state.data.objectCount) },
-              { label: 'Applied index', icon: GitCommitHorizontal, value: format.count(state.data.appliedIndex) },
+              { label: 'Metadata version', icon: GitCommitHorizontal, value: format.count(state.data.version) },
               { label: 'Pending transfers', icon: Activity, value: format.count(state.data.pendingTransferCount) },
               { label: 'GC backlog', icon: Recycle, value: format.count(state.data.gc.backlog) },
-              {
-                label: 'Last snapshot',
-                icon: Archive,
-                value: state.data.snapshot.lastAtMs === 0 ? 'none yet' : <Age atMs={state.data.snapshot.lastAtMs} />,
-              },
             ]}
           />
         </>

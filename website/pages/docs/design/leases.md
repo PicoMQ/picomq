@@ -1,6 +1,6 @@
 # Leases
 
-Some background work should run on one node at a time: failover, garbage collection, and the TTL and token sweeps. Running them on every node at once would be wasteful, not incorrect. PicoMQ elects that one node with a lease in the SQL database, the same database that already holds the metadata log, so the election needs no extra infrastructure.
+Some background work should run on one node at a time: failover, garbage collection, and the TTL and token sweeps. Running them on every node at once would be wasteful, not incorrect. PicoMQ elects that one node with a lease in the SQL database, the same database that already holds the cluster metadata, so the election needs no extra infrastructure.
 
 ## The lease row
 
@@ -31,7 +31,7 @@ The TTL is `10` seconds and each node tries to acquire or renew every quarter of
 
 The leadership state feeds a watch channel, and the gated loops follow it: they start when the node becomes the holder and stop when it is not. Each ticks once a second. The list of loops is in [Overview](/docs/design/overview#background-work).
 
-Losing the lease is not an event worth reacting to beyond stopping the loops. The work is queued in the replicated state, not in the holder's memory, so the next holder picks up exactly where the last one stopped.
+Losing the lease is not an event worth reacting to beyond stopping the loops. The work is queued in the metadata state, not in the holder's memory, so the next holder picks up exactly where the last one stopped.
 
 ## Handover
 
@@ -41,7 +41,7 @@ A node that shuts down cleanly releases the lease, so a successor takes over on 
 
 The lease is an optimization, not a safety mechanism. If a handover briefly overlaps two holders:
 
-- Cleanup and sweeps go through the metadata log. One proposal applies and the duplicate is answered as redundant.
+- Cleanup and sweeps are metadata commands. One proposal applies and the duplicate is answered as redundant.
 - Failover fences only a node that is exactly as the proposer saw it, and taking over a WAL fences its writer, see [Failover](/docs/design/failover#why-it-is-safe).
 
 Nothing diverges, some work is done twice.

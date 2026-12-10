@@ -2,10 +2,10 @@
 //!
 
 use picomq_core::topic::Extent;
-use s3stream::{CompactOperations, S3ObjectMetadata, StreamMetadata};
+use s3stream::{S3ObjectMetadata, StreamMetadata};
 
 use crate::command::Proposer;
-use crate::state::MetadataState;
+use crate::state::{Destroyed, MetadataState};
 
 impl MetadataState {
     /// Whether `node` is still that node's current, unfenced incarnation.
@@ -29,9 +29,9 @@ impl MetadataState {
     }
 
     /// `(epoch, first offset)` per recorded epoch of the stream, oldest first.
-    pub fn stream_epochs(&self, stream_id: u64) -> Vec<(i64, u64)> {
+    pub fn stream_epochs(&self, stream_id: u64) -> Vec<(u64, u64)> {
         self.epochs
-            .range((stream_id, i64::MIN)..=(stream_id, i64::MAX))
+            .range((stream_id, 0)..=(stream_id, u64::MAX))
             .map(|((_, epoch), start_offset)| (*epoch, *start_offset))
             .collect()
     }
@@ -209,7 +209,7 @@ impl MetadataState {
     }
 
     /// Oldest `limit` destroyed objects, FIFO order (cleanup work queue).
-    pub fn peek_destroyed_objects(&self, limit: usize) -> Vec<(u64, CompactOperations)> {
+    pub fn peek_destroyed_objects(&self, limit: usize) -> Vec<Destroyed> {
         self.mark_destroyed.values().take(limit).copied().collect()
     }
 
@@ -283,8 +283,8 @@ mod tests {
 
     const NODE_1: i32 = 1;
     const NODE_2: i32 = 2;
-    const EPOCH_1: i64 = 10;
-    const EPOCH_2: i64 = 20;
+    const EPOCH_1: u64 = 10;
+    const EPOCH_2: u64 = 20;
 
     /// One stream on node 1, epoch 1, with:
     /// - stream-set object 0 covering [0, 8) and object 2 covering [8, 16).

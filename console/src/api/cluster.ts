@@ -7,7 +7,7 @@ export interface Cluster {
   advertisedAddress: string
   registered: boolean
   fenced: boolean
-  appliedIndex: number
+  version: number
   streamCount: number
   objectCount: number
   streamSetObjectCount: number
@@ -22,14 +22,6 @@ export interface Cluster {
   kvBytes: number
   pendingTransferCount: number
   leaseHolder: boolean | null
-  snapshot: {
-    lastAppliedIndex: number
-    lastBytes: number
-    lastDurationMs: number
-    lastAtMs: number
-    taken: number
-    failed: number
-  }
 }
 
 export const cluster = () => read<Cluster>(['cluster'])

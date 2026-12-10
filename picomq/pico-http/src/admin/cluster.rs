@@ -1,5 +1,3 @@
-use std::sync::atomic::Ordering;
-
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
@@ -38,7 +36,6 @@ async fn cluster(State(state): State<AdminState>, headers: HeaderMap) -> Respons
     let config = state.node.config();
     let view = state.node.views().load();
     let row = state.node.registration();
-    let snapshot = &state.node.metadata().sink_stats().snapshot;
     let body = json!({
         "clusterId": config.cluster_id,
         "nodeId": config.node_id,
@@ -46,7 +43,7 @@ async fn cluster(State(state): State<AdminState>, headers: HeaderMap) -> Respons
         "advertisedAddress": config.http_address,
         "registered": row.is_some(),
         "fenced": row.is_some_and(|row| row.fenced),
-        "appliedIndex": view.applied_index,
+        "version": view.version,
         "streamCount": view.state.streams().len(),
         "objectCount": view.state.stream_set_objects().len() + view.state.stream_objects().len(),
         "streamSetObjectCount": view.state.stream_set_objects().len(),
@@ -56,20 +53,12 @@ async fn cluster(State(state): State<AdminState>, headers: HeaderMap) -> Respons
         "gc": {
             "backlog": view.state.mark_destroyed().len(),
             "oldestSeq": view.state.mark_destroyed().keys().next().copied(),
-            "nextSeq": view.state.next_destroyed_seq(),
+            "nextSeq": view.state.counters().next_destroyed_seq,
         },
         "kvEntryCount": view.state.kv().len(),
         "kvBytes": view.state.kv_bytes(),
         "pendingTransferCount": view.state.pending_transfers().len(),
         "leaseHolder": state.lease_holder(),
-        "snapshot": {
-            "lastAppliedIndex": snapshot.last_applied_index.load(Ordering::Relaxed),
-            "lastBytes": snapshot.last_bytes.load(Ordering::Relaxed),
-            "lastDurationMs": snapshot.last_duration_ms.load(Ordering::Relaxed),
-            "lastAtMs": snapshot.last_at_ms.load(Ordering::Relaxed),
-            "taken": snapshot.taken.load(Ordering::Relaxed),
-            "failed": snapshot.failed.load(Ordering::Relaxed),
-        },
     });
     (StatusCode::OK, Json(body)).into_response()
 }

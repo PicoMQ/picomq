@@ -1,13 +1,11 @@
-//! The replicated command set: the *only* way metadata changes.
+//! The command set: the *only* way metadata changes.
 //!
-//! Every command except `RegisterNode` names its [`Proposer`]. Type codes are
-//! stable (see the codec).
+//! Every command except `RegisterNode` names its [`Proposer`].
 //!
 //! Why a closed command enum (and not methods mutating state): every mutation is
-//! a value that goes through the consensus log, so the state machine is
-//! deterministic and replayable, duplicate delivery is handled by idempotency
-//! rules in `apply` (not by callers), and adding a command is an explicit,
-//! versioned protocol change. Commands carry their own timestamps (`now_ms`).
+//! a value applied in one transaction, so the state machine is deterministic,
+//! duplicate delivery is handled by idempotency rules in `apply` (not by
+//! callers), and adding a command is an explicit change. Commands carry their own timestamps (`now_ms`).
 //! Must not read the clock.
 
 use s3stream::{CommitStreamSetObjectRequest, CompactStreamObjectRequest, StreamMetadata};
@@ -17,11 +15,11 @@ use s3stream::{CommitStreamSetObjectRequest, CompactStreamObjectRequest, StreamM
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Proposer {
     pub node_id: i32,
-    pub node_epoch: i64,
+    pub node_epoch: u64,
 }
 
 impl Proposer {
-    pub fn new(node_id: i32, node_epoch: i64) -> Self {
+    pub fn new(node_id: i32, node_epoch: u64) -> Self {
         Self {
             node_id,
             node_epoch,
@@ -29,7 +27,7 @@ impl Proposer {
     }
 }
 
-/// A command in the replicated metadata log.
+/// A metadata command, applied by a sink.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataCommand {
     /// Registers a node and assigns its epoch: the requested epoch, or one
@@ -38,7 +36,7 @@ pub enum MetadataCommand {
     /// `protocol_addresses` or `wal` keeps the stored value.
     RegisterNode {
         node_id: i32,
-        node_epoch: i64,
+        node_epoch: u64,
         http_address: String,
         slots: u32,
         protocol_addresses: std::collections::BTreeMap<String, String>,
@@ -62,7 +60,7 @@ pub enum MetadataCommand {
     FenceNode {
         proposer: Proposer,
         node_id: i32,
-        node_epoch: i64,
+        node_epoch: u64,
         heartbeats: u64,
     },
 
@@ -75,7 +73,7 @@ pub enum MetadataCommand {
     },
 
     /// Assigns the next stream id.
-    /// The new stream starts CLOSED with epoch -1.
+    /// The new stream starts CLOSED at epoch 0, with no owner.
     CreateStream {
         proposer: Proposer,
     },
@@ -85,7 +83,7 @@ pub enum MetadataCommand {
     OpenStream {
         proposer: Proposer,
         stream_id: u64,
-        epoch: i64,
+        epoch: u64,
     },
 
     /// Advances the start offset of a stream at its current epoch, opened or
@@ -95,7 +93,7 @@ pub enum MetadataCommand {
     TrimStream {
         proposer: Proposer,
         stream_id: u64,
-        epoch: i64,
+        epoch: u64,
         new_start_offset: u64,
     },
 
@@ -105,7 +103,7 @@ pub enum MetadataCommand {
     CloseStream {
         proposer: Proposer,
         stream_id: u64,
-        epoch: i64,
+        epoch: u64,
     },
 
     /// Removes a CLOSED stream and marks all of its stream objects destroyed.
@@ -113,7 +111,7 @@ pub enum MetadataCommand {
     DeleteStream {
         proposer: Proposer,
         stream_id: u64,
-        epoch: i64,
+        epoch: u64,
     },
 
     /// Leases `count` consecutive
@@ -210,7 +208,7 @@ pub enum MetadataCommand {
     CompleteTransfer {
         proposer: Proposer,
         stream_id: u64,
-        epoch: i64,
+        epoch: u64,
     },
 
     /// Batched create. Assigns `count` consecutive stream ids and returns
@@ -230,35 +228,6 @@ pub enum MetadataCommand {
 }
 
 impl MetadataCommand {
-    pub fn type_code(&self) -> u8 {
-        match self {
-            MetadataCommand::CreateStream { .. } => 1,
-            MetadataCommand::OpenStream { .. } => 2,
-            MetadataCommand::TrimStream { .. } => 3,
-            MetadataCommand::CloseStream { .. } => 4,
-            MetadataCommand::DeleteStream { .. } => 5,
-            MetadataCommand::PrepareObject { .. } => 6,
-            MetadataCommand::CommitStreamSetObject { .. } => 7,
-            MetadataCommand::CompactStreamObject { .. } => 8,
-            MetadataCommand::ExpirePreparedObjects { .. } => 9,
-            MetadataCommand::RegisterNode { .. } => 10,
-            MetadataCommand::CleanDestroyedObjects { .. } => 11,
-            MetadataCommand::PutKv { .. } => 12,
-            MetadataCommand::PutKvIfAbsent { .. } => 13,
-            MetadataCommand::DeleteKv { .. } => 14,
-            MetadataCommand::TransferStream { .. } => 15,
-            MetadataCommand::CompleteTransfer { .. } => 16,
-            MetadataCommand::CreateStreams { .. } => 17,
-            MetadataCommand::PlaceStream { .. } => 18,
-            MetadataCommand::DeleteKvIfMatches { .. } => 19,
-            MetadataCommand::AllocateProducerIds { .. } => 20,
-            MetadataCommand::PutKvIfMatches { .. } => 21,
-            MetadataCommand::Heartbeat { .. } => 22,
-            MetadataCommand::FenceNode { .. } => 23,
-            MetadataCommand::SetNodeSlots { .. } => 24,
-        }
-    }
-
     /// The node proposing this command. `None` only for `RegisterNode`, which
     /// is how a node gets an identity.
     pub fn proposer(&self) -> Option<Proposer> {
@@ -298,6 +267,8 @@ impl MetadataCommand {
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataResult {
     Unit,
+    Node(i32),
+    Epoch(u64),
     /// `CreateStream` → assigned stream id.`PrepareObject` → first leased object
     Id(u64),
     Count(u64),

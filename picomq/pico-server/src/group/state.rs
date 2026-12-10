@@ -128,7 +128,7 @@ impl Rebalance {
 }
 
 pub(super) struct Group {
-    pub(super) loaded_epoch: i64,
+    pub(super) loaded_epoch: Option<u64>,
     pub(super) phase: GroupState,
     pub(super) generation: i32,
     pub(super) mode: Option<Mode>,
@@ -144,7 +144,11 @@ pub(super) struct Group {
 }
 
 impl Group {
-    pub(super) fn loaded(epoch: i64, offsets: OffsetTable, appends_since_snapshot: u64) -> Self {
+    pub(super) fn loaded(
+        epoch: Option<u64>,
+        offsets: OffsetTable,
+        appends_since_snapshot: u64,
+    ) -> Self {
         Self {
             loaded_epoch: epoch,
             phase: GroupState::Empty,
@@ -593,7 +597,7 @@ mod tests {
     }
     #[test]
     fn unloading_answers_everything_pending() {
-        let mut group = Group::loaded(1, OffsetTable::new(), 0);
+        let mut group = Group::loaded(Some(1), OffsetTable::new(), 0);
         let (join, joined) = oneshot::channel();
         let (sync, synced) = oneshot::channel();
         group.rebalance = Some(Rebalance {

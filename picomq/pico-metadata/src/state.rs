@@ -7,43 +7,52 @@ use bytes::Bytes;
 use imbl::OrdMap;
 use s3stream::{CompactOperations, StreamMetadata, StreamState};
 
-/// One stream's replicated control-plane row. `epoch` is `i64` because a
-/// never-opened stream carries epoch `-1`.
+const UNOWNED: i32 = -1;
+
+/// One stream's control-plane row. A stream that was never opened is at epoch 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StreamRow {
     pub stream_id: u64,
-    pub epoch: i64,
+    pub epoch: u64,
     pub start_offset: u64,
     /// Committed end offset (advanced by object commits).
     pub end_offset: u64,
     pub state: StreamState,
-    pub node_id: i32,
-    pub stored_bytes: u64,
+    pub node_id: Option<i32>,
 }
 
 impl StreamRow {
-    /// Convert to the engine's metadata type at the trait boundary.
-    ///
-    /// The engine's epoch is `u64`. A never-opened stream (epoch `-1`) is not
-    /// observable through `StreamManager` (open bumps the epoch first), so
-    /// the clamp never loses information in practice.
     pub fn to_stream_metadata(self) -> StreamMetadata {
         StreamMetadata {
             stream_id: self.stream_id,
-            epoch: self.epoch.max(0) as u64,
+            epoch: self.epoch,
             start_offset: self.start_offset,
             end_offset: self.end_offset,
             state: self.state,
-            node_id: self.node_id,
+            node_id: self.node_id.unwrap_or(UNOWNED),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Counters {
+    pub next_stream_id: u64,
+    pub next_object_id: u64,
+    pub next_producer_id: u64,
+    pub next_destroyed_seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Destroyed {
+    pub object_id: u64,
+    pub operation: CompactOperations,
 }
 
 /// One registered node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRow {
     pub node_id: i32,
-    pub epoch: i64,
+    pub epoch: u64,
     /// Advertised HTTP address. Empty when never provided.
     pub http_address: String,
     /// Placement weight for stream assignment. Default 1.
@@ -90,12 +99,12 @@ pub struct StreamObjectRow {
 /// overlapping [a, b)" one bounded range scan; `object_id` keeps keys unique.
 pub type StreamOffsetKey = (u64, u64, u64);
 
-/// The full replicated metadata state. Mutated only by
+/// The full metadata state. Mutated only by
 /// [`crate::apply::apply`] (single writer); read through O(1) forks published
 /// as [`crate::view::MetadataView`]. `PartialEq` is a deep compare for tests.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetadataState {
-    pub(crate) next_stream_id: u64,
+    pub(crate) counters: Counters,
     /// Primary store: one compact row per stream.
     pub(crate) streams: OrdMap<u64, StreamRow>,
     pub(crate) nodes: OrdMap<i32, NodeRow>,
@@ -111,14 +120,8 @@ pub struct MetadataState {
     pub(crate) pending_transfers: OrdMap<u64, PendingTransfer>,
     /// `(stream_id, epoch) → first offset written at that epoch`, recorded on
     /// open and pruned by trim.
-    pub(crate) epochs: OrdMap<(u64, i64), u64>,
+    pub(crate) epochs: OrdMap<(u64, u64), u64>,
 
-    /// Next numeric producer identity. Blocks are leased by
-    /// `AllocateProducerIds` and never reclaimed, so an id is unique for the
-    /// lifetime of the cluster regardless of which protocol handed it out.
-    pub(crate) next_producer_id: u64,
-
-    pub(crate) next_object_id: u64,
     pub(crate) prepared: OrdMap<u64, i64>,
     pub(crate) prepared_by_deadline: OrdMap<(i64, u64), ()>,
     pub(crate) stream_set_objects: OrdMap<u64, StreamSetObjectRow>,
@@ -133,11 +136,9 @@ pub struct MetadataState {
     pub(crate) stream_object_ids: OrdMap<u64, StreamOffsetKey>,
     /// Keyed by an
     /// insertion sequence to preserve `peekDestroyedObjects` order.
-    pub(crate) mark_destroyed: OrdMap<u64, (u64, CompactOperations)>,
+    pub(crate) mark_destroyed: OrdMap<u64, Destroyed>,
     /// `cleanDestroyedObjects` and de-dup on re-mark.
     pub(crate) destroyed_by_id: OrdMap<u64, u64>,
-    /// Next FIFO sequence for `mark_destroyed`.
-    pub(crate) next_destroyed_seq: u64,
 
     /// Sorted map so `list_kv(prefix)` (and future
     /// `start_after`/`limit` pagination) is a bounded range scan.
@@ -145,6 +146,7 @@ pub struct MetadataState {
     /// Sum of `key.len() + value.len()` over `kv`.
     pub(crate) kv_bytes: u64,
     pub(crate) stored_bytes: u64,
+    pub(crate) stream_bytes: OrdMap<u64, u64>,
 }
 
 impl MetadataState {
@@ -152,8 +154,8 @@ impl MetadataState {
         Self::default()
     }
 
-    pub fn next_stream_id(&self) -> u64 {
-        self.next_stream_id
+    pub fn counters(&self) -> Counters {
+        self.counters
     }
 
     pub fn streams(&self) -> &OrdMap<u64, StreamRow> {
@@ -188,12 +190,8 @@ impl MetadataState {
         &self.stream_objects
     }
 
-    pub fn mark_destroyed(&self) -> &OrdMap<u64, (u64, CompactOperations)> {
+    pub fn mark_destroyed(&self) -> &OrdMap<u64, Destroyed> {
         &self.mark_destroyed
-    }
-
-    pub fn next_destroyed_seq(&self) -> u64 {
-        self.next_destroyed_seq
     }
 
     pub fn kv(&self) -> &OrdMap<String, Bytes> {
@@ -208,16 +206,11 @@ impl MetadataState {
         self.stored_bytes
     }
 
-    pub(crate) fn put_stream(&mut self, row: StreamRow) {
-        let stored_bytes = self
-            .streams
-            .get(&row.stream_id)
-            .map_or(0, |current| current.stored_bytes);
-        let row = StreamRow {
-            stored_bytes,
-            ..row
-        };
+    pub fn stream_bytes(&self, stream_id: u64) -> u64 {
+        self.stream_bytes.get(&stream_id).copied().unwrap_or(0)
+    }
 
+    pub(crate) fn put_stream(&mut self, row: StreamRow) {
         let previous = self.streams.insert(row.stream_id, row);
         if previous
             .is_some_and(|previous| (previous.state, previous.node_id) == (row.state, row.node_id))
@@ -235,9 +228,12 @@ impl MetadataState {
         if let Some(previous) = self.streams.remove(&stream_id) {
             self.unindex(&previous);
         }
+        self.stream_bytes.remove(&stream_id);
     }
 
     pub(crate) fn put_prepared(&mut self, object_id: u64, deadline: i64) {
+        self.remove_prepared(object_id);
+
         self.prepared.insert(object_id, deadline);
         self.prepared_by_deadline.insert((deadline, object_id), ());
     }
@@ -306,25 +302,38 @@ impl MetadataState {
     }
 
     fn add_stream_bytes(&mut self, stream_id: u64, bytes: u64) {
-        if let Some(row) = self.streams.get_mut(&stream_id) {
-            row.stored_bytes += bytes;
+        if bytes > 0 && self.streams.contains_key(&stream_id) {
+            let total = self.stream_bytes(stream_id) + bytes;
+            self.stream_bytes.insert(stream_id, total);
         }
     }
 
     fn remove_stream_bytes(&mut self, stream_id: u64, bytes: u64) {
-        if let Some(row) = self.streams.get_mut(&stream_id) {
-            row.stored_bytes -= bytes;
-        }
+        match self.stream_bytes(stream_id).checked_sub(bytes) {
+            Some(0) | None => self.stream_bytes.remove(&stream_id),
+            Some(total) => self.stream_bytes.insert(stream_id, total),
+        };
     }
 
-    pub(crate) fn put_destroyed(&mut self, seq: u64, object_id: u64, op: CompactOperations) {
-        self.mark_destroyed.insert(seq, (object_id, op));
-        self.destroyed_by_id.insert(object_id, seq);
+    pub(crate) fn put_destroyed(&mut self, seq: u64, destroyed: Destroyed) {
+        self.remove_destroyed_seq(seq);
+
+        self.mark_destroyed.insert(seq, destroyed);
+        self.destroyed_by_id.insert(destroyed.object_id, seq);
     }
 
     pub(crate) fn remove_destroyed(&mut self, object_id: u64) {
         if let Some(seq) = self.destroyed_by_id.remove(&object_id) {
             self.mark_destroyed.remove(&seq);
+        }
+    }
+
+    pub(crate) fn remove_destroyed_seq(&mut self, seq: u64) {
+        let Some(destroyed) = self.mark_destroyed.remove(&seq) else {
+            return;
+        };
+        if self.destroyed_by_id.get(&destroyed.object_id) == Some(&seq) {
+            self.destroyed_by_id.remove(&destroyed.object_id);
         }
     }
 
@@ -342,31 +351,38 @@ impl MetadataState {
     }
 
     fn index(&mut self, row: &StreamRow) {
-        let key = (row.node_id, row.stream_id);
-        match row.state {
-            StreamState::Opened => self.opening_by_node.insert(key, ()),
-            StreamState::Closed if row.node_id != -1 => self.placed_by_node.insert(key, ()),
-            StreamState::Closed => return,
+        let Some(owner) = row.node_id else {
+            return;
         };
 
-        let count = self.streams_by_node.get(&row.node_id).copied().unwrap_or(0);
-        self.streams_by_node.insert(row.node_id, count + 1);
+        let key = (owner, row.stream_id);
+        match row.state {
+            StreamState::Opened => self.opening_by_node.insert(key, ()),
+            StreamState::Closed => self.placed_by_node.insert(key, ()),
+        };
+
+        let count = self.streams_by_node.get(&owner).copied().unwrap_or(0);
+        self.streams_by_node.insert(owner, count + 1);
     }
 
     fn unindex(&mut self, row: &StreamRow) {
-        let key = (row.node_id, row.stream_id);
+        let Some(owner) = row.node_id else {
+            return;
+        };
+
+        let key = (owner, row.stream_id);
         let opened = self.opening_by_node.remove(&key).is_some();
         let placed = self.placed_by_node.remove(&key).is_some();
         if !opened && !placed {
             return;
         }
 
-        match self.streams_by_node.get(&row.node_id).copied() {
+        match self.streams_by_node.get(&owner).copied() {
             Some(count) if count > 1 => {
-                self.streams_by_node.insert(row.node_id, count - 1);
+                self.streams_by_node.insert(owner, count - 1);
             }
             _ => {
-                self.streams_by_node.remove(&row.node_id);
+                self.streams_by_node.remove(&owner);
             }
         }
     }

@@ -965,7 +965,7 @@ impl GroupCoordinator {
                 tracing::warn!(group = group_id, %error, "group log could not be opened");
                 GroupError::CoordinatorNotAvailable
             })?
-            .epoch as i64;
+            .epoch;
 
         let group = {
             let mut groups = self.groups.lock().expect("group map lock");
@@ -976,17 +976,17 @@ impl GroupCoordinator {
                 if groups.len() >= self.max_groups {
                     return Err(GroupError::CapacityExceeded);
                 }
-                let group = Arc::new(Mutex::new(Group::loaded(i64::MIN, OffsetTable::new(), 0)));
+                let group = Arc::new(Mutex::new(Group::loaded(None, OffsetTable::new(), 0)));
                 groups.insert(group_id.to_owned(), Arc::clone(&group));
                 group
             }
         };
         let mut state = group.lock().await;
-        if state.loaded_epoch != epoch {
-            if state.loaded_epoch != i64::MIN {
+        if state.loaded_epoch != Some(epoch) {
+            if let Some(loaded) = state.loaded_epoch {
                 tracing::info!(
                     group = group_id,
-                    from = state.loaded_epoch,
+                    from = loaded,
                     to = epoch,
                     members = state.members.len(),
                     "group log moved to a new epoch, reloading the group"
@@ -994,7 +994,7 @@ impl GroupCoordinator {
             }
             let (offsets, replayed) = self.replay_offsets(&log).await?;
             state.unload();
-            *state = Group::loaded(epoch, offsets, replayed);
+            *state = Group::loaded(Some(epoch), offsets, replayed);
         }
         drop(state);
         Ok(group)

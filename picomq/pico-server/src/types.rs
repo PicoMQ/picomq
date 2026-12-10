@@ -342,14 +342,14 @@ pub struct NodeMeta {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
     pub stream_id: Option<u64>,
-    pub epoch: i64,
+    pub epoch: u64,
     pub local: bool,
     pub owner_node_id: Option<i32>,
     pub owner_advertised_address: Option<String>,
 }
 
 impl Owner {
-    pub fn local(stream_id: Option<u64>, epoch: i64) -> Self {
+    pub fn local(stream_id: Option<u64>, epoch: u64) -> Self {
         Self {
             stream_id,
             epoch,
@@ -361,7 +361,7 @@ impl Owner {
 
     pub fn remote(
         stream_id: u64,
-        epoch: i64,
+        epoch: u64,
         owner_node_id: i32,
         owner_advertised_address: String,
     ) -> Self {

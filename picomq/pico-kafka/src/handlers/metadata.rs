@@ -156,8 +156,7 @@ async fn build_topic(
             .with_offline_replicas(Vec::new())
             .with_error_code(NO_ERROR);
         if api_version >= 7 {
-            partition =
-                partition.with_leader_epoch(u64::try_from(owner.epoch).map_or(-1, leader_epoch));
+            partition = partition.with_leader_epoch(leader_epoch(owner.epoch));
         }
         partitions.push(partition);
     }

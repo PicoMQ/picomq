@@ -65,7 +65,7 @@ async fn health_and_ready() {
     assert_eq!(body["fenced"], false);
     assert_eq!(body["nodeId"], 1);
     assert!(
-        body["appliedIndex"].as_u64().unwrap() > 0,
+        body["version"].as_u64().unwrap() > 0,
         "registration applied: {body}"
     );
 }
@@ -226,7 +226,7 @@ async fn cluster_nodes_and_stream_detail() {
     assert_eq!(cluster["streamCount"], 1);
     assert_eq!(cluster["pendingTransferCount"], 0);
     assert_eq!(cluster["leaseHolder"], serde_json::Value::Null);
-    assert!(cluster["appliedIndex"].as_u64().unwrap() > 0);
+    assert!(cluster["version"].as_u64().unwrap() > 0);
 
     let nodes: serde_json::Value = client
         .get(format!("{}/admin/nodes", server.admin_url))

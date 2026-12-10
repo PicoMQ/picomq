@@ -80,7 +80,10 @@ fn measure(state: &MetadataState, now_ms: i64, previous: Option<Pass>) -> Pass {
                 })
                 .filter_map(|stream_id| state.streams().get(&stream_id))
                 .fold((0, 0), |(bytes, end), row| {
-                    (bytes + row.stored_bytes, end + row.end_offset)
+                    (
+                        bytes + state.stream_bytes(row.stream_id),
+                        end + row.end_offset,
+                    )
                 });
             Measured {
                 topic,

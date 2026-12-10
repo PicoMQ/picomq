@@ -1,7 +1,6 @@
-//! Scale gates for the SQL sink. Every command pays for a durable SQL append,
-//! so the gates assert that throughput is bounded by batches (fewer durable
-//! INSERTs than commands) and that the snapshot cycle keeps the log table from
-//! growing with history.
+//! Scale gates for the SQL sink. Every batch pays for one SQL transaction, so
+//! the gates assert that throughput is bounded by batches (fewer transactions
+//! than commands) and that a cold start loads the full state from the tables.
 //!
 //! The default gate runs 20k creates (CI-friendly, a few seconds on SQLite
 //! with full-sync durability). The 1M gate is `#[ignore]`d. Run it explicitly
@@ -10,31 +9,30 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use picomq_metadata::{CommandSink, MetadataCommand, MetadataResult, Proposer};
-use picomq_sql::{MetaStore, SqlSink, SqlSinkConfig, SqliteStore};
+use picomq_metadata::{
+    CommandSink, DurableConfig, DurableSink, MetadataCommand, MetadataResult, Proposer, Store,
+};
+use picomq_sql::SqlStore;
 
 const NODE: i32 = 1;
-const EPOCH: i64 = 1;
-const SNAPSHOT_EVERY: u64 = 512;
+const EPOCH: u64 = 1;
 /// In-flight propose fan-out. Wider than `max_batch` (256) so group commit has
 /// material to coalesce.
 const CONCURRENCY: usize = 1024;
 
-fn config() -> SqlSinkConfig {
-    SqlSinkConfig {
+fn config() -> DurableConfig {
+    DurableConfig {
         poll_interval: Duration::from_millis(1),
-        snapshot_every: SNAPSHOT_EVERY,
-        snapshot_min_interval: Duration::ZERO,
-        ..SqlSinkConfig::default()
+        ..DurableConfig::default()
     }
 }
 
 async fn run_gate(total: u64) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("scale.db");
-    let store: Arc<dyn MetaStore> = Arc::new(SqliteStore::open(&path).await.unwrap());
+    let store = Arc::new(SqlStore::sqlite(&path).await.unwrap());
 
-    let (sink, views) = SqlSink::open(store.clone(), config()).await.unwrap();
+    let (sink, views) = DurableSink::open(store.clone(), config()).await.unwrap();
     let sink = Arc::new(sink);
     sink.propose(MetadataCommand::RegisterNode {
         wal: String::new(),
@@ -77,7 +75,7 @@ async fn run_gate(total: u64) {
     }
     let elapsed = started.elapsed();
     let per_sec = total as f64 / elapsed.as_secs_f64();
-    println!("{total} creates through SqlSink: {elapsed:?} ({per_sec:.0}/s)");
+    println!("{total} creates through DurableSink: {elapsed:?} ({per_sec:.0}/s)");
 
     // No creates lost or duplicated.
     ids.sort_unstable();
@@ -85,40 +83,20 @@ async fn run_gate(total: u64) {
     assert_eq!(ids.len() as u64, total, "every create got a unique id");
     assert_eq!(views.load().state.streams().len() as u64, total);
 
-    // Group commit did its job: far fewer durable rows than commands. The
-    // tailer truncates as it snapshots, so measure rows-ever-written via the
-    // top log index instead of surviving rows.
-    let last = store.last_idx().await.unwrap();
+    let transactions = store.version().await.unwrap();
     println!(
-        "log rows for {total} commands: {last} ({:.1} commands/row)",
-        total as f64 / last as f64
+        "transactions for {total} commands: {transactions} ({:.1} commands/transaction)",
+        total as f64 / transactions as f64
     );
     assert!(
-        last < total / 2,
-        "group commit should coalesce: {last} rows for {total} commands"
+        transactions < total / 2,
+        "batching should coalesce: {transactions} transactions for {total} commands"
     );
-
-    // The snapshot cycle kept the log table bounded by the cycle length, not
-    // by history. (The tailer may still be mid-cycle: allow one extra window.)
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let surviving = loop {
-        let rows = store.fetch_after(0, u32::MAX).await.unwrap().len() as u64;
-        if rows <= 2 * SNAPSHOT_EVERY {
-            break rows;
-        }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "log never truncated: {rows} rows"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    println!("surviving log rows: {surviving} (snapshot_every = {SNAPSHOT_EVERY})");
     drop(sink);
 
-    // Cold start at scale: snapshot + tail restores everything.
     let started = Instant::now();
-    let store: Arc<dyn MetaStore> = Arc::new(SqliteStore::open(&path).await.unwrap());
-    let (sink, views) = SqlSink::open(store, config()).await.unwrap();
+    let store = Arc::new(SqlStore::sqlite(&path).await.unwrap());
+    let (sink, views) = DurableSink::open(store, config()).await.unwrap();
     println!("cold start with {total} streams: {:?}", started.elapsed());
     assert_eq!(views.load().state.streams().len() as u64, total);
     let next = sink

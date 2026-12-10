@@ -96,13 +96,13 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                 return print_json(&body);
             }
             println!(
-                "cluster={} node={} epoch={} address={} registered={} appliedIndex={}",
+                "cluster={} node={} epoch={} address={} registered={} version={}",
                 body["clusterId"].as_str().unwrap_or("-"),
                 body["nodeId"],
                 body["nodeEpoch"],
                 body["advertisedAddress"].as_str().unwrap_or("-"),
                 body["registered"],
-                body["appliedIndex"],
+                body["version"],
             );
             println!(
                 "streams={} objects={} gcBacklog={} pendingTransfers={} leaseHolder={}",

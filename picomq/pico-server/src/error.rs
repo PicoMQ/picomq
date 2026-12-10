@@ -137,7 +137,7 @@ impl From<TopicError> for ServiceError {
 impl From<MetadataError> for ServiceError {
     fn from(error: MetadataError) -> Self {
         match error {
-            MetadataError::Unavailable { .. } => {
+            MetadataError::Unavailable { .. } | MetadataError::ShutDown => {
                 Self::with_message(ErrorKind::Unavailable, None, false, error.to_string())
             }
             other => other.to_stream_error().into(),

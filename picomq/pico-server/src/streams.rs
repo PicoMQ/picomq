@@ -96,14 +96,14 @@ impl Streams {
         }
     }
 
-    pub async fn release(&self, stream_id: u64) -> Result<Option<i64>, ServiceError> {
+    pub async fn release(&self, stream_id: u64) -> Result<Option<u64>, ServiceError> {
         let held = self.open.lock().unwrap().remove(&stream_id);
         let Some(stream) = held else {
             return Ok(None);
         };
 
         self.epochs.lock().unwrap().remove(&stream_id);
-        let epoch = stream.stream_epoch() as i64;
+        let epoch = stream.stream_epoch();
         stream.close().await?;
 
         Ok(Some(epoch))
@@ -258,12 +258,14 @@ impl Streams {
     fn open_error(&self, stream_id: u64, error: s3stream::Error) -> ServiceError {
         let view = self.views.load();
         match view.state.streams().get(&stream_id) {
-            Some(row) if row.state == StreamState::Opened && row.node_id != self.node.node_id() => {
+            Some(row)
+                if row.state == StreamState::Opened && row.node_id != Some(self.node.node_id()) =>
+            {
                 ServiceError::with_message(
                     ErrorKind::Transferring,
                     None,
                     false,
-                    format!("stream {stream_id} is open on node {}", row.node_id),
+                    format!("stream {stream_id} is open on node {:?}", row.node_id),
                 )
             }
             _ => error.into(),
@@ -300,7 +302,7 @@ impl Streams {
             }
 
             self.views
-                .wait_past(view.applied_index, TRANSFER_SETTLE_POLL)
+                .wait_past(view.version, TRANSFER_SETTLE_POLL)
                 .await;
         }
     }

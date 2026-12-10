@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use picomq_metadata::ViewPublisher;
-use s3stream::StreamState;
 
 use crate::error::ServiceError;
 use crate::log::Log;
@@ -54,15 +53,14 @@ impl MetadataOwnershipService {
 impl OwnershipService for MetadataOwnershipService {
     async fn owner_of(&self, log: &Log) -> Result<Owner, ServiceError> {
         let Some(stream_id) = self.service.stream_id(log)? else {
-            return Ok(Owner::local(None, -1));
+            return Ok(Owner::local(None, 0));
         };
         let view = self.views.load();
         let epoch = view
             .state
             .streams()
             .get(&stream_id)
-            .map(|row| row.epoch)
-            .unwrap_or(-1);
+            .map_or(0, |row| row.epoch);
 
         let pending = view
             .state
@@ -89,23 +87,22 @@ impl OwnershipService for MetadataOwnershipService {
         let Some(row) = view.state.streams().get(&stream_id).copied() else {
             return Ok(Owner::local(Some(stream_id), epoch));
         };
+        let Some(owner) = row.node_id else {
+            return Ok(Owner::local(Some(stream_id), epoch));
+        };
         let owner_live = view
             .state
             .nodes()
-            .get(&row.node_id)
+            .get(&owner)
             .is_some_and(|node| !node.fenced);
-        let routable = owner_live && (row.state == StreamState::Opened || row.node_id != -1);
-        if !routable || row.node_id == self.node_id {
+        if !owner_live || owner == self.node_id {
             return Ok(Owner::local(Some(stream_id), epoch));
         }
 
-        match view.state.get_node_address(row.node_id) {
-            Some(address) if !address.is_empty() => Ok(Owner::remote(
-                stream_id,
-                epoch,
-                row.node_id,
-                address.to_owned(),
-            )),
+        match view.state.get_node_address(owner) {
+            Some(address) if !address.is_empty() => {
+                Ok(Owner::remote(stream_id, epoch, owner, address.to_owned()))
+            }
             _ => Ok(Owner::local(Some(stream_id), epoch)),
         }
     }

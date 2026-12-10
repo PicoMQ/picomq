@@ -3,7 +3,7 @@
 PicoMQ is a durable stream server. Clients create named streams, append records, and read them back over HTTP or the Kafka protocol. Records are stored on S3-compatible object storage and cluster coordination goes through a SQL database. A node is a single binary with no local state worth backing up.
 
 <div class="pico-diagram">
-<svg viewBox="0 0 720 300" width="720" role="img" aria-label="Clients talk HTTP or Kafka to pico nodes. Nodes write records to object storage and coordinate through a SQL metadata log.">
+<svg viewBox="0 0 720 300" width="720" role="img" aria-label="Clients talk HTTP or Kafka to pico nodes. Nodes write records to object storage and coordinate through SQL metadata.">
   <defs>
     <marker id="arr" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0.5 L7.5 4 L0 7.5 Z" class="arrow"/>
@@ -19,7 +19,7 @@ PicoMQ is a durable stream server. Clients create named streams, append records,
   <text x="350" y="218" text-anchor="middle" class="label">pico node 2</text>
   <text x="350" y="236" text-anchor="middle" class="sub">serve + admin</text>
   <rect x="540" y="42" width="160" height="72" class="box"/>
-  <text x="620" y="68" text-anchor="middle" class="label">SQL metadata log</text>
+  <text x="620" y="68" text-anchor="middle" class="label">SQL metadata</text>
   <text x="620" y="86" text-anchor="middle" class="sub">Postgres or SQLite</text>
   <text x="620" y="101" text-anchor="middle" class="sub">who owns what</text>
   <rect x="540" y="186" width="160" height="72" class="box"/>
@@ -46,7 +46,7 @@ The structure follows from that. A node can be stopped and replaced at any time 
 ## Features
 
 - **Zero-disk nodes.** Records are stored on S3-compatible storage. The write-ahead log goes there too. A node keeps caches, nothing more.
-- **SQL as the control plane.** Cluster metadata is an ordered command log in Postgres, or SQLite for a single node. Nodes tail it and rebuild the same state.
+- **SQL as the control plane.** Cluster metadata lives in versioned tables in Postgres, or SQLite for a single node. Every node follows the version and holds the same state in memory.
 - **Three wire protocols.** The native Pico protocol, the Durable Streams open protocol, and the Kafka wire protocol for standard Kafka clients. Same engine underneath.
 - **HTTP or Kafka, your choice.** Create with `PUT`, append with `POST`, read with `GET`, tail with long polling or SSE. Or point any Kafka producer or consumer at the node. Both see the same streams.
 - **Partitions and consumer groups.** Topics can have many partitions, and one group coordinator serves Kafka and HTTP consumer groups.

@@ -1,4 +1,4 @@
-//! Booting a real process configuration: SQLite metadata log, object storage
+//! Booting a real process configuration: SQLite metadata store, object storage
 //! from a bucket URI, admin + protocol listeners. Start the server, drive it
 //! over HTTP, restart it.
 
@@ -17,7 +17,7 @@ fn loopback() -> SocketAddr {
 
 /// A config with ephemeral ports (HTTP, admin and Kafka), a SQLite log and
 /// storage under `dir`.
-fn config(dir: &Path, protocol: HttpProtocol, node_epoch: i64) -> ServerConfig {
+fn config(dir: &Path, protocol: HttpProtocol, node_epoch: u64) -> ServerConfig {
     ServerConfig {
         node_epoch,
         addr: loopback(),
@@ -253,7 +253,7 @@ async fn insecure_allow_remote_permits_non_loopback_binds() {
 async fn bootstrap_enforces_and_stays_idempotent() {
     let dir = tempfile::tempdir().unwrap();
     let (root, _) = AccessToken::issue("ops/root").unwrap();
-    let secured = |epoch: i64, wire: String| {
+    let secured = |epoch: u64, wire: String| {
         let mut config = config(dir.path(), HttpProtocol::Pico, epoch);
         config.auth_mode = AuthMode::Required;
         config.bootstrap_token = Some(wire);

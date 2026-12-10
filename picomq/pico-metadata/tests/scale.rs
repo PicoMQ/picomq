@@ -2,16 +2,16 @@
 //! properties the design promises at large stream counts:
 //!
 //! - creating N streams is O(N log N) with small constants.
-//! - a state fork (`clone`), which is what snapshots and published views
+//! - a state fork (`clone`), which is what published views and row diffs
 //!   cost, stays O(1) regardless of N.
 
 use std::time::Instant;
 
-use picomq_metadata::{MetadataCommand, MetadataState, Proposer, apply};
+use picomq_metadata::{Changes, MetadataCommand, MetadataState, Proposer, apply};
 
 const NODE_A: i32 = 1;
 const NODE_B: i32 = 2;
-const EPOCH: i64 = 1;
+const EPOCH: u64 = 1;
 
 /// Create `total` streams. Every `open_every`-th is opened (alternating owner
 /// node) so per-node indexes have real content.
@@ -70,7 +70,7 @@ fn run_gate(total: u64) {
     println!("create {total} streams (+{opened} opens): {build_elapsed:?}");
     assert_eq!(state.streams().len() as u64, total);
 
-    // Fork is O(1): this is what every snapshot and published view costs.
+    // Fork is O(1): this is what every published view costs.
     let started = Instant::now();
     let forks: Vec<MetadataState> = (0..1_000).map(|_| state.clone()).collect();
     let fork_elapsed = started.elapsed() / 1_000;
@@ -117,26 +117,15 @@ fn run_gate(total: u64) {
         "original untouched (persistent maps)"
     );
 
-    // Snapshot round trip over the full state.
     let started = Instant::now();
-    let encoded = picomq_metadata::snapshot::encode(&state);
-    let encode_elapsed = started.elapsed();
-    let bytes_per_stream = encoded.len() as u64 / total;
+    let rows = Changes::between(&MetadataState::new(), &state);
+    let mut loaded = MetadataState::new();
+    loaded.install(state.counters(), rows);
     println!(
-        "snapshot encode: {encode_elapsed:?}, {} bytes total, {bytes_per_stream} B/stream",
-        encoded.len()
-    );
-    assert!(
-        bytes_per_stream <= 64,
-        "compact rows: expected <= 64 B/stream in the snapshot"
-    );
-    let started = Instant::now();
-    let decoded = picomq_metadata::snapshot::decode(&encoded).unwrap();
-    println!(
-        "snapshot decode (incl. index rebuild): {:?}",
+        "full load from rows (incl. index rebuild): {:?}",
         started.elapsed()
     );
-    assert_eq!(decoded, state);
+    assert_eq!(loaded, state);
 }
 
 /// CI-friendly gate: 100k streams.

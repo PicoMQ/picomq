@@ -52,10 +52,10 @@ If a WAL write fails, the append fails and the node releases the stream and drop
 
 ## From WAL to committed objects
 
-The WAL is a staging area, not the long-term layout. A background upload task drains sealed log cache blocks into read-optimized objects and commits them through the metadata log.
+The WAL is a staging area, not the long-term layout. A background upload task drains sealed log cache blocks into read-optimized objects and commits them to the metadata store.
 
 <div class="pico-diagram">
-<svg viewBox="0 30 720 260" width="720" role="img" aria-label="Sealed cache blocks are written as stream-set or stream objects, committed through the metadata log, and the covered WAL objects are deleted.">
+<svg viewBox="0 30 720 260" width="720" role="img" aria-label="Sealed cache blocks are written as stream-set or stream objects, committed to the metadata store, and the covered WAL objects are deleted.">
   <defs>
     <marker id="arrw2" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0.5 L7.5 4 L0 7.5 Z" class="arrow"/>
@@ -81,7 +81,7 @@ The WAL is a staging area, not the long-term layout. A background upload task dr
 </svg>
 </div>
 
-A block holding records from many streams becomes a stream-set object, with large per-stream runs split out into their own stream objects. Object ids are reserved through the metadata log before the upload, so a crashed upload leaves only an unreferenced id that expires. The commit itself is a single command that registers the objects, advances the end offset of every stream involved, and does so atomically. Readers either see none of the commit or all of it.
+A block holding records from many streams becomes a stream-set object, with large per-stream runs split out into their own stream objects. Object ids are reserved with a metadata command before the upload, so a crashed upload leaves only an unreferenced id that expires. The commit itself is a single command that registers the objects, advances the end offset of every stream involved, and does so atomically. Readers either see none of the commit or all of it.
 
 Once the commit is applied, the WAL objects it covers hold no unique data and are deleted. The WAL stays short, which bounds recovery time.
 

@@ -32,7 +32,7 @@ fn wal(dir: &Path, name: &str) -> String {
     format!("2@file://{}?batchInterval=5", dir.join(name).display())
 }
 
-fn config(dir: &Path, protocol: HttpProtocol, node_epoch: i64) -> ServerConfig {
+fn config(dir: &Path, protocol: HttpProtocol, node_epoch: u64) -> ServerConfig {
     ServerConfig {
         node_epoch,
         addr: loopback(),
@@ -60,7 +60,7 @@ struct Node {
 }
 
 impl Node {
-    async fn start(dir: &Path, protocol: HttpProtocol, epoch: i64) -> Self {
+    async fn start(dir: &Path, protocol: HttpProtocol, epoch: u64) -> Self {
         Self::serve(config(dir, protocol, epoch)).await
     }
 

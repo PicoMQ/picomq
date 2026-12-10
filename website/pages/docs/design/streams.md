@@ -40,7 +40,7 @@ The first segment may not start with `_`. That namespace belongs to PicoMQ's own
 
 ## What is stored
 
-Everything about a topic lives in the metadata KV, part of the replicated state described in [Metadata](/docs/design/metadata).
+Everything about a topic lives in the metadata KV, part of the metadata state described in [Metadata](/docs/design/metadata).
 
 | Key | Holds |
 | --- | --- |
@@ -65,7 +65,7 @@ Partitions can be added later, never removed, up to `10000` in one step, through
 
 ## Epochs
 
-Every internal stream has an epoch, a counter that increases each time the stream is opened. A stream that was created but never opened sits at epoch `-1`. Opening a stream assigns it to a node and bumps the epoch through the metadata log, which fences any writer still holding the previous epoch. A node that lost a stream cannot write to it again, even if it keeps running. The pair of stream id and epoch identifies one continuous session of ownership.
+Every internal stream has an epoch, a counter that increases each time the stream is opened. A stream that was created but never opened sits at epoch `0` and has no owner. Opening a stream assigns it to a node and bumps the epoch with a metadata command, which fences any writer still holding the previous epoch. A node that lost a stream cannot write to it again, even if it keeps running. The pair of stream id and epoch identifies one continuous session of ownership.
 
 ## Offsets
 

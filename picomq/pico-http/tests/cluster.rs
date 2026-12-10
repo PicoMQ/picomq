@@ -697,7 +697,7 @@ async fn records_are_read_and_produced_on_their_owner() {
         .await
         .unwrap();
     assert_eq!(last["value"]["data"], "d");
-    let owners: Vec<i32> = first
+    let owners: Vec<Option<i32>> = first
         .node
         .views()
         .load()
@@ -706,7 +706,11 @@ async fn records_are_read_and_produced_on_their_owner() {
         .values()
         .map(|row| row.node_id)
         .collect();
-    assert_eq!(owners, [2], "the first node never opened the partition");
+    assert_eq!(
+        owners,
+        [Some(2)],
+        "the first node never opened the partition"
+    );
 
     second.server.shutdown().await;
     first.server.shutdown().await;

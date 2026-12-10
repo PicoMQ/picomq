@@ -5,8 +5,8 @@
 //!
 //! The shape is lease/SQL-native. Raft-shaped endpoints (`/admin/peers`,
 //! `/admin/transfer-leader`, snapshot archives, a `leaderKnown` readiness
-//! term) are intentionally never added: the metadata plane is a SQL-backed
-//! log, and maintenance leadership is a lease, reported as `leaseHolder`.
+//! term) are intentionally never added: the metadata plane is SQL-backed
+//! tables, and maintenance leadership is a lease, reported as `leaseHolder`.
 
 mod cluster;
 mod console;
@@ -234,7 +234,7 @@ async fn ready(State(state): State<AdminState>) -> Response {
         "serving": serving,
         "registered": registered,
         "fenced": fenced,
-        "appliedIndex": view.applied_index,
+        "version": view.version,
         "nodeId": config.node_id,
     });
     let status = if ready {

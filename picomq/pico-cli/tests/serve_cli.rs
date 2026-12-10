@@ -259,16 +259,3 @@ async fn a_killed_node_fails_over_to_the_survivor() {
     )
     .await;
 }
-
-#[tokio::test]
-#[ignore = "run explicitly: PICO_TEST_PG_URL=postgres://... cargo test -p picomq-cli --test serve_cli -- --ignored"]
-async fn a_killed_node_fails_over_from_a_postgres_wal() {
-    let url = std::env::var("PICO_TEST_PG_URL").expect("PICO_TEST_PG_URL is not set");
-    let dir = tempfile::tempdir().unwrap();
-    let cluster = format!(
-        "failover-{}",
-        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
-    );
-
-    kill_and_fail_over(dir.path(), |_| url.clone(), &["--cluster-id", &cluster]).await;
-}

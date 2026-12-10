@@ -196,7 +196,8 @@ async fn local(
 }
 
 fn open_elsewhere(row: &StreamRow, local: i32) -> Option<i32> {
-    (row.state == StreamState::Opened && row.node_id != local).then_some(row.node_id)
+    row.node_id
+        .filter(|&owner| row.state == StreamState::Opened && owner != local)
 }
 
 fn requests(body: &Value) -> Option<Vec<OffsetsRequest>> {

@@ -294,17 +294,15 @@ async fn list_and_match_seq_via_topics() {
 
 #[tokio::test]
 async fn core_flow_on_sql_sink() {
-    use picomq_sql::{MetaStore, SqlSink, SqlSinkConfig, SqliteStore};
+    use picomq_metadata::{DurableConfig, DurableSink, Store};
+    use picomq_sql::SqlStore;
 
     let dir = tempfile::tempdir().unwrap();
-    let store: Arc<dyn MetaStore> = Arc::new(
-        SqliteStore::open(&dir.path().join("meta.db"))
-            .await
-            .unwrap(),
-    );
-    let (sink, views) = SqlSink::open(
+    let store: Arc<dyn Store> =
+        Arc::new(SqlStore::sqlite(&dir.path().join("meta.db")).await.unwrap());
+    let (sink, views) = DurableSink::open(
         store,
-        SqlSinkConfig {
+        DurableConfig {
             poll_interval: Duration::from_millis(1),
             ..Default::default()
         },
@@ -546,7 +544,7 @@ async fn ownership_routes_to_open_owner() {
 
 async fn start_shared_node(
     node_id: i32,
-    node_epoch: i64,
+    node_epoch: u64,
     sink: Arc<dyn CommandSink>,
     views: Arc<ViewPublisher>,
     object_storage: Arc<dyn ObjectStorageTrait>,
@@ -650,14 +648,14 @@ async fn transfer_moves_partition_to_target_node() {
                 .state
                 .streams()
                 .get(&stream_id)
-                .is_some_and(|row| row.node_id == 2)
+                .is_some_and(|row| row.node_id == Some(2))
     })
     .await;
     wait_for_view(&views, "target pre-warm open", |view| {
         view.state
             .streams()
             .get(&stream_id)
-            .is_some_and(|row| row.state == s3stream::StreamState::Opened && row.node_id == 2)
+            .is_some_and(|row| row.state == s3stream::StreamState::Opened && row.node_id == Some(2))
     })
     .await;
 
@@ -728,7 +726,7 @@ async fn stale_transfer_completes_when_source_restarts() {
     })
     .await
     .unwrap();
-    let stream_id = views.load().state.next_stream_id() - 1;
+    let stream_id = views.load().state.counters().next_stream_id - 1;
     sink.propose(MetadataCommand::OpenStream {
         proposer: Proposer::new(1, 1),
 
@@ -760,7 +758,7 @@ async fn stale_transfer_completes_when_source_restarts() {
                 .state
                 .streams()
                 .get(&stream_id)
-                .is_some_and(|row| row.node_id == 2)
+                .is_some_and(|row| row.node_id == Some(2))
     })
     .await;
 
@@ -1455,7 +1453,10 @@ fn placements(node: &PicoNode, topic: &Topic) -> Vec<(i32, StreamState)> {
         .iter()
         .map(|stream_id| {
             let row = view.state.streams()[stream_id];
-            (row.node_id, row.state)
+            (
+                row.node_id.expect("a placed partition has an owner"),
+                row.state,
+            )
         })
         .collect()
 }
@@ -1549,7 +1550,7 @@ async fn deleted_topics_release_streams_held_by_other_nodes() {
         .topic;
     let mut held = Vec::new();
     for (index, stream_id) in stream_ids(&node1, &topic).into_iter().enumerate() {
-        if views.load().state.streams()[&stream_id].node_id != 2 {
+        if views.load().state.streams()[&stream_id].node_id != Some(2) {
             continue;
         }
 
@@ -1607,7 +1608,7 @@ async fn a_clean_shutdown_hands_streams_to_the_survivors() {
     wait_for_view(&views, "streams of node 2 placed on node 1", |view| {
         streams
             .iter()
-            .all(|stream_id| view.state.streams()[stream_id].node_id == 1)
+            .all(|stream_id| view.state.streams()[stream_id].node_id == Some(1))
     })
     .await;
 
@@ -1738,12 +1739,13 @@ async fn start_sqlite_node(
     object_storage: Arc<dyn ObjectStorageTrait>,
     wal_storage: Arc<dyn ObjectStorageTrait>,
 ) -> (PicoNode, Arc<ViewPublisher>) {
-    use picomq_sql::{MetaStore, SqlSink, SqlSinkConfig, SqliteStore};
+    use picomq_metadata::{DurableConfig, DurableSink, Store};
+    use picomq_sql::SqlStore;
 
-    let store: Arc<dyn MetaStore> = Arc::new(SqliteStore::open(path).await.unwrap());
-    let (sink, views) = SqlSink::open(
+    let store: Arc<dyn Store> = Arc::new(SqlStore::sqlite(path).await.unwrap());
+    let (sink, views) = DurableSink::open(
         store,
-        SqlSinkConfig {
+        DurableConfig {
             poll_interval,
             ..Default::default()
         },
@@ -1796,7 +1798,7 @@ async fn a_lagging_node_syncs_before_reporting_a_topic_missing() {
         .create(create("/fresh", "text/plain"))
         .await
         .unwrap();
-    assert!(views2.load().applied_index < views1.load().applied_index);
+    assert!(views2.load().version < views1.load().version);
 
     let found = tokio::time::timeout(Duration::from_secs(5), node2.topics().get("/fresh"))
         .await
@@ -1823,7 +1825,7 @@ async fn deleted_topics_destroy_streams_that_were_never_opened() {
     let stream_id = node.service().stream_id(&log).unwrap().unwrap();
     let row = views.load().state.streams()[&stream_id];
     assert_eq!(row.state, StreamState::Closed);
-    assert_eq!(row.node_id, 1);
+    assert_eq!(row.node_id, Some(1));
 
     assert!(topics.delete("/never-opened").await.unwrap());
     wait_for_view(&views, "the placed stream to be destroyed", |view| {
@@ -1857,7 +1859,9 @@ async fn partitions_go_to_the_requested_owners() {
             .map(|index| {
                 let log = partition_log(topic, index).unwrap();
                 let stream_id = node1.service().stream_id(&log).unwrap().unwrap();
-                state.streams()[&stream_id].node_id
+                state.streams()[&stream_id]
+                    .node_id
+                    .expect("a placed partition has an owner")
             })
             .collect()
     };
@@ -1935,7 +1939,7 @@ impl CommandSink for Recorder {
         self.applied
             .lock()
             .unwrap()
-            .push((proposed.applied_index, command));
+            .push((proposed.version, command));
         Ok(proposed)
     }
 
@@ -1968,9 +1972,8 @@ async fn new_logs_are_published_with_their_owner() {
         apply(&mut state, command).unwrap();
         for (key, stream_id) in &streams {
             if state.get_kv(key).is_some() {
-                assert_ne!(
-                    state.streams()[stream_id].node_id,
-                    -1,
+                assert!(
+                    state.streams()[stream_id].node_id.is_some(),
                     "{key} was published before it had an owner"
                 );
             }
@@ -2062,8 +2065,8 @@ impl picomq_server::wal::Wal for Faulty {
 
     async fn open(
         &self,
-        node_id: i32,
-        epoch: i64,
+        node_id: u32,
+        epoch: u64,
     ) -> Result<Arc<dyn s3stream::WriteAheadLogTrait>, s3stream::Error> {
         Ok(Arc::new(FaultyLog {
             log: self.wal.open(node_id, epoch).await?,
@@ -2646,7 +2649,7 @@ async fn move_log(from: &PicoNode, views: &ViewPublisher, log: &Log, to: i32) {
                 .state
                 .streams()
                 .get(&stream_id)
-                .is_some_and(|row| row.node_id == to)
+                .is_some_and(|row| row.node_id == Some(to))
     })
     .await;
 }

@@ -3,7 +3,7 @@
 //! Loops start on leader election, stop on step-down, and re-check leadership
 //! before every tick. The tick bodies propose through the node's
 //! [`MetadataNodeHandle`], so the same lifecycle runs over `LocalSink` and
-//! `SqlSink`.
+//! `DurableSink`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -60,11 +60,11 @@ impl ObjectCleaner {
 
         let mut deletable = Vec::new();
         let mut catalog_only = Vec::new();
-        for (object_id, operation) in marked {
-            if operation == CompactOperations::KeepData {
-                catalog_only.push(object_id);
+        for destroyed in marked {
+            if destroyed.operation == CompactOperations::KeepData {
+                catalog_only.push(destroyed.object_id);
             } else {
-                deletable.push(object_id);
+                deletable.push(destroyed.object_id);
             }
         }
 
@@ -219,7 +219,7 @@ mod tests {
     use s3stream::MemoryObjectStorage;
 
     const NODE: i32 = 1;
-    const EPOCH: i64 = 1;
+    const EPOCH: u64 = 1;
 
     async fn registered_sink() -> (Arc<LocalSink>, MetadataNodeHandle, Arc<ViewPublisher>) {
         let (sink, views) = LocalSink::new();

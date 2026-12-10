@@ -34,7 +34,8 @@ impl Factory {
 #[async_trait]
 impl FailoverFactory for Factory {
     fn get_stream_manager(&self, node_id: u32, _epoch: u64) -> Arc<dyn StreamManagerTrait> {
-        Arc::new(self.handle.stream_manager_of(node_id as i32))
+        let node_id = i32::try_from(node_id).expect("failover requests carry PicoMQ node ids");
+        Arc::new(self.handle.stream_manager_of(node_id))
     }
 
     fn get_object_manager(&self, _node_id: u32, _epoch: u64) -> Arc<dyn ObjectManagerTrait> {
@@ -127,10 +128,10 @@ impl Failover {
             .range((row.node_id, 0)..=(row.node_id, u64::MAX))
             .next()
             .is_some();
-        if opened {
+        if opened && let Ok(node_id) = u32::try_from(row.node_id) {
             let request = FailoverRequest {
-                node_id: row.node_id as u32,
-                node_epoch: row.epoch as u64,
+                node_id,
+                node_epoch: row.epoch,
                 wal_config: row.wal.clone(),
             };
 
@@ -142,13 +143,13 @@ impl Failover {
 }
 
 /// Silence measured in the leader's own heartbeats as they land in the
-/// metadata log: a node is dead once the leader heartbeated `beats` times
+/// metadata store: a node is dead once the leader heartbeated `beats` times
 /// while the node did not heartbeat at all. A leader that is paused, cut off
-/// from the log, or fenced stops this clock with its own heartbeats, so time
+/// from the store, or fenced stops this clock with its own heartbeats, so time
 /// it did not observe never counts against anyone.
 struct Liveness {
     beats: u64,
-    since: HashMap<(i32, i64, u64), u64>,
+    since: HashMap<(i32, u64, u64), u64>,
 }
 
 impl Liveness {
@@ -208,7 +209,7 @@ mod tests {
         node_epoch: 10,
     };
 
-    fn register(state: &mut MetadataState, node_id: i32, node_epoch: i64) {
+    fn register(state: &mut MetadataState, node_id: i32, node_epoch: u64) {
         let command = MetadataCommand::RegisterNode {
             node_id,
             node_epoch,
@@ -220,7 +221,7 @@ mod tests {
         apply(state, &command).unwrap();
     }
 
-    fn heartbeat(state: &mut MetadataState, node_id: i32, node_epoch: i64) {
+    fn heartbeat(state: &mut MetadataState, node_id: i32, node_epoch: u64) {
         let command = MetadataCommand::Heartbeat {
             proposer: Proposer::new(node_id, node_epoch),
         };

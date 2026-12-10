@@ -1,6 +1,6 @@
 # Failover
 
-A node that stops serving, by crashing, hanging, or losing its network, must not hold its streams hostage. Failover detects such a node, fences it so it can never write again, recovers what it had buffered, and moves its streams to live nodes. The lease holder runs it, see [Leases](/docs/design/leases), and every step goes through the metadata log.
+A node that stops serving, by crashing, hanging, or losing its network, must not hold its streams hostage. Failover detects such a node, fences it so it can never write again, recovers what it had buffered, and moves its streams to live nodes. The lease holder runs it, see [Leases](/docs/design/leases), and every step is a metadata command.
 
 ## Liveness
 
@@ -45,7 +45,7 @@ On each tick the holder walks every fenced node's streams and moves them on.
   <rect x="40" y="20" width="140" height="44" class="box"/>
   <text x="110" y="47" text-anchor="middle" class="label">lease holder</text>
   <rect x="280" y="20" width="140" height="44" class="box"/>
-  <text x="350" y="47" text-anchor="middle" class="label">metadata log</text>
+  <text x="350" y="47" text-anchor="middle" class="label">metadata</text>
   <rect x="520" y="20" width="160" height="44" class="box"/>
   <text x="600" y="47" text-anchor="middle" class="label">dead node's WAL</text>
   <path d="M110 64 L110 340" class="edge-soft"/>
