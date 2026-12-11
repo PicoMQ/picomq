@@ -54,7 +54,7 @@ fn recording_never_allocates() {
     let recorded = allocations() - before;
 
     assert_eq!(recorded, 0);
-    let text = metrics.render(0);
+    let text = metrics.render(&picomq_metrics::Gauges::default());
     assert!(
         text.contains(
             r#"pico_requests_total{protocol="pico",operation="POST",status="2xx"} 1000000"#

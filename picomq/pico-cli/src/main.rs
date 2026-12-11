@@ -10,6 +10,8 @@ mod serve;
 mod stream;
 
 use clap::{Parser, Subcommand};
+use picomq_runtime::NodeState;
+use tikv_jemallocator::Jemalloc;
 use tracing_subscriber::EnvFilter;
 
 use crate::admin::AdminArgs;
@@ -18,6 +20,16 @@ use crate::bench::BenchArgs;
 use crate::config::ConfigCommand;
 use crate::serve::ServeArgs;
 use crate::stream::{Endpoint, StreamCommand};
+
+#[global_allocator]
+static ALLOCATOR: Jemalloc = Jemalloc;
+
+fn allocated() -> Option<u64> {
+    tikv_jemalloc_ctl::epoch::advance().ok()?;
+    let allocated = tikv_jemalloc_ctl::stats::allocated::read().ok()?;
+
+    u64::try_from(allocated).ok()
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -61,6 +73,7 @@ enum Command {
 
 #[tokio::main]
 async fn main() {
+    picomq_common::memory::set_allocated(allocated);
     let cli = Cli::parse();
     // A server narrates what it is doing. A client command should print only
     // what was asked for, so its logs stay at warnings unless RUST_LOG says
@@ -120,15 +133,18 @@ async fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             if let Some(admin) = server.admin_addr() {
                 println!("admin on {scheme}://{admin}");
             }
-            let mut fenced = server.fenced();
+            let mut state = server.state();
             let code = tokio::select! {
                 signal = shutdown_signal() => {
                     signal?;
                     println!("shutting down");
                     0
                 }
-                _ = fenced.wait_for(|fenced| *fenced) => {
-                    eprintln!("this node left the cluster, shutting down");
+                stopped = state.wait_for(|state| *state != NodeState::Running) => {
+                    match stopped.map(|state| *state) {
+                        Ok(NodeState::Fenced) => eprintln!("this node left the cluster, shutting down"),
+                        _ => eprintln!("this node can no longer keep its records, shutting down"),
+                    }
                     1
                 }
             };

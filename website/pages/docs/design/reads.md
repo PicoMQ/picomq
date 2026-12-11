@@ -1,8 +1,10 @@
 # Reads
 
-Reads are served by the partition's owning node and answered from the fastest tier that holds the data. A consumer following the tail almost never touches the object store. A consumer replaying history streams out of it through a readahead cache.
+Reads are served by the node that serves the partition's [shard](/docs/design/ownership#shards) and answered from the fastest tier that holds the data.
 
-Every read is bounded by the stream's confirm offset, the highest offset whose WAL upload has completed. A record becomes readable at the same moment it becomes durable, never before, so a reader cannot observe data that a crash could take back.
+A consumer following the tail almost never touches the object store, and a consumer replaying history streams out of it through a readahead cache.
+
+Every read is bounded by the stream's confirm offset, the highest offset that is durable. A record becomes readable at the same moment it becomes durable, never before, so a reader cannot observe data that a crash could take back.
 
 ## The tiers
 
@@ -40,22 +42,40 @@ A read at offset `n` walks down until something answers.
 </svg>
 </div>
 
-The tail cache holds the most recently appended records of each stream in memory on the serving node, so a consumer keeping up with a producer reads without entering the engine at all. Behind it, the log cache holds every record that has not yet been uploaded into committed objects, which covers readers that are seconds behind. Both are filled by the write path, not by reads.
+| Tier | Holds | Filled by |
+| --- | --- | --- |
+| Tail | The most recent records of each partition, up to `4096` records or `4 MiB` | Appends |
+| Log cache | Every record that is not in a data object yet | Appends |
+| Block cache | Blocks of data objects, evicted by LRU, with a readahead window that grows as a sequential reader keeps reading | Reads |
+| Object store | Everything | Uploads |
 
-The block cache is the cold path. It holds fixed-size pages of committed objects, fetched with one `GET` per page no matter how many readers wait on it, and evicted by LRU with a TTL. A sequential reader gets a readahead window that grows as it keeps reading, so replay throughput approaches raw object store throughput after the first few requests.
-
-Locating the right objects requires no listing. The metadata state indexes every committed object by stream and offset range, so "objects covering stream S from offset a" is a bounded lookup in the node's local view.
+- **One copy.** The tail holds views into the records the log cache stores, not copies.
+- **Bounded.** The tails and producer state of all partitions share the node's log memory, and each cache has its own share, see [Memory and backpressure](/docs/design/memory#shares).
+- **One fetch per block.** A block is fetched with one `GET` however many readers wait on it.
+- **No listing.** The node that serves a shard holds the shard's object list from `pico_objects`. Each object's index block says which offsets of which streams it holds, and index blocks are cached.
 
 ## Waiting at the tail
 
 A consumer that has read everything should not busy-poll. A read that arrives at the confirm offset returns immediately with an empty body and an up-to-date marker, and the client can instead ask to wait.
 
-With long polling the request parks on a per-stream waiter until new data is durable, the stream closes, or the timeout lapses, `25` seconds by default. The waiter is woken by the write path at the moment an append's WAL upload completes, so delivery latency is the durability latency and nothing more.
+| Way to wait | Behaviour |
+| --- | --- |
+| Long poll | The request parks on a per-stream waiter until new data is durable, the stream closes, or the timeout lapses, `25` seconds by default |
+| SSE | A client that accepts `text/event-stream` gets each new record as an event on a held-open response. The connection is recycled after `55` seconds, and the client reconnects from its last offset |
+| Kafka fetch with a wait time | Parks on the same waiter |
 
-The same waiter feeds SSE. A client that accepts `text/event-stream` gets each new record as an event on a held-open response, with the connection recycled after `55` seconds so proxies and load balancers never see an idle connection they might kill. The client reconnects from its last offset without losing anything, because offsets, not the connection, track position.
+- **Latency.** The waiter is woken at the moment an append becomes durable, so delivery latency is the durability latency and nothing more.
+- **Proxies.** Both timeouts sit below common proxy idle limits, so intermediaries never see an idle connection they might kill.
+- **Connections.** A waiting read counts as a request in flight, so its connection is never closed as idle, see [Memory and backpressure](/docs/design/memory#connections).
+- **Shutdown.** A node that stops ends every waiting read, see [Clean stop](/docs/design/nodes#clean-stop).
 
-A Kafka fetch with a wait time parks on the same waiter. When a node shuts down it ends every waiting read with `503 unavailable`, or Kafka `NOT_LEADER_OR_FOLLOWER`, so clients reconnect to a live node instead of holding the stopping one open, see [Failover](/docs/design/failover#clean-shutdown).
+## Response memory
+
+The bytes of a read response are reserved from the node's request memory before the records are copied into it, so many reads at once cannot build more than the node can hold. What a read gets when there is no room is in [Memory and backpressure](/docs/design/memory#requests).
 
 ## Reading through a move
 
-A read reaching a node that does not own the partition follows the rules in [Ownership and routing](/docs/design/ownership): a `307` to the owner over HTTP, `NOT_LEADER_OR_FOLLOWER` over Kafka. When a partition moves, through a transfer or failover, offsets are stable across the move, so a consumer resumes on the new owner from exactly where it left off. The new owner's caches start cold, and the first reads after a move pay object store latency until the tail warms up again.
+A read reaching a node that does not serve the partition follows the rules in [Ownership and routing](/docs/design/ownership#routing).
+
+- **Offsets are stable.** When a shard moves, through a transfer or failover, a consumer resumes on the new owner from exactly where it left off.
+- **Caches start cold.** The first reads after a move pay object store latency until the tail warms up again.

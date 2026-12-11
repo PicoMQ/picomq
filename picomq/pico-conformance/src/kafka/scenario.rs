@@ -24,6 +24,7 @@ pub enum Scenario {
     ProduceV0,
     ProduceV2,
     CorruptBatch,
+    IdempotentProducer,
     DeleteRecords,
     DeleteGroups,
     DeleteOffsets,
@@ -65,6 +66,7 @@ impl Scenario {
         Scenario::ProduceV0,
         Scenario::ProduceV2,
         Scenario::CorruptBatch,
+        Scenario::IdempotentProducer,
         Scenario::DeleteRecords,
         Scenario::DeleteGroups,
         Scenario::DeleteOffsets,
@@ -97,6 +99,7 @@ impl Scenario {
             Scenario::ProduceV0 => "produce-v0",
             Scenario::ProduceV2 => "produce-v2",
             Scenario::CorruptBatch => "corrupt-batch",
+            Scenario::IdempotentProducer => "idempotent-producer",
             Scenario::DeleteRecords => "delete-records",
             Scenario::DeleteGroups => "delete-groups",
             Scenario::DeleteOffsets => "delete-offsets",
@@ -142,6 +145,9 @@ impl Scenario {
             Scenario::ProduceV0 => legacy_produce(clients, broker, host_address, topic, 0).await,
             Scenario::ProduceV2 => legacy_produce(clients, broker, host_address, topic, 2).await,
             Scenario::CorruptBatch => corrupt_batch(clients, broker, host_address, topic).await,
+            Scenario::IdempotentProducer => {
+                idempotent_producer(clients, broker, host_address, topic).await
+            }
             Scenario::DeleteRecords => delete_records(clients, broker, topic).await,
             Scenario::DeleteGroups => delete_groups(clients, broker, topic).await,
             Scenario::DeleteOffsets => delete_offsets(clients, broker, topic).await,
@@ -363,6 +369,32 @@ async fn corrupt_batch(
         create(clients, broker, topic, 1).await,
         raw::corrupt_produce(host_address, topic).await,
     ]
+}
+
+async fn idempotent_producer(
+    clients: &Clients,
+    broker: &str,
+    host_address: &str,
+    topic: &str,
+) -> Vec<String> {
+    const PRODUCER: i64 = 4242;
+    let steps: [(&str, i16, i32); 7] = [
+        ("an unknown producer starts at sequence 5", 3, 5),
+        ("the same batch again", 3, 5),
+        ("the next sequence", 3, 6),
+        ("a gap", 3, 9),
+        ("a new epoch that does not start at 0", 4, 2),
+        ("a new epoch from 0", 4, 0),
+        ("the old epoch", 3, 7),
+    ];
+
+    let mut lines = vec![create(clients, broker, topic, 1).await];
+    for (step, epoch, sequence) in steps {
+        let answer = raw::idempotent_produce(host_address, topic, PRODUCER, epoch, sequence).await;
+        lines.push(format!("{step}: {answer}"));
+    }
+
+    lines
 }
 
 fn normalize_metadata(stdout: &str) -> Vec<String> {

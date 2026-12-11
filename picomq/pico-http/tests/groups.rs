@@ -6,7 +6,7 @@ use kafka_protocol::messages::consumer_protocol_assignment::TopicPartition;
 use kafka_protocol::messages::{ConsumerProtocolAssignment, TopicName};
 use kafka_protocol::protocol::{Encodable, StrBytes};
 use picomq_server::{
-    CommittedOffset, CreateCommand, JoinInput, JoinProtocol, Membership, OffsetCommit, Partition,
+    CommittedOffset, CreateCommand, JoinInput, JoinProtocol, JoinRole, OffsetCommit, Partition,
     SyncInput,
 };
 use serde_json::{Value, json};
@@ -278,7 +278,7 @@ async fn kafka_assignments_read_as_topics_and_partitions() {
                 instance_id: None,
                 client_id: "consumer-1".to_owned(),
                 client_host: "10.0.0.7".to_owned(),
-                membership: Membership::Client {
+                role: JoinRole::Client {
                     protocol_type: "consumer".to_owned(),
                     protocols: vec![JoinProtocol {
                         name: "range".to_owned(),

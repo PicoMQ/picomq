@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use kafka_protocol::messages::describe_configs_request::DescribeConfigsResource;
 use kafka_protocol::messages::describe_configs_response::{
     DescribeConfigsResourceResult, DescribeConfigsResult,
@@ -38,9 +39,9 @@ const DELETE: i8 = 1;
 pub async fn describe(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = bytes::Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = DescribeConfigsRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 
@@ -69,9 +70,9 @@ pub async fn describe(
 pub async fn alter(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = bytes::Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = IncrementalAlterConfigsRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 

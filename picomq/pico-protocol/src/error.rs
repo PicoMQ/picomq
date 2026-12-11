@@ -7,7 +7,7 @@ pub enum ErrorKind {
     StaleEpoch,
     Unauthenticated,
     PermissionDenied,
-    OffsetGone,
+    OffsetOutOfRange,
     BadRequest,
     Transport,
     Other,

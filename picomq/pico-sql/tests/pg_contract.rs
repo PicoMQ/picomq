@@ -10,12 +10,29 @@
 //! database stays green. The test WIPES the metadata tables first.
 //! Point it at a dedicated test database.
 
-use picomq_sql::SqlStore;
-use picomq_sql::testing::{contract_suite, rows_suite};
+use std::time::Duration;
 
-const DROP: &str = "DROP TABLE IF EXISTS meta_state, meta_streams, meta_nodes, meta_transfers, \
-     meta_epochs, meta_prepared, meta_stream_set_objects, meta_stream_objects, meta_destroyed, \
-     meta_kv, meta_lease";
+use picomq_metadata::{Change, Changes, Commit, Keys, ObjectRow, ShardRow, Store};
+use picomq_sql::SqlStore;
+use picomq_sql::testing::{contract_suite, manifest_suite, pages_suite, rows_suite};
+use s3stream::ObjectAttributes;
+
+const DROP: &str = "DROP TABLE IF EXISTS pico_meta, pico_shards, pico_nodes, pico_prepared, \
+     pico_objects, pico_trims, pico_destroyed, pico_topics, pico_groups, \
+     pico_tokens, pico_producers, \
+     pico_lease";
+
+async fn fresh(url: &str) -> SqlStore {
+    let admin = sqlx::PgPool::connect(url)
+        .await
+        .expect("connect for cleanup");
+    sqlx::query(DROP)
+        .execute(&admin)
+        .await
+        .expect("drop tables");
+    admin.close().await;
+    SqlStore::postgres(url).await.expect("connect + migrate")
+}
 
 #[tokio::test]
 async fn postgres_contract() {
@@ -24,26 +41,77 @@ async fn postgres_contract() {
         return;
     };
 
-    // Fresh slate: the contract suite assumes an empty store.
-    let admin = sqlx::PgPool::connect(&url)
-        .await
-        .expect("connect for cleanup");
-    sqlx::query(DROP)
-        .execute(&admin)
-        .await
-        .expect("drop tables");
-    admin.close().await;
+    contract_suite(&fresh(&url).await).await;
+    rows_suite(&fresh(&url).await).await;
+    pages_suite(&fresh(&url).await).await;
+    manifest_suite(&fresh(&url).await).await;
+    only_changes_to_notified_tables_notify(&fresh(&url).await).await;
+}
 
-    let store = SqlStore::postgres(&url).await.expect("connect + migrate");
-    contract_suite(&store).await;
+async fn write(store: &SqlStore, changes: Changes) -> u64 {
+    store
+        .commit(
+            &Keys::default(),
+            Box::new(move |loaded| Commit {
+                counters: loaded.counters,
+                changes,
+            }),
+        )
+        .await
+        .unwrap()
+}
 
-    let admin = sqlx::PgPool::connect(&url)
+async fn only_changes_to_notified_tables_notify(store: &SqlStore) {
+    let shard = |node_id, epoch| Changes {
+        shards: vec![Change::Put(
+            71,
+            ShardRow {
+                shard_id: 71,
+                node_id: Some(node_id),
+                epoch,
+            },
+        )],
+        ..Changes::default()
+    };
+    let object = |object_id| Changes {
+        objects: vec![Change::Put(
+            (71, object_id),
+            ObjectRow {
+                shard_id: 71,
+                object_id,
+                size: 10,
+                attributes: ObjectAttributes::default(),
+                first: object_id,
+                last: object_id,
+                oldest_ms: 0,
+                newest_ms: 0,
+                lowest_stream: 0,
+                highest_stream: 1 << 40,
+            },
+        )],
+        ..Changes::default()
+    };
+    let mut versions = store.versions().expect("postgres notifies");
+    let quiet = Duration::from_millis(300);
+    let limit = Duration::from_secs(5);
+
+    let taken = write(store, shard(1, 1)).await;
+    let reached = versions.wait_for(|version| *version >= taken);
+    tokio::time::timeout(limit, reached).await.unwrap().unwrap();
+    versions.borrow_and_update();
+
+    write(store, object(1)).await;
+    write(store, object(2)).await;
+    assert!(
+        tokio::time::timeout(quiet, versions.changed())
+            .await
+            .is_err()
+    );
+
+    let moved = write(store, shard(2, 2)).await;
+    tokio::time::timeout(limit, versions.changed())
         .await
-        .expect("connect for cleanup");
-    sqlx::query(DROP)
-        .execute(&admin)
-        .await
-        .expect("drop tables");
-    admin.close().await;
-    rows_suite(&SqlStore::postgres(&url).await.expect("connect + migrate")).await;
+        .unwrap()
+        .unwrap();
+    assert_eq!(*versions.borrow_and_update(), moved);
 }

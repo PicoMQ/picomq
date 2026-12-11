@@ -10,14 +10,18 @@ A PicoMQ deployment has three components:
 
 ## Anatomy of a node
 
-Each node runs the same stack. An HTTP listener speaks the Pico protocol or Durable Streams, a Kafka listener serves Kafka clients, and an admin listener serves the [admin API](/docs/operations/admin) and the [console](/docs/operations/console). Behind them:
+Each node runs the same stack: three listeners, and the same layers behind them.
 
-- The ownership router decides whether this node serves a partition or redirects, see [Ownership and routing](/docs/design/ownership).
-- The topic layer maps names to topics, partitions, and logs, see [Topics and streams](/docs/design/streams), and the group coordinator runs [consumer groups](/docs/design/groups).
-- The `s3stream` engine moves records to and from storage.
+- **HTTP listener.** Speaks the Pico protocol or Durable Streams.
+- **Kafka listener.** Serves Kafka clients.
+- **Admin listener.** Serves the [admin API](/docs/operations/admin) and the [console](/docs/operations/console).
+- **Ownership router.** Decides whether this node serves a partition or redirects, see [Ownership and routing](/docs/design/ownership).
+- **Topic layer.** Maps names to topics, partitions, and logs, see [Topics and streams](/docs/design/streams).
+- **Group coordinator.** Runs [consumer groups](/docs/design/groups).
+- **Engine.** `s3stream` moves records to and from storage.
 
 <div class="pico-diagram">
-<svg viewBox="0 0 559 434" width="559" role="img" aria-label="A node runs listeners, routing, topics and groups, and the engine. The engine writes to object storage. Topics and groups commit commands to the SQL metadata.">
+<svg viewBox="0 0 559 434" width="559" role="img" aria-label="A node runs listeners, routing, topics and groups, and the engine, which writes to object storage while topics and groups commit commands to the SQL metadata.">
   <defs>
     <marker id="arr2" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0.5 L7.5 4 L0 7.5 Z" class="arrow"/>
@@ -59,73 +63,43 @@ Each node runs the same stack. An HTTP listener speaks the Pico protocol or Dura
 </svg>
 </div>
 
-The engine is the only writer of record data. It appends to a [write-ahead log](/docs/design/wal) for durability, batches records into larger data objects in the background, and serves reads from caches when it can.
+The engine is the only writer of record data. It makes each append durable in object storage before it is acknowledged, packs records into larger data objects in the background, and serves reads from caches when it can, see [Writes](/docs/design/writes) and [Reads](/docs/design/reads).
+
+## Streams, shards, and nodes
+
+A topic is one row, a partition has no row of its own, and a stream takes no memory while it is idle. So the number of streams does not set the size of a node's memory, see [Memory and backpressure](/docs/design/memory).
+
+| Unit | What it is | Detail |
+| --- | --- | --- |
+| Stream | The log of one partition | [Topics and streams](/docs/design/streams) |
+| Shard | A fixed group of streams. A node serves whole shards, and a shard is what moves between nodes | [Ownership and routing](/docs/design/ownership#shards) |
+| Node | A process that serves its share of the shards | [Nodes](/docs/design/nodes) |
 
 ## Metadata
 
-All cluster state changes are commands, such as registering a node, opening a stream, committing an object, or fencing a dead node. A node applies a batch of commands inside one SQL transaction and writes the rows they change at the next cluster version. Every node follows that version and installs the changed rows into its in-memory state, so all nodes converge on the same view without talking to each other. The details are in [Metadata](/docs/design/metadata).
+All cluster state changes are commands, such as registering a node, taking a shard, committing objects, or fencing a dead node. A node applies a batch of commands inside one SQL transaction and writes the rows they change at the next cluster version.
 
-<div class="pico-diagram">
-<svg viewBox="10 10 710 280" width="710" role="img" aria-label="Nodes commit commands to the SQL tables, each commit at the next version. All nodes follow the version and install the changed rows into the same in-memory state.">
-  <defs>
-    <marker id="arr3" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M0 0.5 L7.5 4 L0 7.5 Z" class="arrow"/>
-    </marker>
-  </defs>
-  <rect x="30" y="30" width="150" height="56" class="box-accent"/>
-  <text x="105" y="55" text-anchor="middle" class="label">node 1</text>
-  <text x="105" y="72" text-anchor="middle" class="sub">commit + follow</text>
-  <rect x="30" y="214" width="150" height="56" class="box-accent"/>
-  <text x="105" y="239" text-anchor="middle" class="label">node 2</text>
-  <text x="105" y="256" text-anchor="middle" class="sub">commit + follow</text>
-  <rect x="290" y="112" width="270" height="76" class="box"/>
-  <text x="425" y="136" text-anchor="middle" class="label">versions</text>
-  <rect x="308" y="148" width="38" height="26" class="box-accent"/>
-  <rect x="350" y="148" width="38" height="26" class="box-accent"/>
-  <rect x="392" y="148" width="38" height="26" class="box-accent"/>
-  <rect x="434" y="148" width="38" height="26" class="box-accent"/>
-  <rect x="476" y="148" width="38" height="26" class="box-accent"/>
-  <text x="327" y="165" text-anchor="middle" class="sub">17</text>
-  <text x="369" y="165" text-anchor="middle" class="sub">18</text>
-  <text x="411" y="165" text-anchor="middle" class="sub">19</text>
-  <text x="453" y="165" text-anchor="middle" class="sub">20</text>
-  <text x="495" y="165" text-anchor="middle" class="sub">21</text>
-  <rect x="620" y="112" width="80" height="76" class="box"/>
-  <text x="660" y="144" text-anchor="middle" class="label">state</text>
-  <text x="660" y="162" text-anchor="middle" class="sub">at</text>
-  <text x="660" y="176" text-anchor="middle" class="sub">version 21</text>
-  <path d="M180 70 L282 128" class="edge" marker-end="url(#arr3)"/>
-  <path d="M180 230 L282 172" class="edge" marker-end="url(#arr3)"/>
-  <path d="M282 140 L188 82" class="edge-soft" marker-end="url(#arr3)"/>
-  <path d="M282 160 L188 218" class="edge-soft" marker-end="url(#arr3)"/>
-  <path d="M560 150 L612 150" class="edge" marker-end="url(#arr3)"/>
-  <text x="216" y="106" class="sub">commit</text>
-  <text x="216" y="206" class="sub">follow + install</text>
-  <text x="586" y="140" text-anchor="middle" class="sub">install</text>
-</svg>
-</div>
-
-The database provides the ordering, which is the property a consensus protocol would otherwise supply. The current version is the metadata version seen in the admin API.
-
-The in-memory state answers every routing and placement question: which node owns a stream, which objects exist, which transfers are in flight. Nodes read it from an immutable view, never from SQL directly, so reads cost nothing and a slow database only delays new commands.
+- **Ordering.** The database provides the ordering, which is the property a consensus protocol would otherwise supply. The current version is the metadata version seen in the admin API.
+- **What a node holds.** Every node keeps the node and shard rows in memory, which is all that routing needs, and reads topics, groups, and tokens through a cache.
+- **No node talks to another** to agree on state. The details are in [Metadata](/docs/design/metadata).
 
 ## Request routing
 
-Any node accepts any request. A request for a partition owned elsewhere gets a `307` redirect to its owner over HTTP, or `NOT_LEADER_OR_FOLLOWER` over Kafka. Fencing backs this up, so a stale view can cost a hop but never split a stream. The rules are in [Ownership and routing](/docs/design/ownership).
+Any node accepts any request, and a request for a partition served elsewhere gets a `307` redirect to its owner over HTTP, or `NOT_LEADER_OR_FOLLOWER` over Kafka. Fencing backs this up, so a stale view can cost a hop but never produce two writers, see [Ownership and routing](/docs/design/ownership#routing).
 
 ## Background work
 
-A few loops run outside the request path. Some run on every node, the rest only on the node holding the SQL [lease](/docs/design/leases). None of them is a special role: whichever node holds the lease does that work, and losing it moves the work elsewhere.
+A few loops run outside the request path, some on every node and the rest only on the node holding the SQL [lease](/docs/design/leases). None of them is a special role: whichever node holds the lease does that work, and losing it moves the work elsewhere.
 
 | Loop | Runs on | Does |
 | --- | --- | --- |
-| Catch-up | Every node | Installs rows other nodes committed and publishes views |
-| Heartbeat | Every node | Keeps the node live, and stops it once it is fenced |
-| Transfer watcher | Every node | Hands off or takes over streams in a [transfer](/docs/design/transfers) |
-| Deleted cleanup | Every node | Destroys owned streams whose topic was deleted |
-| Compaction check | Every node | Starts compaction for streams with too many objects |
-| Failover | Lease holder | Fences silent nodes and moves their streams, see [Failover](/docs/design/failover) |
-| Object expiry and cleaner | Lease holder | Reclaims abandoned uploads and deletes destroyed objects, see [Garbage collection](/docs/design/gc) |
+| Catch-up | Every node | Reads the rows other nodes committed, see [Metadata](/docs/design/metadata#catching-up) |
+| Heartbeat | Every node | Shows the node is alive, see [Failover](/docs/design/failover#liveness), and stops it once it is fenced, see [Nodes](/docs/design/nodes#stopping) |
+| Upload | Every node | Writes buffered records to data objects, see [Writes](/docs/design/writes#from-the-log-cache-to-data-objects) |
+| Compaction | Every node | Merges and rewrites the objects of the shards it serves, see [Garbage collection](/docs/design/gc#compaction) |
+| Balancer | Every node | Hands a shard to a node below its share, see [Transfers](/docs/design/transfers#balancing) |
+| Failover | Lease holder | Fences silent nodes, recovers their shards, and removes their rows, see [Failover](/docs/design/failover) |
+| Sweep | Lease holder | Deletes the files of dropped objects and of uploads that never committed, see [Garbage collection](/docs/design/gc#two-phase-deletion) |
 | TTL sweep | Lease holder | Deletes topics whose TTL lapsed |
 | Token expiry | Lease holder | Removes expired tokens |
 | Purge | Lease holder | Deletes old tombstones, see [Metadata](/docs/design/metadata#purge) |

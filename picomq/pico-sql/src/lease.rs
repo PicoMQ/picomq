@@ -6,24 +6,24 @@ use crate::error::SqlError;
 use crate::store::SqlStore;
 use crate::tables::{Dialect, kind_type};
 
-const ACQUIRE: &str = "UPDATE meta_lease SET holder = $1, epoch = epoch + 1, expires_at_ms = $2
+const ACQUIRE: &str = "UPDATE pico_lease SET holder = $1, epoch = epoch + 1, expires_at_ms = $2
      WHERE id = 0 AND (expires_at_ms < $3 OR holder = $1) RETURNING epoch";
 
-const RENEW: &str = "UPDATE meta_lease SET expires_at_ms = $1
+const RENEW: &str = "UPDATE pico_lease SET expires_at_ms = $1
      WHERE id = 0 AND holder = $2 AND epoch = $3 AND expires_at_ms >= $4";
 
 const RELEASE: &str =
-    "UPDATE meta_lease SET expires_at_ms = 0 WHERE id = 0 AND holder = $1 AND epoch = $2";
+    "UPDATE pico_lease SET expires_at_ms = 0 WHERE id = 0 AND holder = $1 AND epoch = $2";
 
 pub(crate) fn schema(dialect: Dialect) -> Vec<String> {
     let int = kind_type(dialect, Kind::Int);
 
     vec![
         format!(
-            "CREATE TABLE IF NOT EXISTS meta_lease (id INTEGER PRIMARY KEY, holder TEXT NOT NULL,
+            "CREATE TABLE IF NOT EXISTS pico_lease (id INTEGER PRIMARY KEY, holder TEXT NOT NULL,
                  epoch {int} NOT NULL, expires_at_ms {int} NOT NULL)"
         ),
-        "INSERT INTO meta_lease (id, holder, epoch, expires_at_ms) VALUES (0, '', 0, 0)
+        "INSERT INTO pico_lease (id, holder, epoch, expires_at_ms) VALUES (0, '', 0, 0)
              ON CONFLICT (id) DO NOTHING"
             .to_owned(),
     ]
@@ -46,6 +46,7 @@ async fn acquire(
                 Value::Int(now_ms + ttl_ms),
                 Value::Int(now_ms),
             ],
+            true,
         )
         .await?;
 

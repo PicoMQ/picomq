@@ -216,7 +216,7 @@ paths:
       parameters:
         - name: seq
           in: query
-          description: Start position, a number or `now`. Defaults to 0.
+          description: Start position, a number or `now`. Defaults to the first record still kept.
           schema: { type: string }
         - name: count
           in: query
@@ -268,6 +268,11 @@ paths:
           description: Long poll timed out with no new records.
         "304":
           description: Nothing new since the ETag in If-None-Match.
+        "410":
+          description: A numeric `seq` below the first record still kept.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
         "401":
           $ref: "#/components/responses/Unauthenticated"
         "403":
@@ -609,7 +614,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Readiness" }
         "503":
-          description: Not ready, with the same body. A fenced node is never ready.
+          description: Not ready, with the same body. A fenced node is never ready, and a joining one is.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Readiness" }
@@ -636,7 +641,7 @@ paths:
       operationId: getCluster
       responses:
         "200":
-          description: Identity, counts, metadata version, lease holder, pending transfers.
+          description: Identity, counts, metadata version, lease holder.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Cluster" }
@@ -661,19 +666,19 @@ paths:
           $ref: "#/components/responses/AdminUnauthenticated"
         "403":
           $ref: "#/components/responses/AdminForbidden"
-  /admin/transfers:
+  /admin/shards:
     servers: [{ url: "http://127.0.0.1:9090" }]
     get:
       tags: [admin-cluster]
-      summary: List pending transfers
+      summary: List shards
       description: Needs cluster_read.
-      operationId: listTransfers
+      operationId: listShards
       parameters:
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Cursor"
       responses:
         "200":
-          description: A page of pending transfers.
+          description: A page of shards by id, each with the node that holds it.
           content:
             application/json:
               schema:
@@ -682,7 +687,7 @@ paths:
                 properties:
                   items:
                     type: array
-                    items: { $ref: "#/components/schemas/Transfer" }
+                    items: { $ref: "#/components/schemas/Shard" }
                   next: { $ref: "#/components/schemas/Next" }
         "400":
           $ref: "#/components/responses/BadPage"
@@ -690,10 +695,12 @@ paths:
           $ref: "#/components/responses/AdminUnauthenticated"
         "403":
           $ref: "#/components/responses/AdminForbidden"
+  /admin/transfers:
+    servers: [{ url: "http://127.0.0.1:9090" }]
     post:
       tags: [admin-cluster]
-      summary: Transfer a partition to another node
-      description: Needs transfer_stream.
+      summary: Move a partition's shard to another node
+      description: Needs transfer_stream. The whole shard moves, with every stream in it.
       operationId: createTransfer
       requestBody:
         required: true
@@ -705,10 +712,10 @@ paths:
               properties:
                 topic: { type: string }
                 partition: { type: integer, minimum: 0, description: Required for topics with several partitions. }
-                toNode: { type: integer }
+                toNode: { type: integer, description: An active node with slots. }
       responses:
-        "202":
-          description: Transfer recorded. Completion is asynchronous.
+        "200":
+          description: The shard's row names the target, which serves it from its next request.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/Transfer" }
@@ -720,8 +727,13 @@ paths:
           $ref: "#/components/responses/AdminForbidden"
         "404":
           $ref: "#/components/responses/AdminNotFound"
-        "409":
-          description: The partition is not open, or a conflicting transfer is pending.
+        "500":
+          description: The shard's last upload failed.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MessageError" }
+        "503":
+          description: The shard left this node meanwhile. Retry.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/MessageError" }
@@ -733,10 +745,10 @@ paths:
       description: Needs node_read.
       operationId: listNodes
       parameters:
-        - name: fenced
+        - name: membership
           in: query
-          description: Only fenced nodes, or only live ones.
-          schema: { type: boolean }
+          description: Only nodes with this membership.
+          schema: { type: string, enum: [joining, active, fenced] }
         - $ref: "#/components/parameters/Limit"
         - $ref: "#/components/parameters/Cursor"
       responses:
@@ -781,7 +793,7 @@ paths:
           $ref: "#/components/responses/AdminNotFound"
     post:
       tags: [admin-cluster]
-      summary: Update a node's placement slots
+      summary: Update a node's slots
       description: Needs update_node_slots.
       operationId: updateNode
       requestBody:
@@ -1718,10 +1730,13 @@ components:
       properties:
         ready: { type: boolean }
         serving: { type: boolean }
-        registered: { type: boolean }
-        fenced: { type: boolean }
+        membership: { $ref: "#/components/schemas/Membership" }
         version: { type: integer }
         nodeId: { type: integer }
+    Membership:
+      type: [string, "null"]
+      enum: [joining, active, fenced, null]
+      description: Where the node stands in the cluster. Null when it has no row at its epoch.
     Cluster:
       type: object
       properties:
@@ -1729,16 +1744,14 @@ components:
         nodeId: { type: integer }
         nodeEpoch: { type: integer }
         advertisedAddress: { type: string }
-        registered: { type: boolean }
-        fenced: { type: boolean }
+        membership: { $ref: "#/components/schemas/Membership" }
         version: { type: integer }
-        streamCount: { type: integer }
+        shardCount: { type: integer }
         objectCount: { type: integer }
-        streamSetObjectCount: { type: integer }
-        streamObjectCount: { type: integer }
+        storedBytes: { type: integer }
         preparedObjectCount: { type: integer }
-        kvEntryCount: { type: integer }
-        kvBytes: { type: integer }
+        topicCount: { type: integer }
+        tokenCount: { type: integer }
         gc:
           type: object
           description: Destroyed-object cleanup backlog.
@@ -1749,7 +1762,6 @@ components:
         leaseHolder:
           type: [boolean, "null"]
           description: Whether this node holds the maintenance lease. Null when unknown.
-        pendingTransferCount: { type: integer }
     Overview:
       type: object
       properties:
@@ -1775,14 +1787,20 @@ components:
       type: object
       properties:
         log:
-          type: [object, "null"]
-          description: The partition, or the group, being moved.
+          type: object
+          description: The partition that was asked to move.
           properties:
             topic: { type: string }
             partition: { type: integer }
-            group: { type: string }
+        shard: { type: integer, description: The shard that moved, with every stream in it. }
         fromNode: { type: integer }
         toNode: { type: integer }
+    Shard:
+      type: object
+      properties:
+        shard: { type: integer }
+        nodeId: { type: [integer, "null"], description: The node that holds the shard. Null for a free one. }
+        epoch: { type: integer }
     Node:
       type: object
       properties:
@@ -1790,10 +1808,9 @@ components:
         nodeEpoch: { type: integer }
         advertisedAddress: { type: [string, "null"] }
         slots: { type: integer }
-        openingCount: { type: integer }
-        placedCount: { type: integer }
+        shardCount: { type: integer }
         local: { type: boolean }
-        fenced: { type: boolean }
+        membership: { type: string, enum: [joining, active, fenced] }
     Topic:
       type: object
       properties:
@@ -1835,14 +1852,9 @@ components:
       properties:
         index: { type: integer }
         streamId: { type: [integer, "null"] }
-        ownerNodeId: { type: [integer, "null"] }
-        epoch: { type: [integer, "null"] }
-        state: { type: [string, "null"], enum: [opened, closed, null] }
-        pendingTransfer:
-          type: [object, "null"]
-          properties:
-            fromNode: { type: integer }
-            toNode: { type: integer }
+        shard: { type: [integer, "null"], description: The shard the partition's stream is in. }
+        ownerNodeId: { type: [integer, "null"], description: The node that owns the shard. Null while it has no owner. }
+        epoch: { type: [integer, "null"], description: The shard's epoch. }
         startOffset: { type: [integer, "null"] }
         nextOffset: { type: [integer, "null"] }
         current: { type: boolean, description: False when the owner could not be asked and the offsets are missing. }

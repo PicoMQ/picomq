@@ -1,67 +1,95 @@
 # Transfers
 
-A transfer moves ownership of a stream from one node to another. No record data moves, everything durable is already in the object store, so a transfer is a handoff of session state: close on the source, reopen on the target. It is the tool for rebalancing load and for moving chosen streams. Stopping a node does not need it: a clean shutdown hands off every stream at once, see [Failover](/docs/design/failover#clean-shutdown).
+A transfer hands a [shard](/docs/design/ownership#shards) from the node that serves it to another node. No record data moves, since everything durable is already in the object store.
 
-## Starting a transfer
-
-A transfer begins as a metadata command, proposed through the [admin API](/docs/operations/admin#cluster-and-nodes), the console, or the CLI. Apply validates it: the stream must be open on the source, the target must be a live node with slots, and the stream must not already be transferring. What lands in the state is a pending transfer record, the pair of source and target node ids keyed by stream id. Proposing the same transfer twice is a no-op, and proposing a conflicting one is rejected.
-
-The pending record changes routing immediately, as long as the target stays live. From this point new requests for the stream route to the target, where opens wait for the handoff to settle instead of failing.
+Stopping a node does not need a transfer: a clean stop frees every shard at once, see [Nodes](/docs/design/nodes#clean-stop).
 
 ## The handoff
 
-There is no node-to-node call anywhere in the process. Each node watches the published metadata view, and the pending record tells every participant what to do next.
+There is no node-to-node call. The source finishes its part and names the target in the shard's row, and the target finds everything it needs in SQL.
 
 <div class="pico-diagram">
-<svg viewBox="20 0 660 350" width="660" role="img" aria-label="The source sees the pending transfer, drains and closes the stream, and proposes completion. The log re-places the stream on the target, which pre-warms it at the next epoch.">
+<svg viewBox="0 0 690 232" width="690" role="img" aria-label="Node 1 stops taking appends for shard 8, uploads what it buffered, and commits the shard row with node 2 as the holder at the next epoch, after which node 2 reads the shard from SQL and serves it.">
   <defs>
     <marker id="arrt" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0.5 L7.5 4 L0 7.5 Z" class="arrow"/>
     </marker>
   </defs>
-  <rect x="40" y="20" width="140" height="44" class="box"/>
-  <text x="110" y="47" text-anchor="middle" class="label">source node</text>
-  <rect x="280" y="20" width="140" height="44" class="box"/>
-  <text x="350" y="47" text-anchor="middle" class="label">metadata</text>
-  <rect x="520" y="20" width="140" height="44" class="box"/>
-  <text x="590" y="47" text-anchor="middle" class="label">target node</text>
-  <path d="M110 64 L110 310" class="edge-soft"/>
-  <path d="M350 64 L350 310" class="edge-soft"/>
-  <path d="M590 64 L590 310" class="edge-soft"/>
-  <rect x="280" y="88" width="140" height="36" class="box-accent"/>
-  <text x="350" y="110" text-anchor="middle" class="sub">transfer recorded</text>
-  <path d="M118 158 L342 158" class="edge" marker-end="url(#arrt)"/>
-  <text x="230" y="148" text-anchor="middle" class="sub">drain, close at epoch e</text>
-  <path d="M118 204 L342 204" class="edge" marker-end="url(#arrt)"/>
-  <text x="230" y="194" text-anchor="middle" class="sub">complete transfer at e</text>
-  <rect x="280" y="224" width="140" height="36" class="box-accent"/>
-  <text x="350" y="246" text-anchor="middle" class="sub">re-placed on target</text>
-  <path d="M358 290 L582 290" class="edge" marker-end="url(#arrt)"/>
-  <text x="470" y="280" text-anchor="middle" class="sub">view update, open at e + 1</text>
-  <text x="350" y="334" text-anchor="middle" class="sub">requests arriving during the transfer route to the target and wait</text>
+  <text x="20" y="22" class="sub">node 1, the source</text>
+  <rect x="20" y="34" width="170" height="52" class="box"/>
+  <text x="105" y="57" text-anchor="middle" class="label">stop appends</text>
+  <text x="105" y="74" text-anchor="middle" class="sub">shard 8 stops serving</text>
+  <rect x="230" y="34" width="150" height="52" class="box"/>
+  <text x="305" y="57" text-anchor="middle" class="label">upload</text>
+  <text x="305" y="74" text-anchor="middle" class="sub">what is buffered</text>
+  <rect x="420" y="34" width="250" height="52" class="box-accent"/>
+  <text x="545" y="57" text-anchor="middle" class="label">commit</text>
+  <text x="545" y="74" text-anchor="middle" class="sub">shard 8: node 2, next epoch</text>
+  <text x="420" y="138" class="sub">node 2, the target</text>
+  <rect x="420" y="150" width="250" height="52" class="box"/>
+  <text x="545" y="173" text-anchor="middle" class="label">serves shard 8</text>
+  <text x="545" y="190" text-anchor="middle" class="sub">reads its objects and trims from SQL</text>
+  <rect x="20" y="150" width="360" height="52" class="box"/>
+  <text x="200" y="173" text-anchor="middle" class="label">requests meanwhile</text>
+  <text x="200" y="190" text-anchor="middle" class="sub">routed again, then redirected to node 2</text>
+  <path d="M190 60 L222 60" class="edge" marker-end="url(#arrt)"/>
+  <path d="M380 60 L412 60" class="edge" marker-end="url(#arrt)"/>
+  <path d="M620 86 L620 142" class="edge" marker-end="url(#arrt)"/>
+  <path d="M105 86 L105 142" class="edge-soft" marker-end="url(#arrt)"/>
 </svg>
 </div>
 
-The source sees the pending record in its view, stops accepting new appends for the stream, flushes what is buffered, and closes it, recording the epoch it closed at. It then proposes the completion command with that epoch. Apply accepts the completion only if the stream is closed at exactly that epoch, then re-points the stream at the target and removes the pending record in one atomic step.
+1. The source stops starting requests on the shard, so nothing new is buffered.
+2. It uploads what the shard still has in memory as data objects.
+3. It commits the shard's row with the target as holder, which raises the epoch.
+4. The target serves the shard on the next request for it. It reads the shard's objects and trims from `pico_objects` and `pico_trims`, and nothing from the source.
 
-The target sees the pending record disappear and the stream now placed on it, and opens the stream immediately at the next epoch. This pre-warm means the first client request after the transfer finds the stream already open instead of paying the open cost.
+Every stream in the shard moves with it. Offsets do not change.
 
-## During the transfer
+## Balancing
 
-Requests that arrive mid-handoff route to the target. An open attempt on the target parks and polls until the transfer settles, up to `10` seconds, so clients see added latency rather than errors. A request that reaches any other node while the transfer is pending is rejected as transferring, HTTP `503` or Kafka `NOT_LEADER_OR_FOLLOWER`, and the client retries against the target.
+Every node runs the balancer once a second. It keeps each active node at its share of the shards, which is in proportion to its slots.
 
-The unavailability window is the source's drain plus two metadata round trips, typically well under a second for a quiet stream and bounded by the buffered data for a busy one.
-
-## Crashes
-
-Every step is idempotent and driven by state that survives crashes, so the process resumes wherever it stopped.
-
-| Crash | Recovery |
+| Step | Rule |
 | --- | --- |
-| Source, before completing | If it restarts, its WAL recovery closes the stream and its watcher completes the transfer. If it stays down, [failover](/docs/design/failover) recovers its WAL and completes the transfer itself |
-| Source, after proposing completion | The completion either landed or it did not. The retry settles it, and the epoch check makes a duplicate harmless |
-| Target, before completion | Routing ignores a transfer to a fenced node. The completion still re-points the stream, and failover then places it on a live node |
+| Who acts | The active node furthest above its share, and only that node. A joining or fenced node is left out |
+| What it moves | One of its shards, to the active node furthest below its share |
+| When it stops | When no move would bring the two nodes closer to their shares |
+| A move that fails | The shard is skipped until another move succeeds or none is left, then tried again |
 
-The watcher loop on every node retries once per second.
+| Event | Effect |
+| --- | --- |
+| A node [joins](/docs/design/nodes#joining) | It is handed one shard a second until it has its share |
+| A node's slots are set to `0` | Every shard is moved off it |
+| A node's slots change | Shards move until the shares match again |
 
-The epoch requirement ties each completion to one specific close. A completion left over from an earlier attempt is rejected once the stream has moved on, so retries are always safe and a stale completion cannot undo later state.
+## Moving a partition
+
+A partition can be moved to a chosen node through the [admin API](/docs/operations/admin#cluster-and-nodes), the console, or the CLI.
+
+- **The whole shard moves.** The move hands the partition's shard to the target, with every stream in it.
+- **The target** has to be an active node with slots.
+- **The answer** comes once the move is done, with the shard and the two nodes.
+- **The move stays.** When it leaves the target above its share, the balancer evens the count with one of the target's own shards, not the one that was moved.
+- **Lasting changes.** Slots are the way to shift load for good, since they set each node's share.
+
+## During a transfer
+
+The shard is unavailable for one upload and one commit. A request that cannot be served meanwhile gets the transferring error, which is retryable: HTTP `503`, or Kafka `NOT_LEADER_OR_FOLLOWER`.
+
+| A request for a stream in the shard | Gets |
+| --- | --- |
+| On the source, after step 1 | Routed again. It is redirected to the target once the row names it, and refused as transferring until then |
+| On any other node, before the commit | A redirect to the source |
+| On any node, after the commit | A redirect to the target, or service there |
+
+## Failures
+
+The epoch ties each step to one holder. A commit from a node that no longer holds the shard is refused, so a late or repeated step changes nothing.
+
+| Failure | Result |
+| --- | --- |
+| The upload fails | The source serves the shard again at the same epoch, and the transfer is reported as failed |
+| The source dies before the commit | The shard is still its own, and [failover](/docs/design/failover) recovers it |
+| The commit lands and the answer is lost | The source sees the row name the target and drops the shard |
+| The target dies after the commit | The shard is the target's, and failover frees it. Nothing was written there yet |

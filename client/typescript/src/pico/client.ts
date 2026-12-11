@@ -797,7 +797,7 @@ function kind(status: number, code: string, closed: boolean): ErrorKind {
     case 409:
       return closed || code === 'closed' ? 'closed' : 'conflict'
     case 410:
-      return 'offset_gone'
+      return 'offset_out_of_range'
     case 412:
       return 'conflict'
     default:

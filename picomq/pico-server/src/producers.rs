@@ -1,27 +1,22 @@
 use std::collections::BTreeMap;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use picomq_core::producer::{
     self, NumericDecision, ProducerDecision, SEQ_SPACE, Span, Window, next_seq, validate_numeric,
 };
-use picomq_core::record::{self, NumericProducer};
+use picomq_core::record::{self, ControlRecord, NumericProducer};
+use picomq_metadata::ProducersRow;
 use s3stream::{FetchContext, Stream};
+use serde_json::{Value as Json, json};
 
-use crate::codec::{
-    expect_end, expect_version, get_i16, get_i32, get_i64, get_opt_u64, get_str, get_u8, get_u32,
-    get_u64, put_opt_u64, put_str,
-};
 use crate::error::{ErrorKind, ServiceError};
-use crate::service::live_start_offset;
 use crate::types::Producer;
 
-const CHECKPOINT_VERSION: u8 = 1;
-const SESSION_VERSION: u8 = 1;
-const STREAM_SEQ_VERSION: u8 = 1;
-const REPLAY_BYTES: usize = 8 * 1024 * 1024;
+const READ_BYTES: usize = 8 * 1024 * 1024;
 
-/// Checkpoint cadence in offsets. Replay from the last checkpoint covers the
-/// rest, so a lost checkpoint only costs replay time.
+/// Checkpoint cadence in offsets. An append that crosses a multiple of it
+/// carries a checkpoint, so the state of a log is read from at most this
+/// many offsets below its end.
 pub const CHECKPOINT_INTERVAL: u64 = 4096;
 
 /// Idle expiry, matching Kafka's `producer.id.expiration.ms` default.
@@ -31,21 +26,11 @@ pub const MAX_TRACKED: usize = 1024;
 
 pub const ID_BLOCK: u32 = 256;
 
-pub fn checkpoint_key(stream_id: u64) -> String {
-    format!("producers/{stream_id}")
-}
+const TRACKED_BYTES: usize = 128;
 
-pub fn stream_seq_key(stream_id: u64) -> String {
-    format!("stream_seq/{stream_id}")
-}
-
-pub fn session_prefix(stream_id: u64) -> String {
-    format!("producer/{stream_id}/")
-}
-
-pub fn session_key(stream_id: u64, producer_id: &str) -> String {
-    format!("{}{}", session_prefix(stream_id), hex::encode(producer_id))
-}
+const SESSION: i16 = 1000;
+const STREAM_SEQ: i16 = 1001;
+const CHECKPOINT: i16 = 1002;
 
 #[derive(Debug, Default)]
 pub struct IdLease {
@@ -75,26 +60,6 @@ impl IdLease {
 pub struct Session {
     pub epoch: u64,
     pub id: i64,
-}
-
-pub fn encode_session(session: Session) -> Bytes {
-    let mut buf = BytesMut::with_capacity(17);
-    buf.put_u8(SESSION_VERSION);
-    buf.put_u64(session.epoch);
-    buf.put_i64(session.id);
-    buf.freeze()
-}
-
-pub fn decode_session(value: &[u8]) -> Result<Session, ServiceError> {
-    let mut buf = value;
-    expect_version(&mut buf, SESSION_VERSION, "producer session")?;
-    let session = Session {
-        epoch: get_u64(&mut buf)?,
-        id: get_i64(&mut buf)?,
-    };
-    expect_end(buf, "producer session")?;
-
-    Ok(session)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -136,131 +101,270 @@ pub(crate) enum Admission {
     Duplicate { base_offset: u64 },
 }
 
-/// Values accepted in order, each with the offset its append started at.
-/// A value is durable once its append is, so a crash or a failed write can
-/// only ever lose a suffix of the pending values.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Ledger<T> {
-    durable: Option<T>,
-    pending: Vec<(T, u64)>,
+#[derive(Debug, Clone, PartialEq)]
+pub enum Control {
+    /// Every append of an HTTP producer carries its session and sequence,
+    /// so any one of them that is still in the log restores it, as a Kafka
+    /// batch does for its producer.
+    Session {
+        producer: String,
+        session: Session,
+        seq: u64,
+    },
+    StreamSeq(String),
+    /// The whole state before the batches of its append. Nothing before
+    /// it has to be read.
+    Checkpoint {
+        sessions: BTreeMap<String, Session>,
+        tracked: BTreeMap<i64, Tracked>,
+        stream_seq: Option<String>,
+    },
 }
 
-impl<T: Clone + Ord> Ledger<T> {
-    fn last(&self) -> Option<&T> {
-        self.pending
-            .last()
-            .map(|(value, _)| value)
-            .or(self.durable.as_ref())
-    }
+impl Control {
+    pub fn record(&self) -> ControlRecord {
+        let (record_type, value) = match self {
+            Control::Session {
+                producer,
+                session,
+                seq,
+            } => (
+                SESSION,
+                json!({ "producer": producer, "epoch": session.epoch, "id": session.id, "seq": seq }),
+            ),
+            Control::StreamSeq(seq) => (STREAM_SEQ, json!({ "seq": seq })),
+            Control::Checkpoint {
+                sessions,
+                tracked,
+                stream_seq,
+            } => (
+                CHECKPOINT,
+                json!({
+                    "sessions": sessions
+                        .iter()
+                        .map(|(producer, session)| json!([producer, session.epoch, session.id]))
+                        .collect::<Vec<_>>(),
+                    "producers": tracked_to_json(tracked),
+                    "stream_seq": stream_seq,
+                }),
+            ),
+        };
 
-    fn accept(&mut self, value: T, landed: Option<u64>) {
-        match landed {
-            Some(base_offset) => self.pending.push((value, base_offset)),
-            None => self.durable = Some(value),
+        ControlRecord {
+            record_type,
+            value: Bytes::from(value.to_string()),
         }
     }
 
-    fn confirm(&mut self, durable_end: u64) {
-        let durable = self
-            .pending
-            .iter()
-            .take_while(|(_, base_offset)| *base_offset < durable_end)
-            .count();
-        if let Some((value, _)) = self.pending.drain(..durable).last() {
-            self.durable = Some(value);
-        }
-    }
+    pub fn parse(record: &ControlRecord) -> Result<Option<Self>, ServiceError> {
+        let corrupt = || corrupt("control");
+        let value = || serde_json::from_slice::<Json>(&record.value).map_err(|_| corrupt());
 
-    fn settle(&mut self, durable_end: u64) {
-        self.pending
-            .retain(|(_, base_offset)| *base_offset < durable_end);
-        self.confirm(durable_end);
-    }
-
-    fn raise(&mut self, floor: T) {
-        if self.durable.as_ref() < Some(&floor) {
-            self.durable = Some(floor);
+        match record.record_type {
+            SESSION => {
+                let value = value()?;
+                Ok(Some(Control::Session {
+                    producer: value["producer"].as_str().ok_or_else(corrupt)?.to_owned(),
+                    session: Session {
+                        epoch: value["epoch"].as_u64().ok_or_else(corrupt)?,
+                        id: value["id"].as_i64().ok_or_else(corrupt)?,
+                    },
+                    seq: value["seq"].as_u64().ok_or_else(corrupt)?,
+                }))
+            }
+            STREAM_SEQ => {
+                let value = value()?;
+                let seq = value["seq"].as_str().ok_or_else(corrupt)?;
+                Ok(Some(Control::StreamSeq(seq.to_owned())))
+            }
+            CHECKPOINT => {
+                let value = value()?;
+                let mut sessions = BTreeMap::new();
+                for entry in value["sessions"].as_array().ok_or_else(corrupt)? {
+                    sessions.insert(
+                        entry[0].as_str().ok_or_else(corrupt)?.to_owned(),
+                        Session {
+                            epoch: entry[1].as_u64().ok_or_else(corrupt)?,
+                            id: entry[2].as_i64().ok_or_else(corrupt)?,
+                        },
+                    );
+                }
+                Ok(Some(Control::Checkpoint {
+                    sessions,
+                    tracked: tracked_from_json(&value["producers"])?,
+                    stream_seq: value["stream_seq"].as_str().map(str::to_owned),
+                }))
+            }
+            _ => Ok(None),
         }
-        let floor = self.durable.clone();
-        self.pending
-            .retain(|(value, _)| Some(value) > floor.as_ref());
     }
 }
 
-/// The DS `Stream-Seq` of one stream, with the row bytes this owner last
-/// wrote or loaded for its compare and set.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct StreamSeq {
-    ledger: Ledger<String>,
-    written: Option<Bytes>,
+/// Whether the state has taken in what the log held before this node
+/// served it at this epoch.
+///
+/// | state    | `read`   |
+/// |----------|----------|
+/// | `Unread` | `Read`   |
+/// | `Read`   | `Read`   |
+///
+/// A log is `Unread` from the first request until one needs the state: a
+/// request with a producer or a stream sequence, or an append that crosses
+/// a checkpoint. Appends without those change nothing in the state, so
+/// what was appended in between does not have to be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum History {
+    Unread { end: u64 },
+    Read,
 }
 
-/// The idempotent producers of one stream, as its owner at one epoch knows
-/// them. Kafka producers and HTTP sessions alike are rebuilt from the batches
-/// in the log past `covered`. Only the stream sequence lives nowhere but its
-/// row.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Producers {
-    epoch: u64,
-    covered: u64,
+    history: History,
     tracked: BTreeMap<i64, Tracked>,
     sessions: BTreeMap<String, Session>,
-    stream_seq: Option<StreamSeq>,
+    stream_seq: Option<String>,
 }
 
 impl Producers {
-    pub fn load(
-        stream: &dyn Stream,
-        checkpoint: Option<Bytes>,
-        sessions: Vec<(String, Bytes)>,
-        stream_seq: Option<Bytes>,
-    ) -> Result<Self, ServiceError> {
-        let epoch = stream.stream_epoch();
-        let durable_end = stream.confirm_offset();
-        let prefix = session_prefix(stream.stream_id());
-        let mut loaded = Self {
-            epoch,
-            covered: live_start_offset(stream),
+    pub fn unread(end: u64) -> Self {
+        Self {
+            history: History::Unread { end },
             tracked: BTreeMap::new(),
             sessions: BTreeMap::new(),
             stream_seq: None,
+        }
+    }
+
+    pub fn bytes(&self) -> usize {
+        let sessions: usize = self
+            .sessions
+            .keys()
+            .map(|producer| producer.len() + 16)
+            .sum();
+        let stream_seq = self.stream_seq.as_ref().map_or(0, String::len);
+
+        self.tracked.len() * TRACKED_BYTES + sessions + stream_seq
+    }
+
+    pub fn unread_end(&self) -> Option<u64> {
+        match self.history {
+            History::Unread { end } => Some(end),
+            History::Read => None,
+        }
+    }
+
+    /// Takes in what the log held before this node served it, from the
+    /// append that crossed the last checkpoint boundary. A log trimmed past
+    /// that append has its state in `stored`, which covers the records
+    /// below its `end` and counts only while the log starts at or below
+    /// that: past it, records the row never saw are gone too. Does nothing
+    /// once read.
+    pub async fn read(
+        &mut self,
+        stream: &dyn Stream,
+        stored: Option<ProducersRow>,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        let History::Unread { end } = self.history else {
+            return Ok(());
         };
-
-        for (key, value) in sessions {
-            let producer_id = hex::decode(&key[prefix.len()..])
-                .ok()
-                .and_then(|id| String::from_utf8(id).ok())
-                .ok_or_else(|| corrupt("producer session key"))?;
-            loaded.sessions.insert(producer_id, decode_session(&value)?);
+        let start = stream.start_offset().await?;
+        let mut cursor = crossing(end).max(start);
+        if let Some(stored) = stored.filter(|stored| stored.end >= start) {
+            let record = ControlRecord {
+                record_type: CHECKPOINT,
+                value: Bytes::from(stored.checkpoint),
+            };
+            if let Some(control) = Control::parse(&record)? {
+                self.apply(control, now_ms);
+            }
+            cursor = cursor.max(stored.end);
         }
-        if let Some(bytes) = checkpoint {
-            let (covered, tracked) = decode_checkpoint(&bytes)?;
-            if covered <= durable_end {
-                loaded.covered = covered.max(loaded.covered);
-                loaded.tracked = tracked;
+
+        while cursor < end {
+            let fetch = stream
+                .fetch(FetchContext::default(), cursor, end, READ_BYTES)
+                .await?;
+            if fetch.records.is_empty() {
+                break;
+            }
+            for batch in fetch.records {
+                self.fold(&batch.payload, now_ms)?;
+                cursor = cursor.max(batch.last_offset);
             }
         }
-        if let Some(bytes) = stream_seq {
-            let (row_epoch, mut ledger) = decode_stream_seq(&bytes)?;
-            if row_epoch > epoch {
-                return Err(moved(stream.stream_id(), row_epoch));
+        self.history = History::Read;
+        Ok(())
+    }
+
+    fn fold(&mut self, payload: &Bytes, now_ms: i64) -> Result<(), ServiceError> {
+        let Ok((controls, batches)) = record::split_controls(payload) else {
+            return Ok(());
+        };
+        for record in &controls {
+            if let Some(control) = Control::parse(record)? {
+                self.apply(control, now_ms);
             }
-            ledger.settle(durable_end);
-            loaded.stream_seq = Some(StreamSeq {
-                ledger,
-                written: Some(bytes),
-            });
         }
+        let Ok(headers) = record::batch_headers(&batches) else {
+            return Ok(());
+        };
+        for header in headers {
+            let Some(producer) = header.producer else {
+                continue;
+            };
+            if matches!(self.tracked.get(&producer.id), Some(Tracked::Http(_))) {
+                continue;
+            }
 
-        Ok(loaded)
+            let last_seq = next_seq(producer.first_seq, header.record_count.saturating_sub(1));
+            self.record_numeric(Some((producer, last_seq)), header.base_offset, now_ms);
+        }
+        Ok(())
     }
 
-    pub fn epoch(&self) -> u64 {
-        self.epoch
+    pub fn apply(&mut self, control: Control, now_ms: i64) {
+        match control {
+            Control::Session {
+                producer,
+                session,
+                seq,
+            } => {
+                self.establish(producer, session, now_ms);
+                self.record_http(session, seq, now_ms);
+            }
+            Control::StreamSeq(seq) => self.stream_seq = Some(seq),
+            Control::Checkpoint {
+                sessions,
+                tracked,
+                stream_seq,
+            } => {
+                self.sessions = sessions;
+                self.tracked = tracked;
+                self.stream_seq = stream_seq;
+            }
+        }
     }
 
-    pub fn covered(&self) -> u64 {
-        self.covered
+    pub fn checkpoint(&self) -> Option<Control> {
+        let empty =
+            self.tracked.is_empty() && self.sessions.is_empty() && self.stream_seq.is_none();
+        if empty {
+            return None;
+        }
+        Some(Control::Checkpoint {
+            sessions: self.sessions.clone(),
+            tracked: self.tracked.clone(),
+            stream_seq: self.stream_seq.clone(),
+        })
+    }
+
+    pub fn row(&self, end: u64) -> Option<ProducersRow> {
+        self.checkpoint().map(|checkpoint| ProducersRow {
+            end,
+            checkpoint: checkpoint.record().value.to_vec(),
+        })
     }
 
     pub fn session(&self, producer_id: &str) -> Option<Session> {
@@ -282,8 +386,11 @@ impl Producers {
         )
     }
 
-    /// A producer's new epoch. The previous epoch's id is forgotten with it.
-    pub fn establish(&mut self, producer_id: String, session: Session, now_ms: i64) {
+    fn establish(&mut self, producer_id: String, session: Session, now_ms: i64) {
+        if self.sessions.get(&producer_id) == Some(&session) {
+            return;
+        }
+
         if let Some(previous) = self.sessions.insert(producer_id, session) {
             self.tracked.remove(&previous.id);
         }
@@ -304,72 +411,6 @@ impl Producers {
                 last_touched_ms: now_ms,
             }),
         );
-    }
-
-    /// Whether state is behind the log: at load, for any known producer or
-    /// session, and at append time for a Kafka producer's first batch.
-    pub fn replay_needed(&self, producer: Option<NumericProducer>, durable_end: u64) -> bool {
-        (producer.is_some() || !self.tracked.is_empty() || !self.sessions.is_empty())
-            && self.covered < durable_end
-    }
-
-    pub async fn replay(&mut self, stream: &dyn Stream, now_ms: i64) -> Result<(), ServiceError> {
-        let durable_end = stream.confirm_offset();
-        let mut cursor = self.covered.max(live_start_offset(stream));
-
-        while cursor < durable_end {
-            let fetch = stream
-                .fetch(FetchContext::default(), cursor, durable_end, REPLAY_BYTES)
-                .await?;
-            if fetch.records.is_empty() {
-                break;
-            }
-            for batch in fetch.records {
-                self.fold(&batch.payload, now_ms);
-                cursor = cursor.max(batch.last_offset);
-            }
-        }
-
-        self.covered = durable_end;
-        Ok(())
-    }
-
-    fn fold(&mut self, payload: &[u8], now_ms: i64) {
-        let Ok(headers) = record::batch_headers(payload) else {
-            return;
-        };
-        for header in headers {
-            let Some(producer) = header.producer else {
-                continue;
-            };
-            match self.tracked.get_mut(&producer.id) {
-                Some(Tracked::Http(http)) => {
-                    http.last_seq = Some(match http.last_seq {
-                        Some(last) => last + 1,
-                        None => u64::from(producer.first_seq.cast_unsigned()),
-                    });
-                    http.last_touched_ms = now_ms;
-                }
-                _ if self
-                    .sessions
-                    .values()
-                    .any(|session| session.id == producer.id) =>
-                {
-                    self.tracked.insert(
-                        producer.id,
-                        Tracked::Http(Http {
-                            last_seq: Some(u64::from(producer.first_seq.cast_unsigned())),
-                            last_touched_ms: now_ms,
-                        }),
-                    );
-                }
-                _ => {
-                    let last_seq =
-                        next_seq(producer.first_seq, header.record_count.saturating_sub(1));
-                    self.record_numeric(Some((producer, last_seq)), header.base_offset, now_ms);
-                }
-            }
-        }
     }
 
     pub(crate) fn admit_numeric(
@@ -433,23 +474,9 @@ impl Producers {
         }
     }
 
-    /// A batch landed at `base_offset`. Replayed state stays complete only
-    /// while every batch is seen in order.
-    pub fn note_appended(&mut self, base_offset: u64, next_offset: u64) {
-        if self.covered == base_offset {
-            self.covered = next_offset;
-        }
-    }
-
-    pub fn checkpoint_due(&self, covered_before: u64) -> bool {
-        !self.tracked.is_empty()
-            && covered_before / CHECKPOINT_INTERVAL != self.covered / CHECKPOINT_INTERVAL
-    }
-
     /// Drops producers idle past [`EXPIRY_MS`], then the stalest beyond
-    /// [`MAX_TRACKED`]. Returns the HTTP producers whose sessions went with
-    /// them.
-    pub fn expire(&mut self, now_ms: i64) -> Vec<String> {
+    /// [`MAX_TRACKED`]. The sessions of HTTP producers go with them.
+    pub fn expire(&mut self, now_ms: i64) {
         self.tracked
             .retain(|_, tracked| now_ms - tracked.last_touched_ms() <= EXPIRY_MS);
         while self.tracked.len() > MAX_TRACKED {
@@ -462,111 +489,29 @@ impl Producers {
             self.tracked.remove(&stalest);
         }
 
-        let expired: Vec<String> = self
-            .sessions
-            .iter()
-            .filter(|(_, session)| !self.tracked.contains_key(&session.id))
-            .map(|(producer_id, _)| producer_id.clone())
-            .collect();
-        for producer_id in &expired {
-            self.sessions.remove(producer_id);
-        }
-        expired
+        let tracked = &self.tracked;
+        self.sessions
+            .retain(|_, session| tracked.contains_key(&session.id));
     }
 
     pub fn stream_seq_regressed(&self, seq: &str) -> bool {
-        self.stream_seq
-            .as_ref()
-            .and_then(|stream_seq| stream_seq.ledger.last())
-            .is_some_and(|last| seq <= last.as_str())
+        self.stream_seq.as_deref().is_some_and(|last| seq <= last)
     }
+}
 
-    pub fn accept_stream_seq(&mut self, seq: String, landed: Option<u64>) -> Bytes {
-        let stream_seq = self.stream_seq.get_or_insert_with(|| StreamSeq {
-            ledger: Ledger {
-                durable: None,
-                pending: Vec::new(),
-            },
-            written: None,
-        });
-        stream_seq.ledger.accept(seq, landed);
-        encode_stream_seq(self.epoch, &stream_seq.ledger)
-    }
+/// Whether an append over `[base_offset, next_offset)` crosses a checkpoint
+/// boundary. The state has to be read before such an append, so that the
+/// checkpoint after it is complete.
+pub fn crosses(base_offset: u64, next_offset: u64) -> bool {
+    base_offset / CHECKPOINT_INTERVAL != next_offset / CHECKPOINT_INTERVAL
+}
 
-    pub fn stream_seq_written(&self) -> Option<Bytes> {
-        self.stream_seq
-            .as_ref()
-            .and_then(|stream_seq| stream_seq.written.clone())
-    }
-
-    pub fn mark_stream_seq_written(&mut self, bytes: Bytes) {
-        if let Some(stream_seq) = &mut self.stream_seq {
-            stream_seq.written = Some(bytes);
-        }
-    }
-
-    /// Folds in a stream sequence row an earlier owner wrote after this one
-    /// loaded, and returns the row to write instead.
-    pub fn merge_stream_seq(
-        &mut self,
-        stream_id: u64,
-        stored: Bytes,
-        durable_end: u64,
-    ) -> Result<Bytes, ServiceError> {
-        let (row_epoch, mut theirs) = decode_stream_seq(&stored)?;
-        if row_epoch >= self.epoch {
-            return Err(moved(stream_id, row_epoch));
-        }
-        theirs.settle(durable_end);
-
-        let Some(stream_seq) = &mut self.stream_seq else {
-            return Err(corrupt("stream sequence"));
-        };
-        if let Some(floor) = theirs.last() {
-            stream_seq.ledger.raise(floor.clone());
-        }
-        stream_seq.written = Some(stored);
-
-        Ok(encode_stream_seq(self.epoch, &stream_seq.ledger))
-    }
-
-    pub fn confirm_stream_seq(&mut self, durable_end: u64) {
-        if let Some(stream_seq) = &mut self.stream_seq {
-            stream_seq.ledger.confirm(durable_end);
-        }
-    }
-
-    pub fn checkpoint(&self) -> Bytes {
-        let mut buf = BytesMut::new();
-        buf.put_u8(CHECKPOINT_VERSION);
-        buf.put_u64(self.covered);
-        buf.put_u32(u32::try_from(self.tracked.len()).expect("tracked producers fit in u32"));
-        for (id, tracked) in &self.tracked {
-            buf.put_i64(*id);
-            match tracked {
-                Tracked::Kafka(kafka) => {
-                    buf.put_u8(0);
-                    buf.put_i16(kafka.window.epoch);
-                    buf.put_i64(kafka.last_touched_ms);
-                    buf.put_u8(
-                        u8::try_from(kafka.window.spans.len())
-                            .expect("a window holds at most SPAN_WINDOW spans"),
-                    );
-                    for span in &kafka.window.spans {
-                        buf.put_i32(span.first_seq);
-                        buf.put_i32(span.last_seq);
-                        buf.put_u64(span.base_offset);
-                    }
-                }
-                Tracked::Http(http) => {
-                    buf.put_u8(1);
-                    buf.put_i64(http.last_touched_ms);
-                    put_opt_u64(&mut buf, http.last_seq);
-                }
-            }
-        }
-        buf.freeze()
-    }
+/// The offset the state of a log that ends at `end` is read from: the last
+/// one below the last checkpoint boundary, which the append that crossed
+/// it holds. A trim that leaves this offset in the log leaves the state
+/// readable from it.
+pub fn crossing(end: u64) -> u64 {
+    (end / CHECKPOINT_INTERVAL * CHECKPOINT_INTERVAL).saturating_sub(1)
 }
 
 /// The sequence an HTTP session's batch carries in the 31-bit header field.
@@ -574,83 +519,72 @@ pub fn header_seq(seq: u64) -> i32 {
     i32::try_from(seq % u64::from(SEQ_SPACE)).unwrap_or(i32::MAX)
 }
 
-fn decode_checkpoint(bytes: &[u8]) -> Result<(u64, BTreeMap<i64, Tracked>), ServiceError> {
-    let mut buf = bytes;
-    expect_version(&mut buf, CHECKPOINT_VERSION, "producers")?;
-    let covered = get_u64(&mut buf)?;
+fn tracked_to_json(tracked: &BTreeMap<i64, Tracked>) -> Json {
+    let entries: Vec<Json> = tracked
+        .iter()
+        .map(|(id, tracked)| match tracked {
+            Tracked::Kafka(kafka) => json!({
+                "id": id,
+                "kafka": {
+                    "epoch": kafka.window.epoch,
+                    "last_touched_ms": kafka.last_touched_ms,
+                    "spans": kafka.window.spans.iter().map(|span| {
+                        json!([span.first_seq, span.last_seq, span.base_offset])
+                    }).collect::<Vec<_>>(),
+                },
+            }),
+            Tracked::Http(http) => json!({
+                "id": id,
+                "http": {
+                    "last_seq": http.last_seq,
+                    "last_touched_ms": http.last_touched_ms,
+                },
+            }),
+        })
+        .collect();
+    Json::Array(entries)
+}
 
+fn tracked_from_json(value: &Json) -> Result<BTreeMap<i64, Tracked>, ServiceError> {
+    let corrupt = || corrupt("producers");
     let mut tracked = BTreeMap::new();
-    for _ in 0..get_u32(&mut buf)? {
-        let id = get_i64(&mut buf)?;
-        let entry = match get_u8(&mut buf)? {
-            0 => {
-                let epoch = get_i16(&mut buf)?;
-                let last_touched_ms = get_i64(&mut buf)?;
-                let span_count = usize::from(get_u8(&mut buf)?);
-                let mut spans = Vec::with_capacity(span_count.min(producer::SPAN_WINDOW));
-                for _ in 0..span_count {
-                    spans.push(Span {
-                        first_seq: get_i32(&mut buf)?,
-                        last_seq: get_i32(&mut buf)?,
-                        base_offset: get_u64(&mut buf)?,
-                    });
-                }
-                Tracked::Kafka(Kafka {
-                    window: Window { epoch, spans },
-                    last_touched_ms,
-                })
+
+    for entry in value.as_array().ok_or_else(corrupt)? {
+        let id = entry["id"].as_i64().ok_or_else(corrupt)?;
+        let state = if let Some(kafka) = entry.get("kafka") {
+            let mut spans = Vec::new();
+            for span in kafka["spans"].as_array().ok_or_else(corrupt)? {
+                spans.push(Span {
+                    first_seq: json_i32(&span[0]).ok_or_else(corrupt)?,
+                    last_seq: json_i32(&span[1]).ok_or_else(corrupt)?,
+                    base_offset: span[2].as_u64().ok_or_else(corrupt)?,
+                });
             }
-            1 => {
-                let last_touched_ms = get_i64(&mut buf)?;
-                Tracked::Http(Http {
-                    last_seq: get_opt_u64(&mut buf)?,
-                    last_touched_ms,
-                })
-            }
-            _ => return Err(corrupt("producers")),
+            Tracked::Kafka(Kafka {
+                window: Window {
+                    epoch: kafka["epoch"]
+                        .as_i64()
+                        .and_then(|epoch| i16::try_from(epoch).ok())
+                        .ok_or_else(corrupt)?,
+                    spans,
+                },
+                last_touched_ms: kafka["last_touched_ms"].as_i64().ok_or_else(corrupt)?,
+            })
+        } else {
+            let http = entry.get("http").ok_or_else(corrupt)?;
+            Tracked::Http(Http {
+                last_seq: http["last_seq"].as_u64(),
+                last_touched_ms: http["last_touched_ms"].as_i64().ok_or_else(corrupt)?,
+            })
         };
-        tracked.insert(id, entry);
+        tracked.insert(id, state);
     }
-    expect_end(buf, "producers")?;
 
-    Ok((covered, tracked))
+    Ok(tracked)
 }
 
-fn encode_stream_seq(epoch: u64, ledger: &Ledger<String>) -> Bytes {
-    let mut buf = BytesMut::new();
-    buf.put_u8(STREAM_SEQ_VERSION);
-    buf.put_u64(epoch);
-    match &ledger.durable {
-        Some(value) => {
-            buf.put_u8(1);
-            put_str(&mut buf, value);
-        }
-        None => buf.put_u8(0),
-    }
-    buf.put_u32(u32::try_from(ledger.pending.len()).expect("pending values fit in u32"));
-    for (value, base_offset) in &ledger.pending {
-        put_str(&mut buf, value);
-        buf.put_u64(*base_offset);
-    }
-    buf.freeze()
-}
-
-fn decode_stream_seq(bytes: &[u8]) -> Result<(u64, Ledger<String>), ServiceError> {
-    let mut buf = bytes;
-    expect_version(&mut buf, STREAM_SEQ_VERSION, "stream sequence")?;
-    let epoch = get_u64(&mut buf)?;
-    let durable = match get_u8(&mut buf)? {
-        0 => None,
-        _ => Some(get_str(&mut buf)?),
-    };
-    let mut pending = Vec::new();
-    for _ in 0..get_u32(&mut buf)? {
-        let value = get_str(&mut buf)?;
-        pending.push((value, get_u64(&mut buf)?));
-    }
-    expect_end(buf, "stream sequence")?;
-
-    Ok((epoch, Ledger { durable, pending }))
+fn json_i32(value: &Json) -> Option<i32> {
+    value.as_i64().and_then(|value| i32::try_from(value).ok())
 }
 
 fn corrupt(what: &str) -> ServiceError {
@@ -662,29 +596,15 @@ fn corrupt(what: &str) -> ServiceError {
     )
 }
 
-fn moved(stream_id: u64, epoch: u64) -> ServiceError {
-    ServiceError::with_message(
-        ErrorKind::Transferring,
-        None,
-        false,
-        format!("stream {stream_id} is owned at epoch {epoch}"),
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
     use picomq_core::record::{LogRecord, encode_batch};
 
     use super::*;
 
     fn producers() -> Producers {
-        Producers {
-            epoch: 3,
-            covered: 0,
-            tracked: BTreeMap::new(),
-            sessions: BTreeMap::new(),
-            stream_seq: None,
-        }
+        Producers::unread(0)
     }
 
     fn named(epoch: u64, seq: u64) -> Producer {
@@ -784,15 +704,14 @@ mod tests {
     }
 
     #[test]
-    fn replay_counts_http_batches_once_each_across_the_header_wrap() {
+    fn a_session_takes_its_sequence_from_its_control_past_what_a_header_holds() {
         let mut p = producers();
         let session = Session { epoch: 1, id: 9 };
-        p.establish("p".into(), session, 0);
-        p.record_http(session, u64::from(SEQ_SPACE) - 1, 0);
-        let wrapped = NumericProducer {
+        let past_the_header = u64::from(SEQ_SPACE) + 5;
+        let named_batch = NumericProducer {
             id: 9,
             epoch: 0,
-            first_seq: header_seq(u64::from(SEQ_SPACE)),
+            first_seq: header_seq(past_the_header),
         };
         let kafka = NumericProducer {
             id: 42,
@@ -800,45 +719,40 @@ mod tests {
             first_seq: 0,
         };
 
-        p.fold(&batch(0, wrapped, &["a", "b"]), 0);
-        p.fold(&batch(2, kafka, &["c", "d"]), 0);
+        p.fold(
+            &control(&Control::Session {
+                producer: "p".into(),
+                session,
+                seq: past_the_header,
+            }),
+            0,
+        )
+        .unwrap();
+        p.fold(&batch(0, named_batch, &["a", "b"]), 0).unwrap();
+        p.fold(&batch(2, kafka, &["c", "d"]), 0).unwrap();
 
         assert_eq!(
-            p.decide(&named(1, u64::from(SEQ_SPACE))),
+            p.decide(&named(1, past_the_header)),
             ProducerDecision::Duplicate {
-                last_seq: u64::from(SEQ_SPACE)
+                last_seq: past_the_header
             }
         );
         assert_eq!(
-            p.decide(&named(1, u64::from(SEQ_SPACE) + 1)),
+            p.decide(&named(1, past_the_header + 1)),
             ProducerDecision::Accepted {
                 epoch: 1,
-                seq: u64::from(SEQ_SPACE) + 1
+                seq: past_the_header + 1
             }
         );
         assert_eq!(p.tracked[&42], Tracked::Kafka(self::kafka(0, &[(0, 1, 2)])));
     }
 
-    #[test]
-    fn a_session_first_seen_in_replay_starts_from_the_header() {
-        let mut p = producers();
-        p.sessions.insert("p".into(), Session { epoch: 1, id: 9 });
-        let producer = NumericProducer {
-            id: 9,
-            epoch: 0,
-            first_seq: 3,
-        };
-
-        p.fold(&batch(7, producer, &["a"]), 0);
-
-        assert_eq!(
-            p.decide(&named(1, 3)),
-            ProducerDecision::Duplicate { last_seq: 3 }
-        );
+    fn control(control: &Control) -> Bytes {
+        record::encode_controls(&[control.record()])
     }
 
     #[test]
-    fn checkpoints_round_trip() {
+    fn controls_round_trip() {
         let mut p = producers();
         let session = Session { epoch: 3, id: 9 };
         p.establish("p".into(), session, 7);
@@ -855,81 +769,107 @@ mod tests {
             1,
             7,
         );
-        p.covered = 5;
+        p.apply(Control::StreamSeq("s1".into()), 0);
 
-        let (covered, tracked) = decode_checkpoint(&p.checkpoint()).unwrap();
-        assert_eq!(covered, 5);
-        assert_eq!(tracked, p.tracked);
-    }
-
-    #[test]
-    fn records_reject_truncation() {
-        let mut p = producers();
-        p.establish("p".into(), Session { epoch: 3, id: 9 }, 7);
-        let checkpoint = p.checkpoint();
-        for len in 0..checkpoint.len() {
-            assert!(decode_checkpoint(&checkpoint[..len]).is_err(), "{len}");
-        }
-
-        let session = encode_session(Session { epoch: 3, id: 9 });
-        for len in 0..session.len() {
-            assert!(decode_session(&session[..len]).is_err(), "{len}");
-        }
-
-        let row = p.accept_stream_seq("s".into(), Some(0));
-        for len in 0..row.len() {
-            assert!(decode_stream_seq(&row[..len]).is_err(), "{len}");
+        let controls = [
+            Control::Session {
+                producer: "p".into(),
+                session,
+                seq: 7,
+            },
+            Control::StreamSeq("s1".into()),
+            p.checkpoint().unwrap(),
+        ];
+        for control in controls {
+            assert_eq!(Control::parse(&control.record()).unwrap(), Some(control));
         }
     }
 
     #[test]
-    fn stream_seq_settles_to_what_became_durable() {
-        let mut p = producers();
-        p.accept_stream_seq("a".into(), Some(0));
-        p.accept_stream_seq("b".into(), Some(5));
-        let row = p.accept_stream_seq("c".into(), Some(9));
-
-        let (_, mut ledger) = decode_stream_seq(&row).unwrap();
-        ledger.settle(9);
-        assert_eq!(ledger.last(), Some(&"b".to_string()));
-        assert_eq!(ledger.durable, Some("b".to_string()));
-
-        let (_, mut nothing) = decode_stream_seq(&row).unwrap();
-        nothing.settle(0);
-        assert_eq!(nothing.last(), None);
+    fn a_log_with_no_state_has_no_checkpoint() {
+        assert_eq!(producers().checkpoint(), None);
     }
 
     #[test]
-    fn merging_a_stream_seq_row_from_an_older_epoch_keeps_the_newest() {
-        let mut p = producers();
-        p.accept_stream_seq("m".into(), Some(20));
-        let mut older = producers();
-        older.epoch = 2;
-        older.accept_stream_seq("z".into(), Some(10));
-        let theirs = older.accept_stream_seq("zz".into(), Some(30));
+    fn a_checkpoint_replaces_what_was_folded_before_it() {
+        let mut written = producers();
+        let session = Session { epoch: 1, id: 9 };
+        written.establish("p".into(), session, 0);
+        written.record_http(session, 4, 0);
+        written.apply(Control::StreamSeq("m".into()), 0);
+        let checkpoint = written.checkpoint().unwrap();
 
-        p.merge_stream_seq(1, theirs, 21).unwrap();
-        assert!(p.stream_seq_regressed("y"));
-        assert!(p.stream_seq_regressed("z"));
-        assert!(!p.stream_seq_regressed("zz"));
+        let stale = NumericProducer {
+            id: 77,
+            epoch: 0,
+            first_seq: 0,
+        };
+        let after = Control::Session {
+            producer: "p".into(),
+            session,
+            seq: 5,
+        };
+        let mut read = producers();
+        read.fold(&batch(0, stale, &["a"]), 0).unwrap();
+        read.fold(&control(&checkpoint), 0).unwrap();
+        read.fold(&control(&after), 0).unwrap();
 
-        let mut newer = producers();
-        newer.epoch = 4;
-        let row = newer.accept_stream_seq("a".into(), None);
+        assert!(!read.tracked.contains_key(&77));
         assert_eq!(
-            p.merge_stream_seq(1, row, 21).unwrap_err().kind,
-            ErrorKind::Transferring
+            read.decide(&named(1, 5)),
+            ProducerDecision::Duplicate { last_seq: 5 }
         );
+        assert!(read.stream_seq_regressed("m"));
+        assert!(!read.stream_seq_regressed("n"));
     }
 
     #[test]
-    fn covered_only_advances_in_order() {
-        let mut p = producers();
-        p.note_appended(0, 4);
-        p.note_appended(8, 12);
-        assert_eq!(p.covered(), 4);
-        p.note_appended(4, 8);
-        assert_eq!(p.covered(), 8);
+    fn a_session_and_a_stream_seq_are_read_from_their_controls() {
+        let session = Control::Session {
+            producer: "p".into(),
+            session: Session { epoch: 2, id: 9 },
+            seq: 0,
+        };
+        let mut read = producers();
+        read.fold(&control(&session), 0).unwrap();
+        read.fold(&control(&Control::StreamSeq("b".into())), 0)
+            .unwrap();
+
+        assert_eq!(
+            read.decide(&named(1, 0)),
+            ProducerDecision::StaleEpoch { current_epoch: 2 }
+        );
+        assert!(read.stream_seq_regressed("a"));
+        assert!(read.stream_seq_regressed("b"));
+        assert!(!read.stream_seq_regressed("c"));
+    }
+
+    #[test]
+    fn a_control_of_another_type_is_passed_over_and_a_broken_one_is_corrupt() {
+        let other = ControlRecord {
+            record_type: 1,
+            value: Bytes::from_static(b"commit"),
+        };
+        assert_eq!(Control::parse(&other).unwrap(), None);
+
+        let broken = ControlRecord {
+            record_type: CHECKPOINT,
+            value: Bytes::from_static(b"{}"),
+        };
+        assert!(Control::parse(&broken).is_err());
+        assert!(tracked_from_json(&json!({"id": 1})).is_err());
+        assert!(tracked_from_json(&json!([{"id": 1}])).is_err());
+        assert!(tracked_from_json(&json!([{"id": 1, "kafka": {"epoch": 70000}}])).is_err());
+    }
+
+    #[test]
+    fn an_append_crosses_when_it_reaches_the_next_boundary() {
+        assert!(!crosses(0, CHECKPOINT_INTERVAL - 1));
+        assert!(crosses(0, CHECKPOINT_INTERVAL));
+        assert!(crosses(CHECKPOINT_INTERVAL - 1, CHECKPOINT_INTERVAL + 5));
+        assert!(!crosses(CHECKPOINT_INTERVAL, CHECKPOINT_INTERVAL + 5));
+        assert_eq!(crossing(CHECKPOINT_INTERVAL + 5), CHECKPOINT_INTERVAL - 1);
+        assert_eq!(crossing(CHECKPOINT_INTERVAL - 1), 0);
     }
 
     #[test]
@@ -941,14 +881,13 @@ mod tests {
             p.establish(format!("p{i:05}"), session, i);
         }
 
-        let expired = p.expire(over);
+        p.expire(over);
         assert_eq!(p.tracked.len(), MAX_TRACKED);
-        assert_eq!(expired.len(), 10);
-        assert!(expired.contains(&"p00009".to_string()));
+        assert_eq!(p.sessions.len(), MAX_TRACKED);
+        assert!(!p.sessions.contains_key("p00009"));
         assert!(p.sessions.contains_key("p00010"));
 
-        let expired = p.expire(over + EXPIRY_MS + 1);
-        assert_eq!(expired.len(), MAX_TRACKED);
+        p.expire(over + EXPIRY_MS + 1);
         assert!(p.tracked.is_empty());
         assert!(p.sessions.is_empty());
     }

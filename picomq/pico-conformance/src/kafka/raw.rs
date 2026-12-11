@@ -120,17 +120,61 @@ pub async fn corrupt_produce(address: &str, topic: &str) -> String {
     }
 }
 
+pub async fn idempotent_produce(
+    address: &str,
+    topic: &str,
+    producer_id: i64,
+    producer_epoch: i16,
+    sequence: i32,
+) -> String {
+    let batch = batch_from(producer_id, producer_epoch, sequence);
+    let request = ProduceRequest::default()
+        .with_acks(-1)
+        .with_timeout_ms(5000)
+        .with_topic_data(vec![
+            TopicProduceData::default()
+                .with_name(TopicName(StrBytes::from(topic.to_owned())))
+                .with_partition_data(vec![
+                    PartitionProduceData::default()
+                        .with_index(0)
+                        .with_records(Some(batch)),
+                ]),
+        ]);
+
+    match exchange(address, ApiKey::Produce, 9, 2, encode(&request, 9)).await {
+        Reply::Frame(mut frame) => {
+            match decode::<ProduceResponse>(&mut frame, ApiKey::Produce, 9) {
+                Ok(response) => response
+                    .responses
+                    .first()
+                    .and_then(|topic| topic.partition_responses.first())
+                    .map(|partition| match partition.error_code {
+                        0 => format!("offset {}", partition.base_offset),
+                        code => format!("error {code}"),
+                    })
+                    .unwrap_or_else(|| "no partitions".to_owned()),
+                Err(_) => "unreadable".to_owned(),
+            }
+        }
+        reply => describe(reply),
+    }
+}
+
 pub(super) fn record_batch() -> Bytes {
+    batch_from(NO_PRODUCER_ID, NO_PRODUCER_EPOCH, NO_SEQUENCE)
+}
+
+fn batch_from(producer_id: i64, producer_epoch: i16, sequence: i32) -> Bytes {
     let record = Record {
         transactional: false,
         control: false,
         delete_horizon: false,
         partition_leader_epoch: NO_PARTITION_LEADER_EPOCH,
-        producer_id: NO_PRODUCER_ID,
-        producer_epoch: NO_PRODUCER_EPOCH,
+        producer_id,
+        producer_epoch,
         timestamp_type: TimestampType::Creation,
         offset: 0,
-        sequence: NO_SEQUENCE,
+        sequence,
         timestamp: 1,
         key: None,
         value: Some(Bytes::from_static(b"value")),

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
 
@@ -5,6 +6,10 @@ use picomq_common::name::canonical;
 use picomq_protocol::mime::mime_equals;
 
 pub const MAX_NEW_PARTITIONS: u32 = 10_000;
+/// The most partitions a topic can have. A topic's streams are numbered
+/// one after another from its first, and this is how many numbers each
+/// topic is given.
+pub const MAX_PARTITIONS: u32 = 1 << 20;
 const MAX_KAFKA_NAME_LEN: usize = 249;
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -21,6 +26,8 @@ pub enum TopicError {
     Shrink(u32),
     #[error("at most {MAX_NEW_PARTITIONS} partitions can be added at once")]
     TooManyPartitions,
+    #[error("a topic has at most {MAX_PARTITIONS} partitions")]
+    PartitionLimit,
     #[error("owners must name a node for every added partition")]
     Owners,
     #[error("Closed")]
@@ -118,47 +125,12 @@ pub struct Retention {
 }
 
 impl Retention {
-    pub fn is_unlimited(&self) -> bool {
-        self.ms.is_none() && self.bytes.is_none()
-    }
-
-    pub fn keeps_all(&self, stored_bytes: u64) -> bool {
-        self.ms.is_none() && self.bytes.is_some_and(|limit| stored_bytes < limit)
-    }
-
     pub fn validate(&self) -> Result<(), TopicError> {
         if self.ms == Some(0) || self.bytes == Some(0) {
             return Err(TopicError::ZeroRetention);
         }
 
         Ok(())
-    }
-
-    pub fn start_offset(&self, extents: &[Extent], now_ms: i64) -> Option<u64> {
-        let mut kept = extents;
-
-        if let Some(ms) = self.ms {
-            let cutoff = now_ms.saturating_sub(i64::try_from(ms).unwrap_or(i64::MAX));
-            let expired = kept
-                .iter()
-                .take_while(|extent| extent.last_write_ms < cutoff)
-                .count();
-            kept = &kept[expired..];
-        }
-
-        if let Some(limit) = self.bytes {
-            let mut total: u64 = kept.iter().map(|extent| extent.bytes).sum();
-            while let Some((oldest, rest)) = kept.split_first() {
-                if total.saturating_sub(oldest.bytes) < limit {
-                    break;
-                }
-                total -= oldest.bytes;
-                kept = rest;
-            }
-        }
-
-        let dropped = extents.len() - kept.len();
-        dropped.checked_sub(1).map(|last| extents[last].end_offset)
     }
 }
 
@@ -168,6 +140,33 @@ pub struct Extent {
     pub end_offset: u64,
     pub bytes: u64,
     pub last_write_ms: i64,
+}
+
+/// A topic is visible only when `Ready`. One that is `Creating` has a row
+/// and streams, but the node that creates it has not written its first
+/// records yet.
+///
+/// | state         | becomes `Ready`    | is removed                                   |
+/// |---------------|--------------------|----------------------------------------------|
+/// | `Creating(n)` | by node `n`        | by node `n`, or by any node once `n` is gone |
+/// | `Ready`       | on any change to it| by any node                                  |
+///
+/// Nothing becomes `Creating` again. A topic created without first records
+/// starts `Ready`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TopicState {
+    Creating { node_id: i32 },
+    Ready,
+}
+
+pub fn first_stream(number: u64) -> Option<u64> {
+    number.checked_mul(u64::from(MAX_PARTITIONS))
+}
+
+pub fn log_of(stream_id: u64) -> (u64, u32) {
+    let span = u64::from(MAX_PARTITIONS);
+    let index = u32::try_from(stream_id % span).expect("below a u32 span");
+    (stream_id - stream_id % span, index)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,9 +181,32 @@ pub struct Topic {
     pub closed: bool,
     pub closed_by: Option<ClosedBy>,
     pub retention: Retention,
+    pub state: TopicState,
+    pub first_stream: u64,
+    /// The shard of each partition that was put in a chosen one. The rest
+    /// follow from their number.
+    pub shards: BTreeMap<u32, u64>,
 }
 
 impl Topic {
+    pub fn stream(&self, partition: u32) -> Option<u64> {
+        (partition < self.partitions).then(|| self.first_stream + u64::from(partition))
+    }
+
+    pub fn shard(&self, partition: u32, shards: u64) -> u64 {
+        match self.shards.get(&partition) {
+            Some(shard_id) => *shard_id,
+            None => {
+                let number = self.first_stream / u64::from(MAX_PARTITIONS);
+                (number + u64::from(partition)) % shards
+            }
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.state == TopicState::Ready
+    }
+
     pub fn expired(&self, now_ms: i64) -> bool {
         self.deadline_ms.is_some_and(|deadline| now_ms > deadline)
     }
@@ -233,6 +255,9 @@ impl Topic {
         }
         if partitions - self.partitions > MAX_NEW_PARTITIONS {
             return Err(TopicError::TooManyPartitions);
+        }
+        if partitions > MAX_PARTITIONS {
+            return Err(TopicError::PartitionLimit);
         }
 
         let added = self.partitions..partitions;
@@ -329,6 +354,9 @@ mod tests {
             closed: false,
             closed_by: None,
             retention: Retention::default(),
+            state: TopicState::Ready,
+            first_stream: 0,
+            shards: BTreeMap::new(),
         }
     }
 
@@ -422,100 +450,34 @@ mod tests {
     }
 
     #[test]
-    fn retention_under_a_bytes_only_limit_keeps_everything() {
-        let bytes_only = Retention {
-            ms: None,
-            bytes: Some(301),
-        };
-
-        assert!(bytes_only.keeps_all(300));
-        assert!(!bytes_only.keeps_all(301));
-        assert!(
-            !Retention {
-                ms: Some(1),
-                ..bytes_only
-            }
-            .keeps_all(0)
-        );
-        assert!(!Retention::default().keeps_all(0));
-        assert_eq!(
-            Retention {
-                ms: Some(0),
-                bytes: None
-            }
-            .validate(),
-            Err(TopicError::ZeroRetention)
-        );
-    }
-
-    fn extent(end_offset: u64, bytes: u64, last_write_ms: i64) -> Extent {
-        Extent {
-            start_offset: end_offset - 10,
-            end_offset,
-            bytes,
-            last_write_ms,
-        }
-    }
-
-    fn extents() -> Vec<Extent> {
-        vec![
-            extent(10, 100, 1_000),
-            extent(20, 100, 2_000),
-            extent(30, 100, 3_000),
-        ]
-    }
-
-    #[test]
-    fn retention_time_drops_extents_written_before_the_cutoff() {
-        let retention = Retention {
-            ms: Some(1_500),
+    fn a_retention_of_zero_is_refused() {
+        let zero = Retention {
+            ms: Some(0),
             bytes: None,
         };
-
-        assert_eq!(retention.start_offset(&extents(), 3_600), Some(20));
-        assert_eq!(retention.start_offset(&extents(), 2_600), Some(10));
-        assert_eq!(retention.start_offset(&extents(), 2_000), None);
+        assert_eq!(zero.validate(), Err(TopicError::ZeroRetention));
+        assert_eq!(Retention::default().validate(), Ok(()));
     }
 
     #[test]
-    fn retention_time_stops_at_the_first_extent_that_has_not_expired() {
-        let mut extents = extents();
-        extents[1].last_write_ms = 9_000;
-        let retention = Retention {
-            ms: Some(1_000),
-            bytes: None,
+    fn partitions_are_streams_after_the_topics_first() {
+        let topic = Topic {
+            partitions: 3,
+            first_stream: first_stream(7).unwrap(),
+            shards: BTreeMap::from([(1, 40)]),
+            ..topic()
         };
 
-        assert_eq!(retention.start_offset(&extents, 5_000), Some(10));
-    }
+        assert_eq!(topic.stream(0), Some(7 << 20));
+        assert_eq!(topic.stream(2), Some((7 << 20) + 2));
+        assert_eq!(topic.stream(3), None);
+        assert_eq!(log_of((7 << 20) + 2), (7 << 20, 2));
+        assert_eq!(first_stream(u64::MAX), None);
 
-    #[test]
-    fn retention_bytes_keep_the_newest_data_within_the_limit() {
-        let retention = |bytes| Retention {
-            ms: None,
-            bytes: Some(bytes),
-        };
-
-        assert_eq!(retention(200).start_offset(&extents(), 0), Some(10));
-        assert_eq!(retention(150).start_offset(&extents(), 0), Some(10));
-        assert_eq!(retention(100).start_offset(&extents(), 0), Some(20));
-        assert_eq!(retention(300).start_offset(&extents(), 0), None);
-        assert_eq!(retention(301).start_offset(&extents(), 0), None);
-    }
-
-    #[test]
-    fn retention_drops_whatever_either_limit_expires() {
-        let retention = Retention {
-            ms: Some(1_500),
-            bytes: Some(100),
-        };
-
-        assert_eq!(retention.start_offset(&extents(), 2_600), Some(20));
-        assert_eq!(
-            Retention::default().start_offset(&extents(), i64::MAX),
-            None
-        );
-        assert_eq!(retention.start_offset(&[], i64::MAX), None);
+        assert_eq!(topic.shard(0, 16), 7);
+        assert_eq!(topic.shard(1, 16), 40, "a chosen shard is kept");
+        assert_eq!(topic.shard(2, 16), 9);
+        assert_eq!(topic.shard(2, 4), 1);
     }
 
     #[test]
@@ -540,6 +502,19 @@ mod tests {
         );
         assert_eq!(topic.added_partitions(3, &[7]), Err(TopicError::Owners));
         assert_eq!(topic.added_partitions(3, &[]), Ok(1..3));
+
+        let full = Topic {
+            partitions: MAX_PARTITIONS - 1,
+            ..topic.clone()
+        };
+        assert_eq!(
+            full.added_partitions(MAX_PARTITIONS, &[]),
+            Ok(MAX_PARTITIONS - 1..MAX_PARTITIONS)
+        );
+        assert_eq!(
+            full.added_partitions(MAX_PARTITIONS + 1, &[]),
+            Err(TopicError::PartitionLimit)
+        );
         assert_eq!(
             Topic {
                 closed: true,

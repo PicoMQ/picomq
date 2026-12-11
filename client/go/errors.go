@@ -8,19 +8,19 @@ import (
 type ErrorKind string
 
 const (
-	ErrorNotFound        ErrorKind = "not_found"
-	ErrorExists          ErrorKind = "exists"
-	ErrorClosed          ErrorKind = "closed"
-	ErrorConflict        ErrorKind = "conflict"
-	ErrorStaleEpoch      ErrorKind = "stale_epoch"
-	ErrorUnauthenticated ErrorKind = "unauthenticated"
-	ErrorPermission      ErrorKind = "permission_denied"
-	ErrorOffsetGone      ErrorKind = "offset_gone"
-	ErrorBadRequest      ErrorKind = "bad_request"
-	ErrorTransport       ErrorKind = "transport"
-	ErrorUnsupported     ErrorKind = "unsupported"
-	ErrorInvalidResponse ErrorKind = "invalid_response"
-	ErrorOther           ErrorKind = "other"
+	ErrorNotFound         ErrorKind = "not_found"
+	ErrorExists           ErrorKind = "exists"
+	ErrorClosed           ErrorKind = "closed"
+	ErrorConflict         ErrorKind = "conflict"
+	ErrorStaleEpoch       ErrorKind = "stale_epoch"
+	ErrorUnauthenticated  ErrorKind = "unauthenticated"
+	ErrorPermission       ErrorKind = "permission_denied"
+	ErrorOffsetOutOfRange ErrorKind = "offset_out_of_range"
+	ErrorBadRequest       ErrorKind = "bad_request"
+	ErrorTransport        ErrorKind = "transport"
+	ErrorUnsupported      ErrorKind = "unsupported"
+	ErrorInvalidResponse  ErrorKind = "invalid_response"
+	ErrorOther            ErrorKind = "other"
 )
 
 type ClientError struct {

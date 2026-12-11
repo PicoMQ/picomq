@@ -1,6 +1,8 @@
 # Console
 
-Every node serves a web console at the root of its admin listener, `http://node:9090/`. It is embedded in the binary, so there is nothing to deploy. The console is a client of the [Admin API](/docs/operations/admin), so it can do nothing the API cannot, and any node's console shows the whole cluster.
+Every node serves a web console at the root of its admin listener, `http://node:9090/`. It is embedded in the binary, so there is nothing to deploy.
+
+The console is a client of the [Admin API](/docs/operations/admin), so it can do nothing the API cannot, and any node's console shows the whole cluster.
 
 ![The overview: cluster counts, nodes, and the largest and busiest topics](/images/console/overview.webp)
 
@@ -21,8 +23,8 @@ With auth off the console opens directly. With `--auth required` it asks for a t
 | Topic | Messages, Partitions, and Configuration tabs | Produce, trim a partition, grow partitions, change retention, delete |
 | Groups | Groups with state, member count, and coordinator | |
 | Group | Offsets with lag, and members with their assignments | Reset offsets, delete a topic's offsets, delete the group |
-| Nodes | Nodes with their open and closed logs and slots, and a page per node with live charts | Edit slots |
-| Transfers | Partitions moving between nodes | Move a partition |
+| Nodes | Nodes with their [membership](/docs/design/nodes#membership), shard count, and slots, filtered by membership, and a page per node with live charts | Edit slots |
+| Shards | Every shard with the node that holds it and its epoch | Move a partition to an active node, which moves its shard |
 | Tokens | Tokens with their scope, issuer, and expiry | Issue, revoke |
 
 ## Messages

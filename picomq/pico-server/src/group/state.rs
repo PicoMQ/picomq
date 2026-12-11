@@ -9,7 +9,7 @@ use tokio::sync::{Mutex, oneshot};
 use super::assign::assign;
 use super::offsets::OffsetTable;
 use super::{
-    GroupError, JoinInput, JoinMember, JoinOutcome, JoinProtocol, Joined, Membership, StreamName,
+    GroupError, JoinInput, JoinMember, JoinOutcome, JoinProtocol, JoinRole, Joined, StreamName,
     SyncOutcome,
 };
 
@@ -475,12 +475,12 @@ pub(super) fn member_from_input(input: &JoinInput, names: &mut Names, now: Insta
         instance_id: input.instance_id.clone(),
         client_id: input.client_id.clone(),
         client_host: input.client_host.clone(),
-        role: match &input.membership {
-            Membership::Subscribed(subscription) => Role::Subscribed {
+        role: match &input.role {
+            JoinRole::Subscribed(subscription) => Role::Subscribed {
                 subscription: subscription.iter().map(|s| names.intern(s)).collect(),
                 assignment: Vec::new(),
             },
-            Membership::Client { protocols, .. } => Role::Client {
+            JoinRole::Client { protocols, .. } => Role::Client {
                 protocols: protocols.clone(),
                 assignment: Bytes::new(),
             },
@@ -491,10 +491,10 @@ pub(super) fn member_from_input(input: &JoinInput, names: &mut Names, now: Insta
     }
 }
 
-pub(super) fn mode_of(membership: &Membership) -> Mode {
-    match membership {
-        Membership::Subscribed(_) => Mode::Subscribed,
-        Membership::Client { protocol_type, .. } => Mode::Client {
+pub(super) fn mode_of(role: &JoinRole) -> Mode {
+    match role {
+        JoinRole::Subscribed(_) => Mode::Subscribed,
+        JoinRole::Client { protocol_type, .. } => Mode::Client {
             protocol_type: protocol_type.clone(),
             protocol_name: String::new(),
             leader: String::new(),
@@ -502,12 +502,12 @@ pub(super) fn mode_of(membership: &Membership) -> Mode {
     }
 }
 
-pub(super) fn compatible(mode: &Mode, membership: &Membership) -> bool {
-    match (mode, membership) {
-        (Mode::Subscribed, Membership::Subscribed(_)) => true,
+pub(super) fn compatible(mode: &Mode, role: &JoinRole) -> bool {
+    match (mode, role) {
+        (Mode::Subscribed, JoinRole::Subscribed(_)) => true,
         (
             Mode::Client { protocol_type, .. },
-            Membership::Client {
+            JoinRole::Client {
                 protocol_type: t, ..
             },
         ) => protocol_type == t,
@@ -547,8 +547,8 @@ pub(super) fn validate_join(input: &JoinInput) -> Result<(), GroupError> {
     {
         return Err(GroupError::InvalidRequest);
     }
-    match &input.membership {
-        Membership::Subscribed(subscription) => {
+    match &input.role {
+        JoinRole::Subscribed(subscription) => {
             if subscription.len() > MAX_STREAMS_PER_GROUP {
                 return Err(GroupError::InvalidRequest);
             }
@@ -556,7 +556,7 @@ pub(super) fn validate_join(input: &JoinInput) -> Result<(), GroupError> {
                 .iter()
                 .try_for_each(|name| validate_stream_name(name))
         }
-        Membership::Client {
+        JoinRole::Client {
             protocol_type,
             protocols,
         } => {

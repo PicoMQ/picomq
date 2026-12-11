@@ -1,235 +1,161 @@
-//! End-to-end: the real s3stream engine on the SQL-backed metadata plane.
-//!
-//! Mirrors `pico-metadata/tests/engine_e2e.rs` (which runs over
-//! `LocalSink`) with the three things only this crate adds:
-//!
-//! - the durable tables: the engine's control-plane traffic flows through
-//!   SQLite via `DurableSink`, one transaction per batch.
-//! - leader-gated lifecycle: a `LeaseKeeper` election drives the ported
-//!   `MetadataLifecycle` (prepared-object expiry) against the same sink.
-//! - restart: a fresh `DurableSink` over the same database restores the full
-//!   control-plane state from the tables. Streams, epochs, KV.
-
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use picomq_metadata::lifecycle::{MetadataLifecycle, ObjectCleaner};
 use picomq_metadata::{
-    CommandSink, DurableConfig, DurableSink, LeaseConfig, LeaseKeeper, MetadataCommand,
-    MetadataNodeHandle, Proposer, Registration,
+    CommandSink, DurableConfig, DurableSink, MetadataNodeHandle, Registration, Store,
 };
 use picomq_sql::SqlStore;
 use s3stream::{
-    AppendContext, Config, CreateStreamOptions, FetchContext, MemoryObjectStorage,
-    ObjectStorageTrait, ObjectWalConfig, ObjectWalService, OpenStreamOptions, RecordBatch,
-    S3StreamBuilder,
+    AppendContext, Config, FetchContext, MemoryObjectStorage, ObjectStorageTrait, ObjectWalConfig,
+    ObjectWalService, RecordBatch, S3StreamBuilder, S3StreamEngine, ShardEpoch, Stream,
 };
 
-const NODE_ID: i32 = 1;
-const NODE_EPOCH: u64 = 1;
+const SHARD: u64 = 3;
+const STREAM: u64 = 42;
 
-fn sink_config() -> DurableConfig {
-    DurableConfig {
+async fn node(
+    path: &Path,
+    objects: &Arc<dyn ObjectStorageTrait>,
+    node_id: i32,
+) -> (MetadataNodeHandle, S3StreamEngine, Arc<SqlStore>) {
+    let store = Arc::new(SqlStore::sqlite(path).await.unwrap());
+    let config = DurableConfig {
         poll_interval: Duration::from_millis(1),
         ..DurableConfig::default()
+    };
+    let (sink, lookup) = DurableSink::open(store.clone(), config).await.unwrap();
+    let sink: Arc<dyn CommandSink> = Arc::new(sink);
+    let registration = Registration {
+        node_id: Some(node_id),
+        node_epoch: 1,
+        http_address: format!("http://node-{node_id}:9090"),
+        slots: 1,
+        ..Default::default()
+    };
+    let handle = MetadataNodeHandle::register(sink, lookup, registration)
+        .await
+        .unwrap();
+
+    let mut wal_config = ObjectWalConfig::defaults();
+    wal_config.cluster_id = "sql-e2e".into();
+    wal_config.batch_interval = std::time::Duration::from_millis(5);
+    wal_config.node_id = u32::try_from(node_id).unwrap();
+    wal_config.epoch = handle.node_epoch();
+    let wal_storage: Arc<dyn ObjectStorageTrait> =
+        Arc::new(MemoryObjectStorage::new(i16::try_from(node_id).unwrap()));
+    let engine = S3StreamBuilder::new(Config {
+        compaction_interval_ms: 0,
+        ..Config::default()
+    })
+    .object_storage(objects.clone())
+    .write_ahead_log(Arc::new(ObjectWalService::new(wal_storage, wal_config)))
+    .manifest(Arc::new(handle.manifest()))
+    .build()
+    .await
+    .unwrap();
+    (handle, engine, store)
+}
+
+async fn append(stream: &Arc<dyn Stream>, count: u8) {
+    for _ in 0..count {
+        let byte = u8::try_from(stream.next_offset()).unwrap();
+        let batch = RecordBatch::new(1, 0, Bytes::from(vec![byte; 128]));
+        stream
+            .append(AppendContext::default(), batch)
+            .await
+            .unwrap();
     }
 }
 
-fn registration() -> Registration {
-    Registration {
-        node_id: NODE_ID,
-        node_epoch: NODE_EPOCH,
-        http_address: "http://node-1:9090".into(),
-        slots: 1,
-        ..Default::default()
-    }
+async fn offsets(stream: &Arc<dyn Stream>, from: u64) -> Vec<u64> {
+    let end = stream.confirm_offset();
+    let fetched = stream
+        .fetch(FetchContext::default(), from, end, usize::MAX)
+        .await
+        .unwrap();
+    fetched.records.iter().map(|r| r.base_offset).collect()
+}
+
+fn now_ms() -> i64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    since.map_or(0, |since| since.as_millis() as i64)
 }
 
 #[tokio::test]
-async fn engine_end_to_end_on_sql_metadata_plane() {
+async fn a_shard_kept_in_sql_moves_between_nodes_and_is_compacted() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("meta.db");
+    let path = dir.path().join("meta.db");
+    let objects: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
 
-    let store = Arc::new(SqlStore::sqlite(&db_path).await.unwrap());
-    let (sink, views) = DurableSink::open(store.clone(), sink_config())
+    let (first, engine, _) = node(&path, &objects, 1).await;
+    let mut epoch = first
+        .assign_shard(SHARD, Some(first.node_id()), 0)
         .await
         .unwrap();
-    let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let handle = MetadataNodeHandle::register(sink.clone(), views.clone(), registration())
-        .await
-        .unwrap();
-
-    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
-    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
-    let mut wal_config = ObjectWalConfig::defaults();
-    wal_config.cluster_id = "sql-e2e".into();
-    wal_config.node_id = NODE_ID as u32;
-    wal_config.epoch = NODE_EPOCH;
-
-    let engine = S3StreamBuilder::new(Config::default())
-        .object_storage(object_storage.clone())
-        .write_ahead_log(Arc::new(ObjectWalService::new(wal_storage, wal_config)))
-        .stream_manager(Arc::new(handle.stream_manager()))
-        .object_manager(Arc::new(handle.object_manager()))
-        .build()
-        .await
-        .unwrap();
-
-    // Same scenario as the LocalSink e2e: two streams so the close-time
-    // upload commits a real stream-set object.
     let client = engine.stream_client();
-    let stream = client
-        .create_and_open_stream(CreateStreamOptions {
-            epoch: 1,
-            ..Default::default()
-        })
+    client
+        .adopt(&[ShardEpoch {
+            shard_id: SHARD,
+            epoch,
+        }])
         .await
         .unwrap();
-    let stream_id = stream.stream_id();
-    for i in 0..10u64 {
-        let result = stream
-            .append(
-                AppendContext::default(),
-                RecordBatch::new(1, 0, Bytes::from(vec![i as u8; 128])),
-            )
+    client.recover().await.unwrap();
+    for _ in 0..4 {
+        let stream = client.stream(SHARD, STREAM).await.unwrap();
+        append(&stream, 5).await;
+        client.release(&[SHARD]).await.unwrap();
+        let released = first.assign_shard(SHARD, None, epoch).await.unwrap();
+        epoch = first
+            .assign_shard(SHARD, Some(first.node_id()), released)
             .await
             .unwrap();
-        assert_eq!(result.base_offset, i);
+        client
+            .adopt(&[ShardEpoch {
+                shard_id: SHARD,
+                epoch,
+            }])
+            .await
+            .unwrap();
     }
-    let second = client
-        .create_and_open_stream(CreateStreamOptions {
-            epoch: 1,
-            ..Default::default()
-        })
-        .await
-        .unwrap();
-    second
-        .append(
-            AppendContext::default(),
-            RecordBatch::new(1, 0, Bytes::from(vec![9u8; 64])),
-        )
-        .await
-        .unwrap();
-    stream.close().await.unwrap();
-    let index = engine.range_index_cache();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while index.search_object_id(stream_id, 0).is_none() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "range index never saw the commit"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    second.close().await.unwrap();
+    let stream = client.stream(SHARD, STREAM).await.unwrap();
+    assert_eq!(stream.trim(6).await.unwrap(), 6);
+    client.release(&[SHARD]).await.unwrap();
+    let released = first.assign_shard(SHARD, None, epoch).await.unwrap();
 
-    // Commit landed in the SQL-backed plane.
-    {
-        let view = views.load();
-        assert_eq!(view.state.get_stream(stream_id).unwrap().end_offset, 10);
-        assert!(view.state.objects_count() >= 1);
-        assert!(view.state.get_opening_streams(NODE_ID).is_empty());
-    }
+    let (second, other, store) = node(&path, &objects, 2).await;
+    assert_eq!(store.counts().await.unwrap().objects, 4);
+    let manifest = store.manifest(&[SHARD]).await.unwrap().remove(0);
+    assert_eq!(manifest.trims, [(STREAM, 6)]);
 
-    // Reopen at a higher epoch: committed data readable, epoch replicated.
-    let reopened = client
-        .open_stream(
-            stream_id,
-            OpenStreamOptions {
-                epoch: 2,
-                ..Default::default()
-            },
-        )
+    let taken = second
+        .assign_shard(SHARD, Some(second.node_id()), released)
         .await
         .unwrap();
-    assert_eq!(reopened.next_offset(), 10);
-    let fetched = reopened
-        .fetch(FetchContext::default(), 0, 10, usize::MAX)
+    let client = other.stream_client();
+    client
+        .adopt(&[ShardEpoch {
+            shard_id: SHARD,
+            epoch: taken,
+        }])
         .await
         .unwrap();
-    let total: u64 = fetched
-        .records
-        .iter()
-        .map(|r| r.last_offset - r.base_offset)
-        .sum();
-    assert_eq!(total, 10);
-    reopened.close().await.unwrap();
+    let stream = client.stream(SHARD, STREAM).await.unwrap();
+    assert_eq!(stream.next_offset(), 20);
+    assert_eq!(stream.start_offset().await.unwrap(), 6);
+    assert_eq!(offsets(&stream, 6).await, (6..20).collect::<Vec<_>>());
 
-    // KV through the replicated plane.
-    let kv = handle.kv_client();
-    kv.put_kv("topic/0", Bytes::from_static(b"42"))
-        .await
-        .unwrap();
-    assert_eq!(kv.get_kv("topic/0"), Some(Bytes::from_static(b"42")));
+    assert_eq!(other.compact().await, 1);
+    let counts = store.counts().await.unwrap();
+    assert_eq!((counts.objects, counts.destroyed), (1, 4));
+    assert_eq!(other.sweep(now_ms(), 100).await.unwrap(), 4);
+    assert_eq!(store.counts().await.unwrap().destroyed, 0);
+    assert_eq!(offsets(&stream, 6).await, (6..20).collect::<Vec<_>>());
+    append(&stream, 2).await;
+    assert_eq!(stream.next_offset(), 22);
 
     engine.shutdown().await;
-
-    // Lease-driven lifecycle: win the election, expire a lapsed prepare.
-    sink.propose(MetadataCommand::PrepareObject {
-        proposer: Proposer::new(NODE_ID, NODE_EPOCH),
-
-        count: 1,
-        ttl_ms: 1, // long lapsed against wall-clock now
-        now_ms: 0,
-    })
-    .await
-    .unwrap();
-    assert!(views.load().state.prepared_objects_count() >= 1);
-
-    let keeper = LeaseKeeper::spawn(
-        store.clone(),
-        format!("node-{NODE_ID}"),
-        LeaseConfig {
-            ttl_ms: 500,
-            check_interval: Duration::from_millis(20),
-        },
-    );
-    let cleaner = Arc::new(ObjectCleaner::new(handle.clone(), Some(object_storage)));
-    let lifecycle = Arc::new(MetadataLifecycle::new(
-        handle.clone(),
-        cleaner,
-        Duration::from_millis(5),
-    ));
-    let driver = lifecycle.clone().drive(keeper.leadership());
-
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while views.load().state.prepared_objects_count() != 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "lifecycle never expired the prepare"
-        );
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    driver.abort();
-    keeper.shutdown().await;
-
-    // Restart: a fresh sink over the same DB restores everything.
-    let before = views.load().state.clone();
-    drop(handle);
-    drop(sink);
-
-    let store = Arc::new(SqlStore::sqlite(&db_path).await.unwrap());
-    let (sink, views) = DurableSink::open(store, sink_config()).await.unwrap();
-    let restored = views.load();
-    assert_eq!(
-        restored.state, before,
-        "cold start must reproduce the exact state"
-    );
-    assert_eq!(restored.state.get_stream(stream_id).unwrap().end_offset, 10);
-    assert_eq!(restored.state.get_stream(stream_id).unwrap().epoch, 2);
-    assert_eq!(
-        restored.state.get_kv("topic/0"),
-        Some(Bytes::from_static(b"42"))
-    );
-
-    // The restored plane is live: stale epochs still fenced.
-    let handle = MetadataNodeHandle::register(Arc::new(sink), views, registration())
-        .await
-        .unwrap();
-    use s3stream::StreamManagerTrait as _;
-    handle
-        .stream_manager()
-        .close_stream(stream_id, 1)
-        .await
-        .expect_err("stale epoch must be fenced after restart");
+    other.shutdown().await;
 }

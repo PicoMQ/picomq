@@ -1,10 +1,17 @@
 # Authorization
 
-PicoMQ authenticates requests with opaque bearer tokens and authorizes them with scopes stored next to the tokens in the metadata state. There are no signed claims and no keys to distribute. The token is a random secret and the server stores only a SHA-256 hash of it, so reading the metadata, a backup, or a log never yields a usable credential. Setup and operation are covered in [Authentication](/docs/operations/auth).
+PicoMQ authenticates requests with opaque bearer tokens and authorizes them with scopes stored next to the tokens in the metadata. Setup and operation are covered in [Authentication](/docs/operations/auth).
+
+- **Nothing to distribute.** There are no signed claims and no keys.
+- **Only a hash is stored.** The token is a random secret and the server stores only a SHA-256 hash of it, so reading the metadata, a backup, or a log never yields a usable credential.
 
 ## Tokens
 
-On the wire a token is `BASE64URL(id).BASE64URL(secret)`. The id is public. The secret appears once in the issuing response and is never stored. Records live in the replicated metadata KV under the reserved `auth/token/` prefix, apart from the topic keys described in [Topics and streams](/docs/design/streams#what-is-stored). Issuance and revocation replicate like any other metadata command.
+On the wire a token is `BASE64URL(id).BASE64URL(secret)`.
+
+- **The id** is public.
+- **The secret** appears once in the issuing response and is never stored.
+- **Records** are rows in `pico_tokens`, which a node reads through its cache, see [Metadata](/docs/design/metadata#tables). Issuance and revocation are metadata commands like any other.
 
 ## Scopes
 
@@ -23,8 +30,7 @@ A scope may also have an absolute expiry. An expired token fails on its next use
 | `group` | consumer groups | `consume`, `describe_group` | `delete_group` |
 | `admin` | nothing, they act on the whole cluster | `cluster_read`, `node_read` | `transfer_stream`, `update_node_slots` |
 
-Every operation is checked against the set its row names, so `consume` on the group `billing-eu` needs a group matcher that covers `billing-eu`.
-
+- **Matching.** Every operation is checked against the set its row names, so `consume` on the group `billing-eu` needs a group matcher that covers `billing-eu`.
 - **Describing.** Any right on a stream grants `head` on it, and any right on a group grants `describe_group` on it. A write-only producer can see what it writes to, and a group's deleter can see the group.
 - **Groups.** Reading a topic does not make a token a member of every group on it. Taking part in a group as a member, committing its offsets, or leaving it needs `consume` on that group, as Kafka checks `Read` on the group as well as the topic.
 - **Names.** Stream names in matchers are canonical, with `/` and `.` as the same separator, so one prefix covers a stream under every protocol's spelling, see [Topics and streams](/docs/design/streams#names). Group names match exactly as clients send them.
@@ -49,7 +55,9 @@ A scope with `autoPrefix` holds exactly one stream prefix and one group prefix, 
 | stream `orders` | `/tenants/a/orders` | `orders` |
 | group `workers` | `tenants/a/workers` | `workers` |
 
-Names are always relative. Naming another tenant's full path resolves inside the caller's own prefix, so there is no way out, and two tenants using the same group name get two separate groups. Lists show only the caller's own subtree. Ownership routing uses the resolved name, and redirects preserve the client's original path.
+- **Names are always relative.** Naming another tenant's full path resolves inside the caller's own prefix, so there is no way out, and two tenants using the same group name get two separate groups.
+- **Lists** show only the caller's own subtree.
+- **Routing** uses the resolved name, and redirects preserve the client's original path.
 
 ## The gate
 
@@ -62,13 +70,20 @@ Enforcement runs once the request body is read and before routing. The gate work
 - A method the protocol does not serve is refused with `405` before any of this.
 - On Kafka the SASL exchange fixes the principal once per connection, and every request then passes the same gate against the record as it currently stands. The frontend translates each request kind into an operation and each refusal into Kafka's authorization codes, the decisions are the scope's, see [Kafka](/docs/kafka#authentication).
 
-A streaming read that fails auth gets an immediate plain response, never a held connection. CORS preflights pass without a credential. A request with no credential gets the scope of the reserved `anonymous` token when one is stored, which makes public access a replicated grant instead of a server mode. Denials against the anonymous scope return `401`, because the fix is to present a credential.
-
-Rejections use each protocol's own error format, JSON on Pico and plain text on Durable Streams, with no new headers. `401` means no valid credential and `403` means insufficient scope. Producer fencing also uses `403` and stays distinguishable by its `Producer-Epoch` header.
+- **Streaming reads.** One that fails auth gets an immediate plain response, never a held connection.
+- **CORS preflights** pass without a credential.
+- **Anonymous access.** A request with no credential gets the scope of the reserved `anonymous` token when one is stored, which makes public access a stored grant and not a server mode. Denials against the anonymous scope return `401`, because the fix is to present a credential.
+- **Formats.** Rejections use each protocol's own error format, JSON on Pico and plain text on Durable Streams, with no new headers.
+- **Status.** `401` means no valid credential and `403` means insufficient scope. Producer fencing also uses `403` and stays distinguishable by its `Producer-Epoch` header.
 
 ## Revocation
 
-A revoke deletes the record through a conditional metadata command that includes the expected verifier, so it cannot race a reissue of the same id. The delete is acknowledged only after it applies, and the authorizer reads the applied state, so a revoked token is dead on the next request. There is no TTL to wait out and no cache window. On HTTP that request gets `401`, and on Kafka the connection closes, so the client reconnects and fails the SASL exchange rather than waiting on a timeout. Expiry and replacement under the same id take effect the same way.
+A revoke deletes the record through a conditional metadata command that includes the expected verifier, so it cannot race a reissue of the same id.
+
+- **On the node that revokes.** The delete is acknowledged only after it applies there, so the token is dead on that node's next request.
+- **On the other nodes.** The token leaves a node's cache when the node learns of the commit, by the notification on Postgres or the next version check, see [Metadata](/docs/design/metadata#catching-up). There is no TTL to wait out.
+- **What the client sees.** On HTTP the request gets `401`, and on Kafka the connection closes, so the client reconnects and fails the SASL exchange without waiting on a timeout.
+- **Expiry and replacement** under the same id take effect the same way.
 
 ## The control plane
 

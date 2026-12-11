@@ -1,18 +1,24 @@
 # Leases
 
-Some background work should run on one node at a time: failover, garbage collection, and the TTL and token sweeps. Running them on every node at once would be wasteful, not incorrect. PicoMQ elects that one node with a lease in the SQL database, the same database that already holds the cluster metadata, so the election needs no extra infrastructure.
+Some background work should run on one node at a time: failover, garbage collection, and the TTL and token sweeps. Running them on every node at once would be wasteful, not incorrect.
+
+PicoMQ elects that one node with a lease in the SQL database, the same database that already holds the cluster metadata, so the election needs no extra infrastructure.
 
 ## The lease row
 
-The lease is a single row holding the current holder, an epoch, and an expiry time. Acquiring it is a conditional update: take the row if it is free or its TTL has lapsed, bumping the epoch. Renewing is a conditional update at the holder's own epoch. The database's transaction guarantees make both atomic, which is all the election needs.
+The lease is a single row holding the current holder, an epoch, and an expiry time.
 
-The TTL is `10` seconds and each node tries to acquire or renew every quarter of that. The epoch is a fencing token. A holder that stalls, loses connectivity, or gets paused past the TTL finds its renewal rejected because a successor bumped the epoch, and it demotes itself instead of acting on stale leadership.
+- **Acquiring** is a conditional update: take the row if it is free or its TTL has lapsed, bumping the epoch.
+- **Renewing** is a conditional update at the holder's own epoch.
+- **Atomic.** The database's transaction guarantees make both atomic, which is all the election needs.
+- **Timing.** The TTL is `10` seconds and each node tries to acquire or renew every quarter of that.
+- **The epoch is a fencing token.** A holder that stalls, loses connectivity, or gets paused past the TTL finds its renewal rejected because a successor bumped the epoch, and it demotes itself instead of acting on stale leadership.
 
 <div class="pico-diagram">
-<svg viewBox="40 48 620 180" width="620" role="img" aria-label="Node A holds the lease and renews it, then stops. After the TTL runs out node B acquires the lease at the next epoch.">
+<svg viewBox="40 48 620 180" width="620" role="img" aria-label="Node A holds the lease and renews it until it stops, and node B acquires the lease at the next epoch once the TTL has run out.">
   <rect x="60" y="100" width="250" height="40" class="box-accent"/>
   <text x="185" y="124" text-anchor="middle" class="label">node A, epoch 7</text>
-  <rect x="310" y="100" width="140" height="40" fill="none" class="edge-soft"/>
+  <rect x="310" y="100" width="140" height="40" class="edge-soft"/>
   <text x="380" y="124" text-anchor="middle" class="sub">TTL, 10 s</text>
   <rect x="450" y="100" width="190" height="40" class="box-accent"/>
   <text x="545" y="124" text-anchor="middle" class="label">node B, epoch 8</text>
@@ -29,13 +35,17 @@ The TTL is `10` seconds and each node tries to acquire or renew every quarter of
 
 ## What leadership gates
 
-The leadership state feeds a watch channel, and the gated loops follow it: they start when the node becomes the holder and stop when it is not. Each ticks once a second. The list of loops is in [Overview](/docs/design/overview#background-work).
-
-Losing the lease is not an event worth reacting to beyond stopping the loops. The work is queued in the metadata state, not in the holder's memory, so the next holder picks up exactly where the last one stopped.
+- **Following the lease.** The gated loops start when the node becomes the holder and stop when it is not. The list of loops is in [Overview](/docs/design/overview#background-work).
+- **Pace.** They tick once a second, and the purge once a minute.
+- **Losing the lease** is not an event worth reacting to beyond stopping the loops. The work is queued in the database, not in the holder's memory, so the next holder picks up exactly where the last one stopped.
 
 ## Handover
 
-A node that shuts down cleanly releases the lease, so a successor takes over on its next attempt rather than waiting out the TTL. A node that crashes leaves the row to expire, and the gap until takeover is at most the TTL plus one check interval. A holder that cannot reach the database keeps its leadership only for as long as the lease cannot have expired underneath it, then self-demotes.
+| The holder | The next holder takes over |
+| --- | --- |
+| Shuts down cleanly | On its next attempt, since the lease is released |
+| Crashes | Once the row expires, at most the TTL plus one check interval later |
+| Cannot reach the database | After the holder demotes itself, which it does once the lease may have expired underneath it |
 
 ## Why correctness never depends on it
 
@@ -43,5 +53,4 @@ The lease is an optimization, not a safety mechanism. If a handover briefly over
 
 - Cleanup and sweeps are metadata commands. One proposal applies and the duplicate is answered as redundant.
 - Failover fences only a node that is exactly as the proposer saw it, and taking over a WAL fences its writer, see [Failover](/docs/design/failover#why-it-is-safe).
-
-Nothing diverges, some work is done twice.
+- Nothing diverges, some work is done twice.

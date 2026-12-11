@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
@@ -10,10 +9,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use picomq_auth::{AuthError, Operation};
 use picomq_core::topic::{Retention, Topic};
-use picomq_metadata::{MetadataState, StreamRow};
 use picomq_protocol::config::ConfigUpdate;
-use picomq_server::{CreateCommand, Page, Partition};
-use s3stream::StreamState;
+use picomq_server::{CreateCommand, Page, Partition, Placement, page, partition_log};
 use serde_json::{Value, json};
 
 use super::offsets::{self, Offsets};
@@ -24,8 +21,8 @@ use crate::common::{
 };
 use crate::paging::Paging;
 
-const TRIM_TIMEOUT: Duration = Duration::from_secs(10);
 const TRIM_BODY: usize = 4096;
+const SIZE_BODY: usize = 4096;
 
 pub(crate) fn routes() -> Router<AdminState> {
     Router::new()
@@ -49,12 +46,20 @@ async fn list(State(state): State<AdminState>, uri: Uri, headers: HeaderMap) -> 
         Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
     };
 
-    let page = state.node.topics().list(
-        paging.filter("prefix").unwrap_or("/"),
-        paging.after.as_deref(),
-        paging.limit,
-        |topic| allowed(principal.as_ref(), Operation::List, topic),
-    );
+    let page = match state
+        .node
+        .topics()
+        .list(
+            paging.filter("prefix").unwrap_or("/"),
+            paging.after.as_deref(),
+            paging.limit,
+            |topic| allowed(principal.as_ref(), Operation::List, topic),
+        )
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => return service_error(error),
+    };
 
     paging.reply(page, |_, topic| topic_json(topic))
 }
@@ -69,16 +74,19 @@ async fn detail(
         Err(response) => return *response,
     };
 
-    let view = state.node.views().load();
-    let mut stored_bytes = 0;
+    let logs: Vec<_> = (0..topic.partitions)
+        .filter_map(|index| partition_log(&topic, index).ok())
+        .collect();
+    let placements = match state.node.service().placements(&logs).await {
+        Ok(placements) => placements,
+        Err(error) => return service_error(error),
+    };
     let mut owners: BTreeMap<Option<i32>, u32> = BTreeMap::new();
-    for index in 0..topic.partitions {
-        let Some(row) = offsets::row_of(&state, &view.state, &topic, index) else {
-            continue;
-        };
-        stored_bytes += view.state.stream_bytes(row.stream_id);
-        *owners.entry(row.node_id).or_default() += 1;
+    for placement in placements.into_iter().flatten() {
+        *owners.entry(placement.node_id).or_default() += 1;
     }
+    let serving = owners.keys().copied().flatten();
+    let stored_bytes = total_size(&state, &headers, &topic, serving).await;
 
     let mut body = topic_json(&topic);
     body["storedBytes"] = json!(stored_bytes);
@@ -87,6 +95,65 @@ async fn detail(
         .map(|(node, partitions)| json!({ "nodeId": node, "partitions": partitions }))
         .collect();
     (StatusCode::OK, Json(body)).into_response()
+}
+
+pub(crate) async fn node_size(
+    State(state): State<AdminState>,
+    Path(id): Path<i32>,
+    request: Request,
+) -> Response {
+    if id != state.node.node_id() {
+        return state.forward_to(id, request).await;
+    }
+    let (parts, body) = request.into_parts();
+    let body = match read_json(Request::from_parts(parts.clone(), body), SIZE_BODY).await {
+        Ok(body) => body,
+        Err(response) => return *response,
+    };
+    let Some(name) = body["topic"].as_str() else {
+        return error_response(StatusCode::BAD_REQUEST, "expected {\"topic\": name}");
+    };
+    let topic = match authorized_topic(&state, &parts.headers, Operation::Head, name).await {
+        Ok(topic) => topic,
+        Err(response) => return *response,
+    };
+
+    match local_size(&state, &topic).await {
+        Ok(bytes) => (StatusCode::OK, Json(json!({ "storedBytes": bytes }))).into_response(),
+        Err(error) => service_error(error),
+    }
+}
+
+async fn local_size(state: &AdminState, topic: &Topic) -> Result<u64, picomq_server::ServiceError> {
+    let logs: Vec<_> = (0..topic.partitions)
+        .filter_map(|index| partition_log(topic, index).ok())
+        .collect();
+    let stored = state.node.service().stored_bytes(&logs).await?;
+    Ok(stored.into_iter().flatten().sum())
+}
+
+async fn total_size(
+    state: &AdminState,
+    headers: &HeaderMap,
+    topic: &Topic,
+    serving: impl Iterator<Item = i32>,
+) -> u64 {
+    let local = state.node.node_id();
+    let body = json!({ "topic": topic.name.spelling() });
+    let asked = serving.map(|node| {
+        let body = &body;
+        async move {
+            if node == local {
+                return local_size(state, topic).await.ok();
+            }
+            let path = format!("/admin/nodes/{node}/size");
+            let answer = state.post_json(node, &path, headers, body).await?;
+            answer["storedBytes"].as_u64()
+        }
+    });
+
+    let sizes = futures::future::join_all(asked).await;
+    sizes.into_iter().flatten().sum()
 }
 
 async fn partitions(
@@ -111,27 +178,32 @@ async fn partitions(
         Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
     };
 
-    let view = state.node.views().load();
     let start = after.map_or(0, |after| after.saturating_add(1));
-    let entries = (start..topic.partitions)
-        .map(|index| (index, offsets::row_of(&state, &view.state, &topic, index)));
-    let page = Page::scan(entries, paging.limit, |_, row| {
-        node.is_none_or(|node| row.is_some_and(|row| row.node_id == Some(node)))
+    let wanted = match node {
+        Some(_) => page::fetch_count(paging.limit),
+        None => paging.limit.saturating_add(1),
+    };
+    let indexes: Vec<u32> = (start..topic.partitions).take(wanted).collect();
+    let partitions: Vec<(&Topic, u32)> = indexes.iter().map(|index| (&topic, *index)).collect();
+    let placed = offsets::placements(&state, &partitions).await;
+    let entries = indexes.into_iter().zip(placed);
+    let page = Page::scan(entries, paging.limit, |_, placement| {
+        node.is_none_or(|node| placement.is_some_and(|placement| placement.node_id == Some(node)))
     });
 
     let rows: Vec<_> = page
         .items
         .iter()
-        .map(|(index, row)| (&topic, *index, *row))
+        .map(|(index, placement)| (&topic, *index, *placement))
         .collect();
-    let known = offsets::current(&state, &headers, &view.state, &rows, None).await;
+    let known = offsets::current(&state, &headers, &rows, None).await;
 
-    paging.reply(page, |index, row| {
+    paging.reply(page, |index, placement| {
         let (offsets, current) = known
             .get(&Partition::new(topic.id, *index))
             .copied()
             .unwrap_or((None, false));
-        partition_json(*index, row.as_ref(), &view.state, offsets, current)
+        partition_json(*index, placement.as_ref(), offsets, current)
     })
 }
 
@@ -148,16 +220,17 @@ async fn partition(
         return missing_partition(index);
     }
 
-    let view = state.node.views().load();
-    let row = offsets::row_of(&state, &view.state, &topic, index);
-    let known =
-        offsets::current(&state, &headers, &view.state, &[(&topic, index, row)], None).await;
+    let placement = offsets::placements(&state, &[(&topic, index)])
+        .await
+        .pop()
+        .flatten();
+    let known = offsets::current(&state, &headers, &[(&topic, index, placement)], None).await;
 
     let (offsets, current) = known
         .get(&Partition::new(topic.id, index))
         .copied()
         .unwrap_or((None, false));
-    let body = partition_json(index, row.as_ref(), &view.state, offsets, current);
+    let body = partition_json(index, placement.as_ref(), offsets, current);
     (StatusCode::OK, Json(body)).into_response()
 }
 
@@ -260,7 +333,7 @@ async fn trim(
     match state
         .node
         .topics()
-        .delete_records(&topic, index, before, TRIM_TIMEOUT)
+        .delete_records(&topic, index, before)
         .await
     {
         Ok(start) => (StatusCode::OK, Json(json!({ "startOffset": start }))).into_response(),
@@ -285,29 +358,20 @@ fn topic_json(topic: &Topic) -> Value {
 
 fn partition_json(
     index: u32,
-    row: Option<&StreamRow>,
-    view: &MetadataState,
+    placement: Option<&Placement>,
     offsets: Option<Offsets>,
     current: bool,
 ) -> Value {
-    let pending = row
-        .and_then(|row| view.pending_transfers().get(&row.stream_id))
-        .map(|pending| json!({ "fromNode": pending.from_node, "toNode": pending.to_node }));
-
     json!({
         "index": index,
-        "streamId": row.map(|row| row.stream_id),
-        "ownerNodeId": row.and_then(|row| row.node_id),
-        "epoch": row.map(|row| row.epoch),
-        "state": row.map(|row| match row.state {
-            StreamState::Opened => "opened",
-            StreamState::Closed => "closed",
-        }),
-        "pendingTransfer": pending,
+        "streamId": placement.map(|placement| placement.stream_id),
+        "shard": placement.map(|placement| placement.shard_id),
+        "ownerNodeId": placement.and_then(|placement| placement.node_id),
+        "epoch": placement.map(|placement| placement.epoch),
         "startOffset": offsets.map(|offsets| offsets.start),
         "nextOffset": offsets.map(|offsets| offsets.next),
         "current": current,
-        "storedBytes": row.map(|row| view.stream_bytes(row.stream_id)),
+        "storedBytes": offsets.map(|offsets| offsets.stored_bytes),
     })
 }
 

@@ -359,7 +359,7 @@ func expectPico(response *http.Response, expected ...int) ([]byte, error) {
 			kind = ErrorConflict
 		}
 	case 410:
-		kind = ErrorOffsetGone
+		kind = ErrorOffsetOutOfRange
 	case 412:
 		kind = ErrorConflict
 	}
@@ -401,7 +401,7 @@ func expectDS(response *http.Response, expected ...int) ([]byte, error) {
 			kind, code = ErrorConflict, "conflict"
 		}
 	case 410:
-		kind, code = ErrorOffsetGone, "offset_gone"
+		kind, code = ErrorOffsetOutOfRange, "offset_out_of_range"
 	}
 	message := strings.TrimSpace(string(data))
 	if message == "" {

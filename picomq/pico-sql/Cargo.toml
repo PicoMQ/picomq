@@ -13,9 +13,11 @@ testing = []
 [dependencies]
 s3stream = { workspace = true }
 picomq-metadata = { workspace = true }
+picomq-core = { workspace = true }
 
 async-trait = { workspace = true }
 bytes = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

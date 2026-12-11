@@ -86,7 +86,7 @@ async fn partitions_page_by_index_and_filter_by_owner() {
     let partition = &first["items"][0];
     assert_eq!(partition["index"], 0);
     assert_eq!(partition["ownerNodeId"], 1);
-    assert_eq!(partition["state"], "opened");
+    assert!(partition["shard"].is_u64());
     assert_eq!(partition["startOffset"], 0);
     assert_eq!(partition["nextOffset"], 3);
     assert_eq!(partition["current"], true);

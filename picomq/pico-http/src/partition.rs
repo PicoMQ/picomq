@@ -1,7 +1,7 @@
 use axum::http::Uri;
 use picomq_core::topic::Topic;
 use picomq_protocol::pico::Q_PARTITION;
-use picomq_server::{ErrorKind, LogOffsets, ServiceError, Topics};
+use picomq_server::{ErrorKind, LogOffsets, OffsetToken, ServiceError, Topics};
 
 use crate::http::{bad_request, parse_strict_u64, query_param};
 
@@ -25,6 +25,19 @@ pub(crate) async fn resolve(
         .ok_or_else(|| ServiceError::kind(ErrorKind::NotFound))?;
 
     choose(&topic, requested)
+}
+
+/// Where a read from the beginning starts: the partition's first record
+/// that is still there. That is past offset zero once the partition was
+/// trimmed or its retention dropped records.
+pub(crate) async fn start(
+    topics: &Topics,
+    name: &str,
+    partition: u32,
+) -> Result<OffsetToken, ServiceError> {
+    let offsets = offsets(topics, name, partition).await?;
+
+    Ok(offsets.map_or_else(OffsetToken::beginning, |(_, offsets)| offsets.start_offset))
 }
 
 pub(crate) async fn offsets(

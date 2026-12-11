@@ -34,7 +34,8 @@ use picomq_protocol::mime::{is_json, mime_of};
 use picomq_server::ownership::OwnershipService;
 use picomq_server::types::Producer;
 use picomq_server::{
-    AppendCommand, CreateCommand, ErrorKind, OffsetToken, ReadResult, ServiceError, Topics,
+    AppendCommand, CreateCommand, DEFAULT_REQUEST_MEMORY_BYTES, ErrorKind, OffsetToken, ReadResult,
+    RequestMemory, Reservation, ServiceError, Topics,
 };
 
 use crate::http::{
@@ -43,7 +44,8 @@ use crate::http::{
     set_header, truthy,
 };
 use crate::partition;
-use crate::route::{RoutingMode, route, stream_name};
+use crate::requests::{QUEUED_CHUNKS, attach, refused, reserve_response};
+use crate::route::{Routing, RoutingMode, stream_name};
 
 const CT_EVENT_STREAM: &str = "text/event-stream";
 const CT_TEXT: &str = "text/plain; charset=utf-8";
@@ -63,6 +65,7 @@ pub struct DsFrontend {
     sse_max_duration: Duration,
     max_chunk_size: usize,
     max_request_size: usize,
+    requests: Arc<RequestMemory>,
 }
 
 impl DsFrontend {
@@ -108,6 +111,7 @@ impl DsFrontend {
             } else {
                 DEFAULT_MAX_REQUEST_SIZE
             },
+            requests: Arc::new(RequestMemory::new(DEFAULT_REQUEST_MEMORY_BYTES)),
         }
     }
 
@@ -115,6 +119,19 @@ impl DsFrontend {
     pub fn with_authorizer(mut self, authorizer: Option<Arc<Authorizer>>) -> Self {
         self.authorizer = authorizer;
         self
+    }
+
+    pub fn with_requests(mut self, requests: Arc<RequestMemory>) -> Self {
+        self.requests = requests;
+        self
+    }
+
+    fn routing(&self) -> Routing<'_> {
+        Routing {
+            ownership: self.ownership.as_ref(),
+            topics: &self.topics,
+            mode: self.mode,
+        }
     }
 
     pub fn router(self: Arc<Self>) -> Router {
@@ -159,20 +176,20 @@ async fn dispatch(
         Ok(requested) => requested,
         Err(e) => return service_error_response(e),
     };
-    if let Some(response) = route(
-        frontend.ownership.as_ref(),
-        &frontend.topics,
-        frontend.mode,
-        &parts.method,
-        &parts.uri,
-        &name,
-        requested,
-    )
-    .await
+    let routing = frontend.routing();
+    if let Some(response) = routing
+        .route(&parts.method, &parts.uri, &name, requested)
+        .await
     {
         return response;
     }
-    frontend.handle(parts, body, name, requested).await
+
+    let (method, uri) = (parts.method.clone(), parts.uri.clone());
+    let response = frontend.handle(parts, body, name.clone(), requested).await;
+
+    routing
+        .route_refused(response, &method, &uri, &name, requested)
+        .await
 }
 
 impl DsFrontend {
@@ -248,7 +265,7 @@ impl DsFrontend {
 
         let mut response = respond(
             if result.created { 201 } else { 200 },
-            meta.partitions.first().map(|offsets| &offsets.next_offset),
+            meta.offsets.as_ref().map(|offsets| &offsets.next_offset),
             meta.topic.closed,
         );
         set_header(
@@ -387,7 +404,8 @@ impl DsFrontend {
                     .topics
                     .read(name, partition, offset, self.max_chunk_size, 0)
                     .await?;
-                self.write_read(headers, &scope, offset, out, false, offset_now)
+                self.read_response(headers, &scope, offset, out, false, offset_now)
+                    .await
             }
             Some(LIVE_LONG_POLL) => {
                 self.long_poll(
@@ -423,7 +441,9 @@ impl DsFrontend {
             .read(name, partition, offset, self.max_chunk_size, 0)
             .await?;
         if !(out.records.is_empty() && out.up_to_date) || out.closed {
-            let mut response = self.write_read(headers, scope, offset, out, true, false)?;
+            let mut response = self
+                .read_response(headers, scope, offset, out, true, false)
+                .await?;
             set_header(&mut response, H_STREAM_CURSOR, &cursor.to_string());
             return Ok(response);
         }
@@ -438,7 +458,9 @@ impl DsFrontend {
                 .topics
                 .read(name, partition, offset, self.max_chunk_size, 0)
                 .await?;
-            let mut response = self.write_read(headers, scope, offset, out, true, false)?;
+            let mut response = self
+                .read_response(headers, scope, offset, out, true, false)
+                .await?;
             set_header(&mut response, H_STREAM_CURSOR, &cursor.to_string());
             return Ok(response);
         }
@@ -480,8 +502,9 @@ impl DsFrontend {
             set_header(&mut response, H_STREAM_SSE_DATA_ENCODING, "base64");
         }
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+        let (tx, rx) = tokio::sync::mpsc::channel::<(Bytes, Reservation)>(QUEUED_CHUNKS);
         let topics = self.topics.clone();
+        let requests = self.requests.clone();
         let name = name.to_owned();
         let max_chunk_size = self.max_chunk_size;
         let deadline = tokio::time::Instant::now() + self.sse_max_duration;
@@ -491,6 +514,11 @@ impl DsFrontend {
             let mut offset = start;
             let mut announced_caught_up = false;
             while tokio::time::Instant::now() < deadline {
+                let taken = tokio::time::timeout_at(deadline, tx.reserve());
+                let Ok(Ok(place)) = taken.await else {
+                    return;
+                };
+
                 let Ok(read) = topics
                     .read(&name, partition, offset, max_chunk_size, 0)
                     .await
@@ -499,23 +527,27 @@ impl DsFrontend {
                 };
 
                 if !read.records.is_empty() {
+                    let bytes = read.value_bytes().min(requests.response_limit());
+                    let reservation = requests.reserve(bytes).await;
                     let payloads: Vec<Bytes> = read
                         .records
                         .iter()
                         .map(|r| r.record.value.clone().unwrap_or_default())
                         .collect();
-                    if tx.send(encoder.data_event(&payloads)).await.is_err() {
-                        return;
-                    }
                     offset = read.next_offset;
                     let closed_at_tail = read.closed && read.up_to_date;
-                    let control = encoder.control_event(
-                        &offset.value(),
-                        if closed_at_tail { None } else { Some(cursor) },
-                        read.up_to_date,
-                        closed_at_tail,
-                    );
-                    if tx.send(control).await.is_err() || closed_at_tail {
+                    let events = [
+                        encoder.data_event(&payloads),
+                        encoder.control_event(
+                            &offset.value(),
+                            if closed_at_tail { None } else { Some(cursor) },
+                            read.up_to_date,
+                            closed_at_tail,
+                        ),
+                    ];
+                    let events = Bytes::from(events.concat());
+                    place.send((events, reservation));
+                    if closed_at_tail {
                         return;
                     }
                     announced_caught_up = read.up_to_date;
@@ -523,18 +555,16 @@ impl DsFrontend {
                 }
 
                 if read.closed {
-                    let _ = tx
-                        .send(encoder.control_event(&read.next_offset.value(), None, true, true))
-                        .await;
+                    let control =
+                        encoder.control_event(&read.next_offset.value(), None, true, true);
+                    place.send((control, Reservation::default()));
                     return;
                 }
 
                 if !announced_caught_up {
                     let control =
                         encoder.control_event(&read.next_offset.value(), Some(cursor), true, false);
-                    if tx.send(control).await.is_err() {
-                        return;
-                    }
+                    place.send((control, Reservation::default()));
                     announced_caught_up = true;
                 }
 
@@ -548,8 +578,28 @@ impl DsFrontend {
             }
         });
 
-        *response.body_mut() =
-            Body::from_stream(ReceiverStream::new(rx).map(Ok::<_, std::convert::Infallible>));
+        *response.body_mut() = Body::from_stream(
+            ReceiverStream::new(rx)
+                .map(|(event, _reservation)| Ok::<_, std::convert::Infallible>(event)),
+        );
+        Ok(response)
+    }
+
+    async fn read_response(
+        &self,
+        headers: &HeaderMap,
+        scope: &str,
+        start: OffsetToken,
+        out: ReadResult,
+        live: bool,
+        offset_now: bool,
+    ) -> Result<Response, ServiceError> {
+        let Some(reservation) = reserve_response(&self.requests, out.value_bytes()).await else {
+            return Ok(refused());
+        };
+
+        let mut response = self.write_read(headers, scope, start, out, live, offset_now)?;
+        attach(&mut response, reservation);
         Ok(response)
     }
 
@@ -629,13 +679,16 @@ impl DsFrontend {
             if required {
                 return Err(bad_request("offset required"));
             }
-            return Ok(OffsetToken::beginning());
+            return partition::start(&self.topics, name, partition).await;
         };
         if raw.eq_ignore_ascii_case(OFFSET_NOW) {
             return partition::offsets(&self.topics, name, partition)
                 .await?
                 .map(|(_, offsets)| offsets.next_offset)
                 .ok_or_else(|| ServiceError::kind(ErrorKind::NotFound));
+        }
+        if OffsetToken::names_beginning(Some(raw)) {
+            return partition::start(&self.topics, name, partition).await;
         }
         OffsetToken::parse(Some(raw))
     }
@@ -666,12 +719,14 @@ fn options() -> Response {
 }
 
 pub(crate) fn service_error_response(e: ServiceError) -> Response {
-    match e.kind {
+    let kind = e.kind;
+    let mut response = match e.kind {
         ErrorKind::NotFound => respond(404, None, false),
         ErrorKind::BadRequest
         | ErrorKind::InvalidName
         | ErrorKind::CorruptBatch
         | ErrorKind::MatchFailed => fail(400, &e.message),
+        ErrorKind::OffsetOutOfRange => fail(410, &e.message),
         ErrorKind::Fenced => {
             let mut response = fail(403, &e.message);
             if let Some(epoch) = e.producer_epoch {
@@ -701,7 +756,10 @@ pub(crate) fn service_error_response(e: ServiceError) -> Response {
         ErrorKind::Durability | ErrorKind::Internal => fail(500, &e.message),
         ErrorKind::Timeout => fail(504, &e.message),
         ErrorKind::Transferring | ErrorKind::Unavailable => fail(503, &e.message),
-    }
+    };
+    response.extensions_mut().insert(kind);
+
+    response
 }
 
 /// DS bodies are value-only records; JSON arrays fan out per element.
@@ -780,5 +838,12 @@ mod tests {
         assert_eq!(moving.status(), 503);
         let conflict = service_error_response(ServiceError::kind(ErrorKind::Conflict));
         assert_eq!(conflict.status(), 409);
+    }
+
+    #[test]
+    fn a_read_from_below_the_start_of_the_log_answers_410() {
+        let below = service_error_response(ServiceError::kind(ErrorKind::OffsetOutOfRange));
+
+        assert_eq!(below.status(), 410);
     }
 }

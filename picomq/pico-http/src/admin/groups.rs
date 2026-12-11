@@ -9,12 +9,11 @@ use axum::{Json, Router};
 use picomq_auth::{AuthError, AuthPrincipal, Operation, Scope};
 use picomq_common::name::canonical;
 use picomq_core::topic::{Topic, TopicId};
-use picomq_metadata::MetadataState;
+use picomq_metadata::Local;
 use picomq_server::{
-    CommittedOffset, GroupCoordinator, GroupError, ListedGroup, MemberDescription, MemberRole,
+    CommittedOffset, GroupCoordinator, GroupError, ListedGroup, Log, MemberDescription, MemberRole,
     OffsetCommit, Page, Partition,
 };
-use s3stream::StreamState;
 use serde_json::{Value, json};
 
 use super::offsets;
@@ -49,19 +48,26 @@ async fn list(State(state): State<AdminState>, uri: Uri, headers: HeaderMap) -> 
         Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
     };
     let groups = state.node.groups();
-    let page = groups.list(
-        scope(principal.as_ref()),
-        paging.filter("prefix").unwrap_or(""),
-        paging.after.as_deref(),
-        paging.limit,
-    );
+    let page = match groups
+        .list(
+            scope(principal.as_ref()),
+            paging.filter("prefix").unwrap_or(""),
+            paging.after.as_deref(),
+            paging.limit,
+        )
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => return service_error(error),
+    };
 
-    let view = state.node.views().load();
-    let local = state.node.config().node_id;
+    let local = state.node.lookup().local();
+    let node_id = state.node.node_id();
     let mut coordinators = BTreeMap::new();
     let mut by_node: BTreeMap<i32, Vec<String>> = BTreeMap::new();
-    for (group_id, _) in &page.items {
-        let coordinator = coordinator_of(&state, &view.state, group_id);
+    let ids: Vec<&String> = page.items.iter().map(|(group_id, _)| group_id).collect();
+    let found = coordinators_of(&state, &ids).await;
+    for (group_id, coordinator) in ids.into_iter().zip(found) {
         if let Some(node) = coordinator {
             by_node.entry(node).or_default().push(group_id.clone());
         }
@@ -69,12 +75,12 @@ async fn list(State(state): State<AdminState>, uri: Uri, headers: HeaderMap) -> 
     }
 
     let mut listed: BTreeMap<String, Value> = BTreeMap::new();
-    if let Some(ids) = by_node.remove(&local) {
+    if let Some(ids) = by_node.remove(&node_id) {
         for group in groups.listed_groups(scope(principal.as_ref()), &ids).await {
             listed.insert(group.group_id.clone(), listed_json(&group));
         }
     }
-    listed.extend(remote_listed_groups(&state, &headers, &view.state, by_node).await);
+    listed.extend(remote_listed_groups(&state, &headers, &local, by_node).await);
 
     paging.reply(page, |group_id, _| {
         let coordinator = coordinators.get(group_id).copied().flatten();
@@ -94,7 +100,7 @@ async fn listed_groups(
     Path(id): Path<i32>,
     request: Request,
 ) -> Response {
-    if id != state.node.config().node_id {
+    if id != state.node.node_id() {
         return state.forward_to(id, request).await;
     }
 
@@ -148,7 +154,7 @@ async fn detail(
     {
         Ok((listed, committed)) => {
             let mut body = listed_json(&listed);
-            body["coordinatorNodeId"] = json!(state.node.config().node_id);
+            body["coordinatorNodeId"] = json!(state.node.node_id());
             body["committedPartitions"] = json!(committed);
             (StatusCode::OK, Json(body)).into_response()
         }
@@ -241,17 +247,21 @@ async fn offsets(
             .is_some_and(|topic| allowed(principal.as_ref(), Operation::Head, topic))
     });
 
-    let view = state.node.views().load();
-    let rows: Vec<_> = page
+    let located: Vec<_> = page
         .items
         .iter()
         .filter_map(|(partition, _)| {
             let topic = topics.get(&partition.topic)?.as_ref()?;
-            let row = offsets::row_of(&state, &view.state, topic, partition.index);
-            Some((topic, partition.index, row))
+            Some((topic, partition.index))
         })
         .collect();
-    let known = offsets::current(&state, &headers, &view.state, &rows, None).await;
+    let found = offsets::placements(&state, &located).await;
+    let rows: Vec<_> = located
+        .iter()
+        .zip(found)
+        .map(|((topic, index), placement)| (*topic, *index, placement))
+        .collect();
+    let known = offsets::current(&state, &headers, &rows, None).await;
 
     let page = Page {
         items: page
@@ -472,22 +482,18 @@ async fn positions(
         return Ok(indexes.iter().map(|index| (*index, offset)).collect());
     }
 
-    let view = state.node.views().load();
-    let rows: Vec<_> = indexes
+    let partitions: Vec<(&Topic, u32)> = indexes.iter().map(|index| (topic, *index)).collect();
+    let found = offsets::placements(state, &partitions).await;
+    let rows: Vec<_> = partitions
         .iter()
-        .map(|index| {
-            (
-                topic,
-                *index,
-                offsets::row_of(state, &view.state, topic, *index),
-            )
-        })
+        .zip(found)
+        .map(|((topic, index), placement)| (*topic, *index, placement))
         .collect();
     let timestamp = match target {
         Target::Timestamp(timestamp) => Some(timestamp),
         _ => None,
     };
-    let known = offsets::current(state, headers, &view.state, &rows, timestamp).await;
+    let known = offsets::current(state, headers, &rows, timestamp).await;
 
     let mut positions = Vec::with_capacity(indexes.len());
     for index in indexes {
@@ -516,16 +522,16 @@ async fn at_coordinator(
     existing: bool,
 ) -> Result<(Request, Option<AuthPrincipal>), Box<Response>> {
     let principal = authenticate(state.authorizer.as_deref(), request.headers()).await?;
-    if existing
-        && !matches!(
-            state
-                .node
-                .service()
-                .stream_id(&GroupCoordinator::log(group)),
-            Ok(Some(_))
-        )
-    {
-        return Err(Box::new(group_error(GroupError::GroupNotFound)));
+    if existing {
+        let stream_id = state
+            .node
+            .service()
+            .stream_id(&GroupCoordinator::log(group))
+            .await
+            .map_err(|error| Box::new(service_error(error)))?;
+        if stream_id.is_none() {
+            return Err(Box::new(group_error(GroupError::GroupNotFound)));
+        }
     }
 
     let coordinator = state
@@ -534,12 +540,12 @@ async fn at_coordinator(
         .find_coordinator(scope(principal.as_ref()), group)
         .await
         .map_err(|error| Box::new(group_error(error)))?;
-    if coordinator == state.node.config().node_id {
+    if coordinator == state.node.node_id() {
         return Ok((request, principal));
     }
 
-    let view = state.node.views().load();
-    if offsets::fenced(&view.state, coordinator) {
+    let local = state.node.lookup().local();
+    if offsets::fenced(&local, coordinator) {
         return Err(Box::new(group_error(GroupError::CoordinatorNotAvailable)));
     }
     Err(Box::new(state.forward_to(coordinator, request).await))
@@ -548,12 +554,12 @@ async fn at_coordinator(
 async fn remote_listed_groups(
     state: &AdminState,
     headers: &HeaderMap,
-    view: &MetadataState,
+    local: &Local,
     by_node: BTreeMap<i32, Vec<String>>,
 ) -> BTreeMap<String, Value> {
     let requests = by_node
         .into_iter()
-        .filter(|(node, _)| !offsets::fenced(view, *node))
+        .filter(|(node, _)| !offsets::fenced(local, *node))
         .map(|(node, ids)| async move {
             let path = format!("/admin/nodes/{node}/groups");
             let body = json!({ "groups": ids });
@@ -578,14 +584,19 @@ async fn remote_listed_groups(
         .collect()
 }
 
-fn coordinator_of(state: &AdminState, view: &MetadataState, group: &str) -> Option<i32> {
-    let stream_id = state
-        .node
-        .service()
-        .stream_id(&GroupCoordinator::log(group))
-        .ok()??;
-    let row = view.streams().get(&stream_id)?;
-    row.node_id.filter(|_| row.state == StreamState::Opened)
+async fn coordinators_of(state: &AdminState, groups: &[&String]) -> Vec<Option<i32>> {
+    let logs: Vec<Log> = groups
+        .iter()
+        .map(|group| GroupCoordinator::log(group))
+        .collect();
+    let Ok(placements) = state.node.service().placements(&logs).await else {
+        return vec![None; groups.len()];
+    };
+
+    placements
+        .into_iter()
+        .map(|placement| placement.and_then(|placement| placement.node_id))
+        .collect()
 }
 
 fn listed_json(listed: &ListedGroup) -> Value {

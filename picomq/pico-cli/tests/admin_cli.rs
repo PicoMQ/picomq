@@ -26,7 +26,7 @@ async fn admin_commands() {
 
     let cluster = admin(&server, &["cluster"]).ok();
     assert!(cluster.stdout.contains("node=1"), "{}", cluster.stdout);
-    assert!(cluster.stdout.contains("streams=1"), "{}", cluster.stdout);
+    assert!(cluster.stdout.contains("shards=256"), "{}", cluster.stdout);
 
     let as_json = admin(&server, &["--json", "cluster"]).ok();
     let parsed: serde_json::Value = serde_json::from_str(&as_json.stdout).unwrap();
@@ -35,7 +35,11 @@ async fn admin_commands() {
     let nodes = admin(&server, &["nodes"]).ok();
     assert!(nodes.stdout.contains("node=1"), "{}", nodes.stdout);
     assert!(nodes.stdout.contains("(this node)"), "{}", nodes.stdout);
-    assert!(nodes.stdout.contains("fenced=false"), "{}", nodes.stdout);
+    assert!(
+        nodes.stdout.contains("membership=active"),
+        "{}",
+        nodes.stdout
+    );
 
     let stream = admin(&server, &["stream", "/streams/adm"]).ok();
     assert!(
@@ -43,7 +47,11 @@ async fn admin_commands() {
         "{}",
         stream.stdout
     );
-    assert!(stream.stdout.contains("state=opened"), "{}", stream.stdout);
+    assert!(
+        stream.stdout.contains("owner=1 epoch=1"),
+        "{}",
+        stream.stdout
+    );
     assert!(
         stream.stdout.contains("next=1 current=true"),
         "{}",

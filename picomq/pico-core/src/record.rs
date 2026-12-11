@@ -14,6 +14,8 @@ const ATTR_CONTROL: i16 = 1 << 5;
 const NO_PRODUCER_ID: i64 = -1;
 const NO_PRODUCER_EPOCH: i16 = -1;
 const NO_SEQUENCE: i32 = -1;
+const CONTROLS_MARKER: i64 = -1;
+const CONTROLS_HEADER_LEN: usize = 12;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct LogRecord {
@@ -58,6 +60,12 @@ pub struct StreamRecord {
     pub record: LogRecord,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlRecord {
+    pub record_type: i16,
+    pub value: Bytes,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NumericProducer {
     pub id: i64,
@@ -74,7 +82,8 @@ pub struct BatchHeader {
     pub max_timestamp_ms: i64,
     pub compression: i16,
     pub log_append_time: bool,
-    pub transactional_or_control: bool,
+    pub transactional: bool,
+    pub control: bool,
     pub producer: Option<NumericProducer>,
     pub len: usize,
 }
@@ -257,7 +266,8 @@ pub fn batch_header(payload: &[u8]) -> Result<BatchHeader, RecordError> {
         max_timestamp_ms,
         compression: attributes & ATTR_COMPRESSION,
         log_append_time: attributes & ATTR_LOG_APPEND_TIME != 0,
-        transactional_or_control: attributes & (ATTR_TRANSACTIONAL | ATTR_CONTROL) != 0,
+        transactional: attributes & ATTR_TRANSACTIONAL != 0,
+        control: attributes & ATTR_CONTROL != 0,
         producer,
         len,
     })
@@ -318,6 +328,51 @@ pub fn decode_batches(payload: &Bytes) -> Result<Vec<StreamRecord>, RecordError>
     }
 
     Ok(out)
+}
+
+/// The control records of one append as the bytes that go in front of its
+/// batches. They start where a batch would have its base offset, with a
+/// value no batch has.
+pub fn encode_controls(controls: &[ControlRecord]) -> Bytes {
+    let body: usize = controls.iter().map(|control| 6 + control.value.len()).sum();
+    let mut buf = BytesMut::with_capacity(CONTROLS_HEADER_LEN + body);
+    buf.put_i64(CONTROLS_MARKER);
+    buf.put_i32(length(body));
+    for control in controls {
+        buf.put_i16(control.record_type);
+        buf.put_i32(length(control.value.len()));
+        buf.put_slice(&control.value);
+    }
+    buf.freeze()
+}
+
+pub fn split_controls(payload: &Bytes) -> Result<(Vec<ControlRecord>, Bytes), RecordError> {
+    let marked =
+        payload.len() >= CONTROLS_HEADER_LEN && payload[..8] == CONTROLS_MARKER.to_be_bytes();
+    if !marked {
+        return Ok((Vec::new(), payload.clone()));
+    }
+    let body = i32::from_be_bytes(payload[8..12].try_into().expect("4 bytes"));
+    let body = usize::try_from(body).map_err(|_| RecordError::Truncated)?;
+    let end = CONTROLS_HEADER_LEN + body;
+    if end > payload.len() {
+        return Err(RecordError::Truncated);
+    }
+
+    let mut section = payload.slice(CONTROLS_HEADER_LEN..end);
+    let mut controls = Vec::new();
+    while section.has_remaining() {
+        if section.remaining() < 6 {
+            return Err(RecordError::Truncated);
+        }
+        let record_type = section.get_i16();
+        let len = usize::try_from(section.get_i32()).map_err(|_| RecordError::Truncated)?;
+        controls.push(ControlRecord {
+            record_type,
+            value: split(&mut section, len)?,
+        });
+    }
+    Ok((controls, payload.slice(end..)))
 }
 
 #[cfg(feature = "compression")]
