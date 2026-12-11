@@ -1,18 +1,19 @@
 import { admin, request, requestText } from './client'
 import { listing, read } from './query'
 
+export type Membership = 'joining' | 'active' | 'fenced'
+
 export interface ClusterNode {
   nodeId: number
   nodeEpoch: number
   advertisedAddress: string | null
   slots: number
   local: boolean
-  openingCount: number
-  placedCount: number
-  fenced: boolean
+  shardCount: number
+  membership: Membership
 }
 
-export const nodes = (fenced?: boolean) => listing<ClusterNode>(['nodes'], { fenced })
+export const nodes = (membership?: Membership) => listing<ClusterNode>(['nodes'], { membership })
 
 export const node = (id: number) => read<ClusterNode>(['nodes', id])
 

@@ -51,7 +51,7 @@ impl std::fmt::Debug for HandlerOutcome {
 pub async fn dispatch(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
     if req.api_key != ApiKey::ApiVersions as i16
         && !crate::versions::is_supported(req.api_key, req.api_version)

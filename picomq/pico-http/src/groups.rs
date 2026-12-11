@@ -128,12 +128,19 @@ async fn list(State(state): State<GroupState>, uri: Uri, headers: HeaderMap) -> 
         Err(response) => return *response,
     };
 
-    let page = state.groups.list(
-        scope(&caller),
-        &prefix,
-        paging.after.as_deref(),
-        paging.limit,
-    );
+    let page = match state
+        .groups
+        .list(
+            scope(&caller),
+            &prefix,
+            paging.after.as_deref(),
+            paging.limit,
+        )
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => return service_error_response(error),
+    };
     let mut response = paging.reply(page, |group, _| json!(strip_group(&caller, group)));
     set_header(&mut response, header::CACHE_CONTROL.as_str(), "no-store");
     response

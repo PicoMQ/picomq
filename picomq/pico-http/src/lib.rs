@@ -11,6 +11,8 @@ mod observe;
 mod paging;
 mod partition;
 pub mod pico;
+mod probe;
+mod requests;
 pub mod route;
 pub mod serve;
 
@@ -18,5 +20,6 @@ pub use admin::AdminState;
 pub use auth::{Permit, gate};
 pub use ds::DsFrontend;
 pub use pico::PicoFrontend;
+pub use probe::Probe;
 pub use route::RoutingMode;
 pub use serve::{ALPN, HttpProtocol, RunningServer, ServeOptions, serve};

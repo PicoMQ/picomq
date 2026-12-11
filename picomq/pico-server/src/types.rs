@@ -101,11 +101,27 @@ pub struct SubmittedBatchAppend {
     pub(crate) base_offset: u64,
     pub(crate) log_start_offset: u64,
     pub(crate) notify_offset: u64,
-    pub(crate) duplicate: bool,
-    pub(crate) pending: Option<s3stream::PendingAppend>,
+    pub(crate) durability: Durability,
     pub(crate) batches: Vec<StreamBatch>,
-    pub(crate) checkpoint: bool,
-    pub(crate) expired: Vec<String>,
+}
+
+impl SubmittedBatchAppend {
+    pub fn duplicate(&self) -> bool {
+        matches!(self.durability, Durability::Duplicate { .. })
+    }
+}
+
+pub(crate) enum Durability {
+    Append {
+        pending: s3stream::PendingAppend,
+        entry: std::sync::Arc<crate::memory::Entry>,
+    },
+    /// It repeats a batch the log took in already, and is answered once
+    /// the log is durable up to `offset`, which covers that batch.
+    Duplicate {
+        stream: std::sync::Arc<dyn s3stream::Stream>,
+        offset: u64,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,6 +138,7 @@ pub struct BatchReadResult {
     pub next_offset: u64,
     pub high_watermark: u64,
     pub log_start_offset: u64,
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -299,6 +316,14 @@ pub struct ReadResult {
 }
 
 impl ReadResult {
+    pub fn value_bytes(&self) -> usize {
+        self.records
+            .iter()
+            .filter_map(|record| record.record.value.as_deref())
+            .map(<[u8]>::len)
+            .sum()
+    }
+
     pub fn concatenated_values(&self) -> Bytes {
         let values = self
             .records
@@ -327,10 +352,22 @@ pub struct LogOffsets {
     pub submitted_offset: OffsetToken,
 }
 
+impl LogOffsets {
+    pub fn empty(stream_id: u64) -> Self {
+        let start = OffsetToken::of_record_offset(0);
+        Self {
+            stream_id,
+            start_offset: start,
+            next_offset: start,
+            submitted_offset: start,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TopicMeta {
     pub topic: Topic,
-    pub partitions: Vec<LogOffsets>,
+    pub offsets: Option<LogOffsets>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -339,38 +376,46 @@ pub struct NodeMeta {
     pub advertised_address: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogStream {
+    pub stream_id: u64,
+    pub shard_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub stream_id: u64,
+    pub shard_id: u64,
+    pub epoch: u64,
+    pub node_id: Option<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Owner {
     pub stream_id: Option<u64>,
     pub epoch: u64,
-    pub local: bool,
-    pub owner_node_id: Option<i32>,
-    pub owner_advertised_address: Option<String>,
+    pub location: Location,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Location {
+    Local,
+    Remote {
+        node_id: i32,
+        address: Option<String>,
+    },
+    Unavailable,
 }
 
 impl Owner {
-    pub fn local(stream_id: Option<u64>, epoch: u64) -> Self {
-        Self {
-            stream_id,
-            epoch,
-            local: true,
-            owner_node_id: None,
-            owner_advertised_address: None,
-        }
+    pub fn local(&self) -> bool {
+        self.location == Location::Local
     }
 
-    pub fn remote(
-        stream_id: u64,
-        epoch: u64,
-        owner_node_id: i32,
-        owner_advertised_address: String,
-    ) -> Self {
-        Self {
-            stream_id: Some(stream_id),
-            epoch,
-            local: false,
-            owner_node_id: Some(owner_node_id),
-            owner_advertised_address: Some(owner_advertised_address),
+    pub fn node_id(&self) -> Option<i32> {
+        match self.location {
+            Location::Remote { node_id, .. } => Some(node_id),
+            Location::Local | Location::Unavailable => None,
         }
     }
 }

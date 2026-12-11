@@ -11,10 +11,11 @@ use bytes::Bytes;
 use picomq_core::record::{LogRecord, encode_batch};
 use picomq_protocol::record::{PicoRecord, decode_batch_read, encode_batch_append};
 use picomq_server::ownership::OwnershipService;
-use picomq_server::{CreateCommand, Log, NodeMeta, Owner, ServiceError};
+use picomq_server::{CreateCommand, Location, Log, NodeMeta, Owner, ServiceError};
 use serde_json::{Value, json};
 
-use common::picomq_server;
+use common::{picomq_server, picomq_server_limited};
+use picomq_listener::Connections;
 
 const CT_BATCH_JSON: &str = "application/vnd.picomq.batch+json";
 const CT_BATCH_BINARY: &str = "application/vnd.picomq.batch";
@@ -542,15 +543,21 @@ struct RemoteOwnership {
 impl OwnershipService for RemoteOwnership {
     async fn owner_of(&self, log: &Log) -> Result<Owner, ServiceError> {
         if *log == self.local {
-            return Ok(Owner::local(None, 0));
+            return Ok(Owner {
+                stream_id: None,
+                epoch: 0,
+                location: Location::Local,
+            });
         }
 
-        Ok(Owner::remote(
-            7,
-            1,
-            2,
-            "http://owner.example:4437/".to_owned(),
-        ))
+        Ok(Owner {
+            stream_id: Some(7),
+            epoch: 1,
+            location: Location::Remote {
+                node_id: 2,
+                address: Some("http://owner.example:4437/".to_owned()),
+            },
+        })
     }
 
     fn local_node(&self) -> NodeMeta {
@@ -1053,6 +1060,217 @@ async fn kafka_records_read_back_whole_over_pico() {
         ]
     );
     assert_eq!(decoded[1].record.body, None);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_append_is_refused_while_the_request_memory_is_full_and_taken_once_there_is_room() {
+    let server = picomq_server().await;
+    let http = client();
+    let url = format!("{}/full/orders", server.base_url);
+    let created = http
+        .put(&url)
+        .header("Content-Type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let append = || {
+        http.post(&url)
+            .header("Content-Type", "text/plain")
+            .body("one")
+            .send()
+    };
+
+    let taken = server.node.requests().reserve(usize::MAX).await;
+    let refused = append().await.unwrap();
+    let read = http.get(format!("{url}?seq=0")).send().await.unwrap();
+
+    assert_eq!(refused.status(), 503);
+    assert_eq!(refused.headers()["Retry-After"], "1");
+    assert_eq!(read.status(), 200);
+
+    drop(taken);
+    let appended = append().await.unwrap();
+
+    assert_eq!(appended.status(), 200);
+    assert_eq!(appended.headers()["Pico-Start-Seq"], "0");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_read_is_refused_while_there_is_no_room_for_its_response_and_gives_its_memory_back() {
+    let server = picomq_server().await;
+    let http = client();
+    let url = format!("{}/full/reads", server.base_url);
+    http.put(&url)
+        .header("Content-Type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+    http.post(&url)
+        .header("Content-Type", "text/plain")
+        .body("one")
+        .send()
+        .await
+        .unwrap();
+    let read = || http.get(format!("{url}?seq=0&format=raw")).send();
+
+    let taken = server.node.requests().reserve(usize::MAX).await;
+    let refused = read().await.unwrap();
+
+    assert_eq!(refused.status(), 503);
+    assert_eq!(refused.headers()["Retry-After"], "1");
+
+    drop(taken);
+    let answered = read().await.unwrap();
+
+    assert_eq!(answered.status(), 200);
+    assert_eq!(answered.headers()["Content-Length"], "3");
+    assert_eq!(answered.text().await.unwrap(), "one");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while server.node.requests().budget().used > 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "memory not given back"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_body_larger_than_the_connections_read_buffer_is_appended_whole() {
+    let server = picomq_server().await;
+    let http = client();
+    let url = format!("{}/large/orders", server.base_url);
+    let created = http
+        .put(&url)
+        .header("Content-Type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+
+    let appended = http
+        .post(&url)
+        .header("Content-Type", "application/octet-stream")
+        .body(body.clone())
+        .send()
+        .await
+        .unwrap();
+    let read = http
+        .get(format!("{url}?seq=0&format=binary&bytes=1000000"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+
+    assert_eq!(appended.status(), 200);
+    let decoded = decode_batch_read(&read).unwrap();
+    assert_eq!(decoded[0].record.body.as_deref(), Some(&body[..]));
+
+    server.shutdown().await;
+}
+
+fn unsized_body(bytes: &'static [u8]) -> reqwest::Body {
+    let chunks = futures::stream::iter([Ok::<_, std::io::Error>(Bytes::from_static(bytes))]);
+    reqwest::Body::wrap_stream(chunks)
+}
+
+#[tokio::test]
+async fn a_body_that_does_not_say_its_length_reserves_only_what_arrives() {
+    let server = picomq_server().await;
+    let http = client();
+    let url = format!("{}/unsized/orders", server.base_url);
+    let created = http
+        .put(&url)
+        .header("Content-Type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    let append = || {
+        http.post(&url)
+            .header("Content-Type", "text/plain")
+            .body(unsized_body(b"one"))
+            .send()
+    };
+    let limit = server.node.requests().budget().limit as usize;
+
+    let most = server.node.requests().reserve(limit - 1024).await;
+    let appended = append().await.unwrap();
+    drop(most);
+
+    let all = server.node.requests().reserve(limit).await;
+    let refused = append().await.unwrap();
+    drop(all);
+
+    assert_eq!(appended.status(), 200);
+    assert_eq!(refused.status(), 503);
+    assert_eq!(refused.headers()["Retry-After"], "1");
+    assert_eq!(server.node.requests().budget().used, 0);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_idle_connection_is_closed_when_the_node_needs_its_place_for_another() {
+    let connections = Connections::new(1, Duration::from_secs(600));
+    let server = picomq_server_limited(connections.clone()).await;
+    let url = format!("{}/limited/idle", server.base_url);
+    let first = client();
+    let second = client();
+    let created = first
+        .put(&url)
+        .header("Content-Type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), 201);
+    assert_eq!(connections.count(), 1);
+
+    let read = second.get(format!("{url}?seq=0")).send().await.unwrap();
+
+    assert_eq!(read.status(), 200);
+    assert_eq!(connections.count(), 1);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_connection_in_a_long_poll_is_not_closed_for_another() {
+    let connections = Connections::new(1, Duration::from_secs(600));
+    let server = picomq_server_limited(connections.clone()).await;
+    let url = format!("{}/limited/busy", server.base_url);
+    let waiting = client();
+    waiting
+        .put(&url)
+        .header("Content-Type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+
+    let started = tokio::time::Instant::now();
+    let poll = tokio::spawn({
+        let poll = waiting.get(format!("{url}?seq=0&live=long-poll")).send();
+        async move { poll.await.unwrap().status() }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let other = client().get(format!("{url}?seq=0")).send().await.unwrap();
+
+    assert_eq!(poll.await.unwrap(), 204, "the long poll ran to its end");
+    assert_eq!(other.status(), 200);
+    assert!(
+        started.elapsed() >= Duration::from_millis(900),
+        "the second connection waited for the first one's poll"
+    );
 
     server.shutdown().await;
 }

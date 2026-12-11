@@ -19,7 +19,7 @@ impl S3StreamService {
     ) -> Result<Option<StreamRecord>, ServiceError> {
         let watermarks = self.watermarks(log).await?;
         let floor =
-            written_from(&self.extents(log)?, timestamp_ms).max(watermarks.log_start_offset);
+            written_from(&self.extents(log).await?, timestamp_ms).max(watermarks.log_start_offset);
         let mut cursor = first_batch_reaching(
             floor,
             watermarks.high_watermark,
@@ -62,7 +62,7 @@ impl S3StreamService {
     ) -> Result<Option<StreamRecord>, ServiceError> {
         let watermarks = self.watermarks(log).await?;
         let start = watermarks.log_start_offset;
-        let spans = self.extents(log)?;
+        let spans = self.extents(log).await?;
         let committed = spans
             .last()
             .map_or(start, |span| span.end_offset)

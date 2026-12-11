@@ -12,7 +12,7 @@ use axum::response::Response;
 use picomq_server::ownership::OwnershipService;
 
 use crate::http::{bad_request, percent_decode};
-use picomq_server::{ErrorKind, Log, ServiceError, Topics, partition_log};
+use picomq_server::{ErrorKind, Location, Log, ServiceError, Topics, partition_log};
 
 use crate::partition;
 
@@ -23,10 +23,44 @@ pub enum RoutingMode {
     LocalAlways,
 }
 
-pub async fn route(
-    ownership: &dyn OwnershipService,
-    topics: &Topics,
-    mode: RoutingMode,
+pub struct Routing<'a> {
+    pub ownership: &'a dyn OwnershipService,
+    pub topics: &'a Topics,
+    pub mode: RoutingMode,
+}
+
+impl Routing<'_> {
+    pub async fn route(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        name: &str,
+        requested: Option<u32>,
+    ) -> Option<Response> {
+        route(self, method, uri, name, requested).await
+    }
+
+    pub async fn route_refused(
+        &self,
+        refused: Response,
+        method: &Method,
+        uri: &Uri,
+        name: &str,
+        requested: Option<u32>,
+    ) -> Response {
+        if refused.extensions().get::<ErrorKind>() != Some(&ErrorKind::Transferring) {
+            return refused;
+        }
+
+        match route(self, method, uri, name, requested).await {
+            Some(routed) if routed.status() == StatusCode::TEMPORARY_REDIRECT => routed,
+            _ => refused,
+        }
+    }
+}
+
+async fn route(
+    routing: &Routing<'_>,
     method: &Method,
     uri: &Uri,
     name: &str,
@@ -36,6 +70,11 @@ pub async fn route(
         return None;
     }
 
+    let Routing {
+        ownership,
+        topics,
+        mode,
+    } = routing;
     let topic = match topics.get(name).await {
         Ok(Some(topic)) => topic,
         Ok(None) => return None,
@@ -48,7 +87,7 @@ pub async fn route(
         return None;
     };
 
-    owner_redirect(ownership, mode, uri, &log).await
+    owner_redirect(*ownership, *mode, uri, &log).await
 }
 
 pub async fn owner_redirect(
@@ -65,11 +104,12 @@ pub async fn owner_redirect(
         Err(e) => return Some(routing_error(&e.message)),
     };
     let local = ownership.local_node();
-    let address = match owner.owner_advertised_address {
-        _ if owner.local => return None,
-        None => return None,
-        Some(address) if address == local.advertised_address => return None,
-        Some(address) => address,
+    let address = match owner.location {
+        Location::Remote {
+            address: Some(address),
+            ..
+        } if address != local.advertised_address => address,
+        _ => return None,
     };
 
     let mut location = address.trim_end_matches('/').to_owned();

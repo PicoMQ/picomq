@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use kafka_protocol::messages::{InitProducerIdRequest, InitProducerIdResponse, ProducerId};
 use kafka_protocol::protocol::Decodable;
 
@@ -13,9 +14,9 @@ use crate::handlers::{HandlerError, HandlerOutcome};
 pub async fn handle(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = bytes::Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = InitProducerIdRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 

@@ -53,12 +53,6 @@ pub fn validate_numeric(
     last_seq: i32,
 ) -> NumericDecision {
     let Some(window) = known else {
-        if first_seq != 0 {
-            return NumericDecision::OutOfOrder {
-                expected: 0,
-                received: first_seq,
-            };
-        }
         return NumericDecision::Accepted;
     };
     if epoch < window.epoch {
@@ -163,13 +157,7 @@ mod tests {
     #[test]
     fn numeric_decision_table() {
         assert_eq!(validate_numeric(None, 0, 0, 2), NumericDecision::Accepted);
-        assert_eq!(
-            validate_numeric(None, 0, 3, 5),
-            NumericDecision::OutOfOrder {
-                expected: 0,
-                received: 3
-            }
-        );
+        assert_eq!(validate_numeric(None, 0, 3, 5), NumericDecision::Accepted);
 
         let state = window(2, &[(0, 4, 10), (5, 9, 15)]);
         let known = Some(&state);

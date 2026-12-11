@@ -5,6 +5,7 @@ import { usePages } from '../api/query'
 import { Button } from '../components/button'
 import { Select } from '../components/control'
 import { List } from '../components/list'
+import { MEMBERSHIPS, MembershipTag } from '../components/membership'
 import type { Column } from '../components/table'
 import { Tag } from '../components/tag'
 import { Toolbar } from '../components/toolbar'
@@ -16,8 +17,7 @@ export const NODE_COLUMNS: Column<ClusterNode>[] = [
   { name: 'node', header: 'Node', width: '8rem', cell: (node) => nodeLink(node.nodeId) },
   { name: 'status', header: 'Status', width: '14rem', cell: status },
   { name: 'address', header: 'Address', cell: (node) => node.advertisedAddress ?? 'none' },
-  { name: 'open', header: 'Open logs', width: '9rem', kind: 'number', cell: (node) => format.count(node.openingCount) },
-  { name: 'closed', header: 'Closed logs', width: '9rem', kind: 'number', cell: (node) => format.count(node.placedCount) },
+  { name: 'shards', header: 'Shards', width: '9rem', kind: 'number', cell: (node) => format.count(node.shardCount) },
   { name: 'slots', header: 'Slots', width: '7rem', kind: 'number', cell: (node) => format.count(node.slots) },
 ]
 
@@ -28,27 +28,29 @@ export function nodeLink(id: number | null, absent = 'none') {
 export function status(node: ClusterNode) {
   return (
     <>
-      {node.fenced ? <Tag kind="danger">fenced</Tag> : <Tag kind="success">running</Tag>}{' '}
-      {node.local && <Tag>this node</Tag>}
+      <MembershipTag membership={node.membership} /> {node.local && <Tag>this node</Tag>}
     </>
   )
 }
 
 export default function Nodes() {
   const { path, query, route } = useLocation()
-  const fenced = query.fenced === undefined ? undefined : query.fenced === 'true'
-  const pages = usePages(nodes(fenced))
+  const membership = MEMBERSHIPS.find((each) => each === query.membership)
+  const pages = usePages(nodes(membership))
 
   return (
     <View trail={[{ label: 'Nodes' }]}>
       <Toolbar actions={<Button onClick={pages.refresh}>Refresh</Button>}>
         <Select prefix="Status"
-          value={query.fenced ?? ''}
-          onChange={(event) => route(withQuery(path, query, { fenced: event.currentTarget.value }), true)}
+          value={membership ?? ''}
+          onChange={(event) => route(withQuery(path, query, { membership: event.currentTarget.value }), true)}
         >
           <option value="">All</option>
-          <option value="false">Running</option>
-          <option value="true">Fenced</option>
+          {MEMBERSHIPS.map((each) => (
+            <option key={each} value={each}>
+              {each.charAt(0).toUpperCase() + each.slice(1)}
+            </option>
+          ))}
         </Select>
       </Toolbar>
       <List pages={pages} columns={NODE_COLUMNS} rowKey={(node) => String(node.nodeId)} noun="node" />

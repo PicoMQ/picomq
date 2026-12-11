@@ -11,6 +11,9 @@ use std::time::Duration;
 use picomq_common::now_ms;
 use picomq_http::{HttpProtocol, RoutingMode};
 use picomq_listener::TlsConfig;
+use picomq_server::wal::{Flush, Setting};
+
+use crate::memory::{MemoryLimits, WAL_FLUSH_BYTES, WAL_MIN_FLUSH_INTERVAL};
 
 /// Where the metadata store lives.
 ///
@@ -94,7 +97,7 @@ impl Default for KafkaConfig {
 
 #[derive(Debug, Clone)]
 pub struct ServerConfig {
-    pub node_id: i32,
+    pub node_id: Option<i32>,
     /// The requested epoch, the current time by default. Registration assigns
     /// at least one past the node's previous epoch.
     pub node_epoch: u64,
@@ -110,12 +113,25 @@ pub struct ServerConfig {
     /// WAL bucket URI. Defaults to the data bucket (with the next bucket id)
     /// when unset.
     pub wal_uri: Option<String>,
+    pub wal_flush: Flush,
     pub cluster_id: String,
     pub routing_mode: RoutingMode,
     pub slots: u32,
+    pub shards: u64,
     pub heartbeat_interval: Duration,
     pub node_timeout: Duration,
+    /// How long a node waits for its advertised address to answer as itself
+    /// before it joins anyway. Zero joins at once, without asking.
+    pub join_timeout: Duration,
     pub max_groups: usize,
+    pub log_memory_bytes: usize,
+    pub metadata_cache_bytes: u64,
+    pub request_memory_bytes: u64,
+    /// How many client connections the node keeps open, on the protocol and
+    /// Kafka listeners together.
+    pub max_connections: usize,
+    pub connection_idle_timeout: Duration,
+    pub write_path: picomq_server::WritePathMode,
     pub long_poll_timeout: Duration,
     pub sse_max_duration: Duration,
     pub max_chunk_size: usize,
@@ -142,8 +158,8 @@ pub struct ServerConfig {
 /// bodies, no drain, storage under `./objects`.
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self {
-            node_id: 1,
+        let mut config = Self {
+            node_id: Some(1),
             node_epoch: u64::try_from(now_ms()).expect("system clock before unix epoch"),
             addr: SocketAddr::from(([127, 0, 0, 1], 4437)),
             admin_addr: Some(SocketAddr::from(([127, 0, 0, 1], 9090))),
@@ -154,12 +170,25 @@ impl Default for ServerConfig {
             meta_backend: MetaBackend::Sqlite(Some(PathBuf::from("./data/meta.db"))),
             storage_uri: "-2@file://./objects".to_owned(),
             wal_uri: None,
+            wal_flush: Flush {
+                bytes: Setting::Default(WAL_FLUSH_BYTES),
+                min_interval: Setting::Default(WAL_MIN_FLUSH_INTERVAL),
+                ..Flush::default()
+            },
             cluster_id: "picomq".to_owned(),
             routing_mode: RoutingMode::Redirect,
             slots: 1,
+            shards: 256,
             heartbeat_interval: Duration::from_secs(5),
             node_timeout: Duration::from_secs(30),
+            join_timeout: Duration::from_secs(30),
             max_groups: picomq_server::DEFAULT_MAX_GROUPS,
+            log_memory_bytes: picomq_server::DEFAULT_LOG_MEMORY_BYTES,
+            metadata_cache_bytes: picomq_metadata::DurableConfig::default().cache_bytes,
+            request_memory_bytes: picomq_server::DEFAULT_REQUEST_MEMORY_BYTES,
+            max_connections: 0,
+            connection_idle_timeout: Duration::from_secs(600),
+            write_path: picomq_server::WritePathMode::Wal,
             long_poll_timeout: Duration::from_secs(25),
             sse_max_duration: Duration::from_secs(55),
             max_chunk_size: 64 * 1024,
@@ -173,7 +202,10 @@ impl Default for ServerConfig {
             tls: None,
             tls_ca_certificate: None,
             engine: s3stream::Config::default(),
-        }
+        };
+        MemoryLimits::detect(WAL_FLUSH_BYTES).apply(&mut config);
+
+        config
     }
 }
 

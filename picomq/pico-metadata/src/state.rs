@@ -3,52 +3,42 @@
 
 use std::collections::BTreeMap;
 
-use bytes::Bytes;
 use imbl::OrdMap;
-use s3stream::{CompactOperations, StreamMetadata, StreamState};
+use picomq_core::topic::{Topic, TopicId};
+use s3stream::{Object, ObjectAttributes};
 
-const UNOWNED: i32 = -1;
+use crate::catalog::{CatalogKey, CatalogRow, GroupRow, TokenRow};
 
-/// One stream's control-plane row. A stream that was never opened is at epoch 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StreamRow {
-    pub stream_id: u64,
-    pub epoch: u64,
-    pub start_offset: u64,
-    /// Committed end offset (advanced by object commits).
-    pub end_offset: u64,
-    pub state: StreamState,
+pub struct ShardRow {
+    pub shard_id: u64,
     pub node_id: Option<i32>,
-}
-
-impl StreamRow {
-    pub fn to_stream_metadata(self) -> StreamMetadata {
-        StreamMetadata {
-            stream_id: self.stream_id,
-            epoch: self.epoch,
-            start_offset: self.start_offset,
-            end_offset: self.end_offset,
-            state: self.state,
-            node_id: self.node_id.unwrap_or(UNOWNED),
-        }
-    }
+    pub epoch: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Counters {
-    pub next_stream_id: u64,
+    pub next_log: u64,
     pub next_object_id: u64,
     pub next_producer_id: u64,
     pub next_destroyed_seq: u64,
+    /// The last epoch a node was registered at. Every registration gets a
+    /// higher one, so a node's epoch rises without a row to remember it.
+    pub node_epoch: u64,
+    /// The id the next node that registers without one is given, at least
+    /// `FIRST_ASSIGNED_NODE_ID`. Ids are never given twice.
+    pub next_node_id: i32,
+    /// How many shards the cluster's streams are split over. Zero until the
+    /// first node sets it, and fixed from then on.
+    pub shards: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Destroyed {
     pub object_id: u64,
-    pub operation: CompactOperations,
+    pub at_ms: i64,
 }
 
-/// One registered node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeRow {
     pub node_id: i32,
@@ -62,91 +52,125 @@ pub struct NodeRow {
     pub protocol_addresses: BTreeMap<String, String>,
     pub wal: String,
     pub heartbeats: u64,
-    pub fenced: bool,
+    pub membership: Membership,
 }
 
-/// One in-flight ownership transfer.
+impl NodeRow {
+    pub fn fenced(&self) -> bool {
+        self.membership == Membership::Fenced
+    }
+
+    pub fn assignable(&self) -> bool {
+        self.membership == Membership::Active && self.slots > 0
+    }
+}
+
+/// The cluster gives ids from here up, and a node that brings its own id
+/// stays below. So an id says by itself whether it can ever register again:
+/// one from this range cannot.
+pub const FIRST_ASSIGNED_NODE_ID: i32 = 1 << 20;
+
+/// Where a node stands in the cluster. The transitions are in
+/// `apply::next_membership`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PendingTransfer {
-    pub from_node: i32,
-    pub to_node: i32,
+pub enum Membership {
+    /// Registered, and its address is not known to answer yet. It keeps the
+    /// shards that already name it and is given no other.
+    Joining,
+    Active,
+    /// Takes no shard and proposes nothing. Its shards are recovered, and
+    /// then its row is removed.
+    Fenced,
 }
 
-/// One committed stream-set object: the committing node id plus the object
-/// metadata. Recovery filters on the node id.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StreamSetObjectRow {
-    pub node_id: i32,
-    pub object: s3stream::S3ObjectMetadata,
-    /// Bytes of each of `object.offset_ranges`, in the same order.
-    pub range_sizes: Vec<u64>,
-    /// The latest time any record in the object was written.
-    pub last_write_ms: i64,
+impl Membership {
+    pub const ALL: [Membership; 3] = [Membership::Joining, Membership::Active, Membership::Fenced];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Membership::Joining => "joining",
+            Membership::Active => "active",
+            Membership::Fenced => "fenced",
+        }
+    }
 }
 
-/// One committed single-stream object. Stored under a sorted composite key
-/// (see [`MetadataState::stream_objects`]) so per-stream range queries need
-/// no per-stream list.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StreamObjectRow {
-    pub object: s3stream::S3ObjectMetadata,
-    /// The latest time any record in the object was written.
-    pub last_write_ms: i64,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ObjectRow {
+    pub shard_id: u64,
+    pub object_id: u64,
+    pub size: u64,
+    pub attributes: ObjectAttributes,
+    pub first: u64,
+    pub last: u64,
+    pub oldest_ms: i64,
+    pub newest_ms: i64,
+    pub lowest_stream: u64,
+    pub highest_stream: u64,
 }
 
-/// Composite key for offset-sorted per-stream object indexes. Ordering
-/// `(stream_id, start_offset, object_id)` makes "objects of stream S
-/// overlapping [a, b)" one bounded range scan; `object_id` keeps keys unique.
-pub type StreamOffsetKey = (u64, u64, u64);
+impl ObjectRow {
+    pub fn new(shard_id: u64, object: &Object) -> Self {
+        Self {
+            shard_id,
+            object_id: object.object_id,
+            size: object.size,
+            attributes: object.attributes,
+            first: object.first,
+            last: object.last,
+            oldest_ms: object.oldest_ms,
+            newest_ms: object.newest_ms,
+            lowest_stream: object.lowest_stream,
+            highest_stream: object.highest_stream,
+        }
+    }
 
-/// The full metadata state. Mutated only by
-/// [`crate::apply::apply`] (single writer); read through O(1) forks published
-/// as [`crate::view::MetadataView`]. `PartialEq` is a deep compare for tests.
+    pub fn object(&self) -> Object {
+        Object {
+            object_id: self.object_id,
+            size: self.size,
+            attributes: self.attributes,
+            first: self.first,
+            last: self.last,
+            oldest_ms: self.oldest_ms,
+            newest_ms: self.newest_ms,
+            lowest_stream: self.lowest_stream,
+            highest_stream: self.highest_stream,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProducersRow {
+    pub end: u64,
+    pub checkpoint: Vec<u8>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MetadataState {
     pub(crate) counters: Counters,
-    /// Primary store: one compact row per stream.
-    pub(crate) streams: OrdMap<u64, StreamRow>,
     pub(crate) nodes: OrdMap<i32, NodeRow>,
-    /// `get_opening_streams(node)` is a prefix range scan, not a full scan.
-    /// The three node indexes are derived from `streams` and maintained only
-    /// by [`MetadataState::put_stream`] and [`MetadataState::remove_stream`].
-    pub(crate) opening_by_node: OrdMap<(i32, u64), ()>,
-    pub(crate) placed_by_node: OrdMap<(i32, u64), ()>,
-    /// Streams opened or placed on each node, so placement reads a node's
-    /// load without walking its streams.
-    pub(crate) streams_by_node: OrdMap<i32, u64>,
-    /// In-flight ownership transfers keyed by stream id.
-    pub(crate) pending_transfers: OrdMap<u64, PendingTransfer>,
-    /// `(stream_id, epoch) → first offset written at that epoch`, recorded on
-    /// open and pruned by trim.
-    pub(crate) epochs: OrdMap<(u64, u64), u64>,
+    pub(crate) shards: OrdMap<u64, ShardRow>,
+    /// `(shard_id, object_id)`, so one shard's objects are one range.
+    pub(crate) objects: OrdMap<(u64, u64), ObjectRow>,
+    /// `(shard_id, stream_id)` to the offset the stream is trimmed to.
+    pub(crate) trims: OrdMap<(u64, u64), u64>,
 
     pub(crate) prepared: OrdMap<u64, i64>,
     pub(crate) prepared_by_deadline: OrdMap<(i64, u64), ()>,
-    pub(crate) stream_set_objects: OrdMap<u64, StreamSetObjectRow>,
-    /// `(stream_id, range_start, object_id) → (range_end, bytes)`, so
-    /// offset-range lookups are prefix scans instead of full-table walks.
-    pub(crate) sso_ranges: OrdMap<StreamOffsetKey, (u64, u64)>,
-    /// `(node_id, object_id)` index: a node's stream-set objects (recovery
-    /// input) as a prefix scan.
-    pub(crate) sso_by_node: OrdMap<(i32, u64), ()>,
-    pub(crate) stream_objects: OrdMap<StreamOffsetKey, StreamObjectRow>,
-    /// `is_object_exist` / redundant-commit checks without scanning lists.
-    pub(crate) stream_object_ids: OrdMap<u64, StreamOffsetKey>,
-    /// Keyed by an
-    /// insertion sequence to preserve `peekDestroyedObjects` order.
+    /// Keyed by an insertion sequence, so the oldest come out first.
     pub(crate) mark_destroyed: OrdMap<u64, Destroyed>,
-    /// `cleanDestroyedObjects` and de-dup on re-mark.
     pub(crate) destroyed_by_id: OrdMap<u64, u64>,
 
-    /// Sorted map so `list_kv(prefix)` (and future
-    /// `start_after`/`limit` pagination) is a bounded range scan.
-    pub(crate) kv: OrdMap<String, Bytes>,
-    /// Sum of `key.len() + value.len()` over `kv`.
-    pub(crate) kv_bytes: u64,
-    pub(crate) stored_bytes: u64,
-    pub(crate) stream_bytes: OrdMap<u64, u64>,
+    pub(crate) topics: OrdMap<String, Topic>,
+    pub(crate) topic_names: OrdMap<TopicId, String>,
+    /// A topic's first stream to its name.
+    pub(crate) topic_streams: OrdMap<u64, String>,
+    pub(crate) groups: OrdMap<String, GroupRow>,
+    pub(crate) group_streams: OrdMap<u64, String>,
+    pub(crate) tokens: OrdMap<String, TokenRow>,
+    /// By stream.
+    pub(crate) producers: OrdMap<u64, ProducersRow>,
 }
 
 impl MetadataState {
@@ -158,77 +182,36 @@ impl MetadataState {
         self.counters
     }
 
-    pub fn streams(&self) -> &OrdMap<u64, StreamRow> {
-        &self.streams
-    }
-
     pub fn nodes(&self) -> &OrdMap<i32, NodeRow> {
         &self.nodes
     }
 
-    pub fn opening_by_node(&self) -> &OrdMap<(i32, u64), ()> {
-        &self.opening_by_node
+    pub fn shards(&self) -> &OrdMap<u64, ShardRow> {
+        &self.shards
     }
 
-    pub fn streams_by_node(&self) -> &OrdMap<i32, u64> {
-        &self.streams_by_node
+    pub fn topics(&self) -> &OrdMap<String, Topic> {
+        &self.topics
     }
 
-    pub fn pending_transfers(&self) -> &OrdMap<u64, PendingTransfer> {
-        &self.pending_transfers
+    pub fn tokens(&self) -> &OrdMap<String, TokenRow> {
+        &self.tokens
     }
 
-    pub fn prepared(&self) -> &OrdMap<u64, i64> {
-        &self.prepared
+    pub fn objects_of(&self, shard_id: u64) -> impl Iterator<Item = &ObjectRow> {
+        self.objects
+            .range((shard_id, 0)..=(shard_id, u64::MAX))
+            .map(|(_, row)| row)
     }
 
-    pub fn stream_set_objects(&self) -> &OrdMap<u64, StreamSetObjectRow> {
-        &self.stream_set_objects
+    pub fn trims_of(&self, shard_id: u64) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.trims
+            .range((shard_id, 0)..=(shard_id, u64::MAX))
+            .map(|((_, stream_id), offset)| (*stream_id, *offset))
     }
 
-    pub fn stream_objects(&self) -> &OrdMap<StreamOffsetKey, StreamObjectRow> {
-        &self.stream_objects
-    }
-
-    pub fn mark_destroyed(&self) -> &OrdMap<u64, Destroyed> {
-        &self.mark_destroyed
-    }
-
-    pub fn kv(&self) -> &OrdMap<String, Bytes> {
-        &self.kv
-    }
-
-    pub fn kv_bytes(&self) -> u64 {
-        self.kv_bytes
-    }
-
-    pub fn stored_bytes(&self) -> u64 {
-        self.stored_bytes
-    }
-
-    pub fn stream_bytes(&self, stream_id: u64) -> u64 {
-        self.stream_bytes.get(&stream_id).copied().unwrap_or(0)
-    }
-
-    pub(crate) fn put_stream(&mut self, row: StreamRow) {
-        let previous = self.streams.insert(row.stream_id, row);
-        if previous
-            .is_some_and(|previous| (previous.state, previous.node_id) == (row.state, row.node_id))
-        {
-            return;
-        }
-
-        if let Some(previous) = previous {
-            self.unindex(&previous);
-        }
-        self.index(&row);
-    }
-
-    pub(crate) fn remove_stream(&mut self, stream_id: u64) {
-        if let Some(previous) = self.streams.remove(&stream_id) {
-            self.unindex(&previous);
-        }
-        self.stream_bytes.remove(&stream_id);
+    pub fn producers(&self, stream_id: u64) -> Option<&ProducersRow> {
+        self.producers.get(&stream_id)
     }
 
     pub(crate) fn put_prepared(&mut self, object_id: u64, deadline: i64) {
@@ -242,77 +225,6 @@ impl MetadataState {
         if let Some(deadline) = self.prepared.remove(&object_id) {
             self.prepared_by_deadline.remove(&(deadline, object_id));
         }
-    }
-
-    pub(crate) fn put_stream_set_object(&mut self, row: StreamSetObjectRow) {
-        let object_id = row.object.object_id;
-        self.remove_stream_set_object(object_id);
-
-        for (range, size) in row.object.offset_ranges.iter().zip(&row.range_sizes) {
-            self.sso_ranges.insert(
-                (range.stream_id, range.start_offset, object_id),
-                (range.end_offset, *size),
-            );
-            self.add_stream_bytes(range.stream_id, *size);
-        }
-        self.stored_bytes += row.object.object_size;
-
-        self.sso_by_node.insert((row.node_id, object_id), ());
-        self.stream_set_objects.insert(object_id, row);
-    }
-
-    pub(crate) fn remove_stream_set_object(&mut self, object_id: u64) {
-        let Some(row) = self.stream_set_objects.remove(&object_id) else {
-            return;
-        };
-
-        for (range, size) in row.object.offset_ranges.iter().zip(&row.range_sizes) {
-            self.sso_ranges
-                .remove(&(range.stream_id, range.start_offset, object_id));
-            self.remove_stream_bytes(range.stream_id, *size);
-        }
-        self.stored_bytes -= row.object.object_size;
-
-        self.sso_by_node.remove(&(row.node_id, object_id));
-    }
-
-    pub(crate) fn put_stream_object(&mut self, row: StreamObjectRow) {
-        let object_id = row.object.object_id;
-        self.remove_stream_object(object_id);
-
-        let range = &row.object.offset_ranges[0];
-        let key = (range.stream_id, range.start_offset, object_id);
-        self.add_stream_bytes(range.stream_id, row.object.object_size);
-        self.stored_bytes += row.object.object_size;
-
-        self.stream_object_ids.insert(object_id, key);
-        self.stream_objects.insert(key, row);
-    }
-
-    pub(crate) fn remove_stream_object(&mut self, object_id: u64) {
-        let Some(key) = self.stream_object_ids.remove(&object_id) else {
-            return;
-        };
-        let Some(row) = self.stream_objects.remove(&key) else {
-            return;
-        };
-
-        self.remove_stream_bytes(key.0, row.object.object_size);
-        self.stored_bytes -= row.object.object_size;
-    }
-
-    fn add_stream_bytes(&mut self, stream_id: u64, bytes: u64) {
-        if bytes > 0 && self.streams.contains_key(&stream_id) {
-            let total = self.stream_bytes(stream_id) + bytes;
-            self.stream_bytes.insert(stream_id, total);
-        }
-    }
-
-    fn remove_stream_bytes(&mut self, stream_id: u64, bytes: u64) {
-        match self.stream_bytes(stream_id).checked_sub(bytes) {
-            Some(0) | None => self.stream_bytes.remove(&stream_id),
-            Some(total) => self.stream_bytes.insert(stream_id, total),
-        };
     }
 
     pub(crate) fn put_destroyed(&mut self, seq: u64, destroyed: Destroyed) {
@@ -337,53 +249,52 @@ impl MetadataState {
         }
     }
 
-    pub(crate) fn put_kv(&mut self, key: &str, value: Bytes) {
-        self.kv_bytes += (key.len() + value.len()) as u64;
-        if let Some(old) = self.kv.insert(key.to_owned(), value) {
-            self.kv_bytes -= (key.len() + old.len()) as u64;
+    pub fn catalog(&self, key: &CatalogKey) -> Option<CatalogRow> {
+        match key {
+            CatalogKey::Topic(name) => self.topics.get(name).cloned().map(CatalogRow::Topic),
+            CatalogKey::Group(name) => self.groups.get(name).cloned().map(CatalogRow::Group),
+            CatalogKey::Token(id) => self.tokens.get(id).cloned().map(CatalogRow::Token),
         }
     }
 
-    pub(crate) fn remove_kv(&mut self, key: &str) -> Option<Bytes> {
-        let old = self.kv.remove(key)?;
-        self.kv_bytes -= (key.len() + old.len()) as u64;
-        Some(old)
-    }
+    pub(crate) fn put_catalog(&mut self, row: CatalogRow) {
+        let key = row.key();
+        self.remove_catalog(&key);
 
-    fn index(&mut self, row: &StreamRow) {
-        let Some(owner) = row.node_id else {
-            return;
-        };
-
-        let key = (owner, row.stream_id);
-        match row.state {
-            StreamState::Opened => self.opening_by_node.insert(key, ()),
-            StreamState::Closed => self.placed_by_node.insert(key, ()),
-        };
-
-        let count = self.streams_by_node.get(&owner).copied().unwrap_or(0);
-        self.streams_by_node.insert(owner, count + 1);
-    }
-
-    fn unindex(&mut self, row: &StreamRow) {
-        let Some(owner) = row.node_id else {
-            return;
-        };
-
-        let key = (owner, row.stream_id);
-        let opened = self.opening_by_node.remove(&key).is_some();
-        let placed = self.placed_by_node.remove(&key).is_some();
-        if !opened && !placed {
-            return;
-        }
-
-        match self.streams_by_node.get(&owner).copied() {
-            Some(count) if count > 1 => {
-                self.streams_by_node.insert(owner, count - 1);
+        match row {
+            CatalogRow::Topic(topic) => {
+                let name = topic.name.canonical().to_owned();
+                self.topic_names.insert(topic.id, name.clone());
+                self.topic_streams.insert(topic.first_stream, name.clone());
+                self.topics.insert(name, topic);
             }
-            _ => {
-                self.streams_by_node.remove(&owner);
+            CatalogRow::Group(row) => {
+                self.group_streams.insert(row.stream_id, row.name.clone());
+                self.groups.insert(row.name.clone(), row);
+            }
+            CatalogRow::Token(row) => {
+                self.tokens.insert(row.token_id.clone(), row);
             }
         }
+    }
+
+    pub(crate) fn remove_catalog(&mut self, key: &CatalogKey) -> Option<CatalogRow> {
+        let removed = self.catalog(key)?;
+
+        match &removed {
+            CatalogRow::Topic(topic) => {
+                self.topics.remove(topic.name.canonical());
+                self.topic_names.remove(&topic.id);
+                self.topic_streams.remove(&topic.first_stream);
+            }
+            CatalogRow::Group(row) => {
+                self.groups.remove(&row.name);
+                self.group_streams.remove(&row.stream_id);
+            }
+            CatalogRow::Token(row) => {
+                self.tokens.remove(&row.token_id);
+            }
+        }
+        Some(removed)
     }
 }

@@ -71,7 +71,7 @@ fn error_code(error: GroupError) -> i16 {
 pub async fn handle(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
     match req.api_key {
         key if key == ApiKey::FindCoordinator as i16 => find_coordinator(ctx, req, body).await,
@@ -92,9 +92,9 @@ pub async fn handle(
 async fn find_coordinator(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = FindCoordinatorRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
     let located = if request.key_type == 0 {
@@ -107,8 +107,8 @@ async fn find_coordinator(
     };
     let response = match located {
         Ok(node_id) => {
-            let view = ctx.views.load();
-            match broker_address(&view.state, node_id) {
+            let local = ctx.lookup.local();
+            match broker_address(&local, node_id) {
                 Some(address) => {
                     let (host, port) = parse_host_port(address);
                     FindCoordinatorResponse::default()
@@ -140,9 +140,9 @@ async fn find_coordinator(
 async fn join_group(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = JoinGroupRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
     if let Err(code) = joinable(ctx, req, &request) {
@@ -255,9 +255,9 @@ fn joinable(
 async fn sync_group(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = SyncGroupRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
     let result = ctx
@@ -303,9 +303,9 @@ async fn sync_group(
 async fn heartbeat(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = HeartbeatRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
     let code = ctx
@@ -333,9 +333,9 @@ async fn heartbeat(
 async fn leave_group(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = LeaveGroupRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
     let identities: Vec<(String, Option<String>)> = if req.api_version <= 2 {
@@ -395,9 +395,9 @@ async fn leave_group(
 async fn describe_groups(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = DescribeGroupsRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
     let mut groups = Vec::with_capacity(request.groups.len());
@@ -466,9 +466,9 @@ async fn describe_groups(
 async fn list_groups(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = ListGroupsRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
     let coordinated = ctx.groups.coordinated(req.scope()).await;
@@ -506,9 +506,9 @@ async fn list_groups(
 async fn offset_commit(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = OffsetCommitRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
     let mut commits = Vec::new();
@@ -589,9 +589,9 @@ async fn offset_commit(
 async fn offset_fetch(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = OffsetFetchRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
     let mut requested: Vec<(String, Vec<i32>, Result<Topic, i16>)> = Vec::new();
@@ -714,9 +714,9 @@ fn fetched_partition(
 async fn delete_groups(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = DeleteGroupsRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 
@@ -744,9 +744,9 @@ async fn delete_groups(
 async fn offset_delete(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = OffsetDeleteRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 

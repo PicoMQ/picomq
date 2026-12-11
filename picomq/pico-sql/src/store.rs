@@ -1,8 +1,14 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use picomq_metadata::{Changes, Loaded, Since, Step, Store, StoreError};
+use picomq_core::topic::{Topic, TopicId};
+use picomq_metadata::store::Manifest;
+use picomq_metadata::{
+    CatalogRow, Change, Changes, Counts, GroupRow, Keys, Listing, ProducersRow, Since, Snapshot,
+    Step, Store, StoreError, TokenRow,
+};
 use sqlx::postgres::{PgListener, PgPoolOptions};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use sqlx::{PgPool, SqlitePool};
@@ -75,7 +81,8 @@ impl SqlStore {
         listener.listen(CHANNEL).await?;
         let (sender, receiver) = watch::channel(0);
         store.versions = Some(receiver);
-        store.listener = Some(tokio::spawn(listen(listener, sender)));
+        let version = store.statements.version.clone();
+        store.listener = Some(tokio::spawn(listen(listener, pool, version, sender)));
         Ok(store)
     }
 
@@ -124,7 +131,31 @@ impl SqlStore {
         })
     }
 
-    async fn load_rows(&self) -> Result<Loaded, SqlError> {
+    async fn read_changes(&self, read: Read) -> Result<Changes, SqlError> {
+        let mut conn = self.connection().await?;
+        let results = query_all(conn.exec(), vec![read]).await?;
+        self.statements.changes(results)
+    }
+
+    async fn read_one(&self, read: Option<Read>) -> Result<Changes, SqlError> {
+        match read {
+            Some(read) => self.read_changes(read).await,
+            None => Ok(Changes::default()),
+        }
+    }
+}
+
+impl Drop for SqlStore {
+    fn drop(&mut self) {
+        if let Some(listener) = &self.listener {
+            listener.abort();
+        }
+    }
+}
+
+#[async_trait]
+impl Store for SqlStore {
+    async fn load(&self) -> Result<Snapshot, StoreError> {
         let mut tx = self.read().await?;
         let current = read_state(tx.exec(), &self.statements, &self.statements.state).await?;
         let loaded = load_in(tx.exec(), &self.statements, &current).await?;
@@ -132,16 +163,16 @@ impl SqlStore {
         Ok(loaded)
     }
 
-    async fn read_version(&self) -> Result<u64, SqlError> {
+    async fn version(&self) -> Result<u64, StoreError> {
         let mut conn = self.connection().await?;
         let rows = conn
             .exec()
-            .rows(&self.statements.version, &[Kind::Int], &[])
+            .rows(&self.statements.version, &[Kind::Int], &[], true)
             .await?;
-        rows.first().ok_or(SqlError::MissingState)?.unsigned(0)
+        Ok(rows.first().ok_or(SqlError::MissingState)?.unsigned(0)?)
     }
 
-    async fn read_since(&self, version: u64) -> Result<Since, SqlError> {
+    async fn since(&self, version: u64) -> Result<Since, StoreError> {
         let mut tx = self.read().await?;
         let current = read_state(tx.exec(), &self.statements, &self.statements.state).await?;
         let since = since_in(tx.exec(), &self.statements, &current, version).await?;
@@ -149,27 +180,12 @@ impl SqlStore {
         Ok(since)
     }
 
-    async fn write_commit(&self, version: u64, step: Step<'_>) -> Result<u64, SqlError> {
-        let mut reloaded: Option<Loaded> = None;
-        let (mut tx, current, since) = loop {
-            let mut tx = self.write().await?;
-            let current = read_state(tx.exec(), &self.statements, &self.statements.lock).await?;
-            let from = reloaded.as_ref().map_or(version, |loaded| loaded.version);
-            if from < current.purged || from > current.version {
-                drop(tx);
-                reloaded = Some(self.load_rows().await?);
-                continue;
-            }
+    async fn commit(&self, keys: &Keys, step: Step<'_>) -> Result<u64, StoreError> {
+        let mut tx = self.write().await?;
+        let current = read_state(tx.exec(), &self.statements, &self.statements.lock).await?;
+        let loaded = select_in(tx.exec(), &self.statements, &current, keys).await?;
 
-            let delta = since_in(tx.exec(), &self.statements, &current, from).await?;
-            let since = match reloaded.take() {
-                Some(loaded) => Since::Reloaded(after(loaded, delta)),
-                None => delta,
-            };
-            break (tx, current, since);
-        };
-
-        let written = step(since);
+        let written = step(loaded);
         if written.changes.is_empty() && written.counters == current.counters {
             tx.commit().await?;
             return Ok(current.version);
@@ -184,7 +200,7 @@ impl SqlStore {
         Ok(next)
     }
 
-    async fn write_purge(&self, through: u64) -> Result<(), SqlError> {
+    async fn purge(&self, through: u64) -> Result<(), StoreError> {
         let mut tx = self.write().await?;
         let current = read_state(tx.exec(), &self.statements, &self.statements.lock).await?;
         let through = through.min(current.version);
@@ -194,66 +210,191 @@ impl SqlStore {
         }
 
         run_all(tx.exec(), self.statements.purge(through)?).await?;
-        tx.commit().await
-    }
-}
-
-impl Drop for SqlStore {
-    fn drop(&mut self) {
-        if let Some(listener) = &self.listener {
-            listener.abort();
-        }
-    }
-}
-
-#[async_trait]
-impl Store for SqlStore {
-    async fn load(&self) -> Result<Loaded, StoreError> {
-        Ok(self.load_rows().await?)
-    }
-
-    async fn version(&self) -> Result<u64, StoreError> {
-        Ok(self.read_version().await?)
-    }
-
-    async fn since(&self, version: u64) -> Result<Since, StoreError> {
-        Ok(self.read_since(version).await?)
-    }
-
-    async fn commit(&self, version: u64, step: Step<'_>) -> Result<u64, StoreError> {
-        Ok(self.write_commit(version, step).await?)
-    }
-
-    async fn purge(&self, through: u64) -> Result<(), StoreError> {
-        Ok(self.write_purge(through).await?)
+        Ok(tx.commit().await?)
     }
 
     fn versions(&self) -> Option<watch::Receiver<u64>> {
         self.versions.clone()
     }
+
+    async fn select(&self, keys: &Keys) -> Result<Snapshot, StoreError> {
+        let mut tx = self.read().await?;
+        let current = read_state(tx.exec(), &self.statements, &self.statements.state).await?;
+        let loaded = select_in(tx.exec(), &self.statements, &current, keys).await?;
+        tx.commit().await?;
+        Ok(loaded)
+    }
+
+    async fn topic(&self, name: &str) -> Result<Option<Topic>, StoreError> {
+        let changes = self.read_one(self.statements.topic(name)).await?;
+        Ok(first(changes.topics))
+    }
+
+    async fn topic_by_id(&self, topic_id: TopicId) -> Result<Option<Topic>, StoreError> {
+        let changes = self.read_one(self.statements.topic_by_id(topic_id)).await?;
+        Ok(first(changes.topics))
+    }
+
+    async fn topic_by_stream(&self, first_stream: u64) -> Result<Option<Topic>, StoreError> {
+        let read = self.statements.topic_by_stream(first_stream)?;
+        Ok(first(self.read_one(read).await?.topics))
+    }
+
+    async fn group(&self, name: &str) -> Result<Option<GroupRow>, StoreError> {
+        let changes = self.read_one(self.statements.group(name)).await?;
+        Ok(first(changes.groups))
+    }
+
+    async fn group_by_stream(&self, stream_id: u64) -> Result<Option<GroupRow>, StoreError> {
+        let read = self.statements.group_by_stream(stream_id)?;
+        Ok(first(self.read_one(read).await?.groups))
+    }
+
+    async fn token(&self, token_id: &str) -> Result<Option<TokenRow>, StoreError> {
+        let changes = self.read_one(self.statements.token(token_id)).await?;
+        Ok(first(changes.tokens))
+    }
+
+    async fn manifest(&self, shard_ids: &[u64]) -> Result<Vec<Manifest>, StoreError> {
+        let reads = self
+            .statements
+            .manifest(shard_ids)
+            .map_err(StoreError::from)?;
+        let mut tx = self.read().await?;
+        let results = query_all(tx.exec(), reads).await?;
+        tx.commit().await?;
+        let changes = self.statements.changes(results)?;
+
+        let mut manifests: HashMap<u64, Manifest> = HashMap::new();
+        for ((shard_id, _), row) in changes.objects.into_iter().filter_map(Change::put) {
+            manifests.entry(shard_id).or_default().objects.push(row);
+        }
+        for ((shard_id, stream_id), offset) in changes.trims.into_iter().filter_map(Change::put) {
+            manifests
+                .entry(shard_id)
+                .or_default()
+                .trims
+                .push((stream_id, offset));
+        }
+        let manifests = shard_ids
+            .iter()
+            .map(|shard_id| manifests.get(shard_id).cloned().unwrap_or_default());
+        Ok(manifests.collect())
+    }
+
+    async fn producers(&self, stream_id: u64) -> Result<Option<ProducersRow>, StoreError> {
+        let read = self.statements.producers(stream_id)?;
+        let changes = self.read_changes(read).await?;
+        let mut rows = changes.producers.into_iter().filter_map(Change::put);
+
+        Ok(rows.next().map(|(_, row)| row))
+    }
+
+    async fn page(
+        &self,
+        listing: Listing,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<CatalogRow>, StoreError> {
+        let read = self.statements.page(listing, prefix, after, limit)?;
+        let changes = self.read_changes(read).await?;
+
+        let rows = match listing {
+            Listing::Topics => changes
+                .topics
+                .into_iter()
+                .filter_map(Change::put)
+                .map(|(_, topic)| CatalogRow::Topic(topic))
+                .collect(),
+            Listing::Groups => changes
+                .groups
+                .into_iter()
+                .filter_map(Change::put)
+                .map(|(_, row)| CatalogRow::Group(row))
+                .collect(),
+            Listing::Tokens => changes
+                .tokens
+                .into_iter()
+                .filter_map(Change::put)
+                .map(|(_, row)| CatalogRow::Token(row))
+                .collect(),
+        };
+        Ok(rows)
+    }
+
+    async fn removed(&self, before_ms: i64, limit: usize) -> Result<Vec<u64>, StoreError> {
+        let mut conn = self.connection().await?;
+        let reads = self.statements.removed(before_ms, limit);
+        let changes = self
+            .statements
+            .changes(query_all(conn.exec(), reads).await?)?;
+
+        let dropped = changes
+            .destroyed
+            .into_iter()
+            .filter_map(Change::put)
+            .map(|(_, destroyed)| destroyed.object_id);
+        let unused = changes
+            .prepared
+            .into_iter()
+            .filter_map(Change::put)
+            .map(|(object_id, _)| object_id);
+        Ok(dropped.chain(unused).take(limit).collect())
+    }
+
+    async fn counts(&self) -> Result<Counts, StoreError> {
+        let (sql, kinds) = self.statements.counts();
+        let mut conn = self.connection().await?;
+        let rows = conn.exec().rows(&sql, &kinds, &[], true).await?;
+        let row = rows.first().ok_or(SqlError::MissingState)?;
+
+        Ok(Counts {
+            shards: row.unsigned(0)?,
+            objects: row.unsigned(1)?,
+            bytes: row.unsigned(2)?,
+            prepared: row.unsigned(3)?,
+            destroyed: row.unsigned(4)?,
+            oldest_destroyed: row.optional_unsigned(5)?,
+            topics: row.unsigned(6)?,
+            tokens: row.unsigned(7)?,
+        })
+    }
 }
 
-async fn listen(mut listener: PgListener, sender: watch::Sender<u64>) {
+async fn listen(
+    mut listener: PgListener,
+    pool: PgPool,
+    version: String,
+    sender: watch::Sender<u64>,
+) {
     loop {
-        match listener.try_recv().await {
-            Ok(Some(notification)) => {
-                if let Ok(version) = notification.payload().parse::<u64>() {
-                    sender.send_if_modified(|seen| {
-                        let newer = version > *seen;
-                        if newer {
-                            *seen = version;
-                        }
-                        newer
-                    });
-                }
-            }
-            Ok(None) => {}
+        let notified = match listener.try_recv().await {
+            Ok(Some(notification)) => notification.payload().parse::<u64>().ok(),
+            Ok(None) => committed(&pool, &version).await,
             Err(error) => {
                 tracing::warn!(%error, "metadata notification listener failed; retrying");
                 tokio::time::sleep(RETRY).await;
+                committed(&pool, &version).await
             }
+        };
+
+        if let Some(version) = notified {
+            sender.send_if_modified(|seen| {
+                let newer = version > *seen;
+                if newer {
+                    *seen = version;
+                }
+                newer
+            });
         }
     }
+}
+
+async fn committed(pool: &PgPool, sql: &str) -> Option<u64> {
+    let mut conn = Conn::Postgres(pool.acquire().await.ok()?);
+    let rows = conn.exec().rows(sql, &[Kind::Int], &[], true).await.ok()?;
+    rows.first()?.unsigned(0).ok()
 }
 
 async fn read_state(
@@ -261,7 +402,7 @@ async fn read_state(
     statements: &Statements,
     sql: &str,
 ) -> Result<StateRow, SqlError> {
-    let rows = exec.rows(sql, statements.state_kinds(), &[]).await?;
+    let rows = exec.rows(sql, statements.state_kinds(), &[], true).await?;
     let row = rows.first().ok_or(SqlError::MissingState)?;
     state_row(row)
 }
@@ -272,7 +413,9 @@ async fn query_all(
 ) -> Result<Vec<(Read, Vec<Row>)>, SqlError> {
     let mut results = Vec::with_capacity(reads.len());
     for read in reads {
-        let rows = exec.rows(&read.sql, &read.kinds, &read.params).await?;
+        let rows = exec
+            .rows(&read.sql, &read.kinds, &read.params, read.cached)
+            .await?;
         results.push((read, rows));
     }
     Ok(results)
@@ -289,34 +432,27 @@ async fn load_in(
     exec: &mut dyn Exec,
     statements: &Statements,
     current: &StateRow,
-) -> Result<Loaded, SqlError> {
-    let results = query_all(exec, statements.live()).await?;
-
-    Ok(Loaded {
+) -> Result<Snapshot, SqlError> {
+    let changes = statements.changes(query_all(exec, statements.local()).await?)?;
+    Ok(Snapshot {
         version: current.version,
         counters: current.counters,
-        changes: statements.changes(results)?,
+        changes,
     })
 }
 
-fn after(loaded: Loaded, delta: Since) -> Loaded {
-    match delta {
-        Since::Current => loaded,
-        Since::Reloaded(full) => full,
-        Since::Changed {
-            version,
-            counters,
-            changes,
-        } => {
-            let mut all: Changes = loaded.changes;
-            all.extend(changes);
-            Loaded {
-                version,
-                counters,
-                changes: all,
-            }
-        }
-    }
+async fn select_in(
+    exec: &mut dyn Exec,
+    statements: &Statements,
+    current: &StateRow,
+    keys: &Keys,
+) -> Result<Snapshot, SqlError> {
+    let changes = statements.changes(query_all(exec, statements.selected(keys)?).await?)?;
+    Ok(Snapshot {
+        version: current.version,
+        counters: current.counters,
+        changes,
+    })
 }
 
 async fn since_in(
@@ -329,13 +465,22 @@ async fn since_in(
         return Ok(Since::Current);
     }
     if version < current.purged || version > current.version {
-        return Ok(Since::Reloaded(load_in(exec, statements, current).await?));
+        let loaded = load_in(exec, statements, current).await?;
+        return Ok(Since::Reloaded(loaded));
     }
 
-    let results = query_all(exec, statements.since(current, version)?).await?;
+    let reads = statements.since(current, version)?;
+    let changes = statements.changes(query_all(exec, reads).await?)?;
     Ok(Since::Changed {
         version: current.version,
         counters: current.counters,
-        changes: statements.changes(results)?,
+        changes,
     })
+}
+
+fn first<K, V>(changes: Vec<Change<K, V>>) -> Option<V> {
+    changes
+        .into_iter()
+        .find_map(Change::put)
+        .map(|(_, value)| value)
 }

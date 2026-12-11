@@ -1,31 +1,23 @@
-//! KV-backed token store over the metadata plane.
-
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use picomq_auth::{
     AuthError, Authorizer, ID_MAX_LEN, ID_MIN_LEN, TokenRecord, TokenStore, Verifier,
+    scope_from_json, scope_to_json,
 };
-use picomq_metadata::MetadataKvClient;
-
-/// Metadata KV prefix for token records. Must not start with `/`.
-pub const TOKEN_KEY_PREFIX: &str = "auth/token/";
+use picomq_metadata::{CatalogKey, CatalogRow, Expected, Listing, MetadataNodeHandle, TokenRow};
 
 const EXPIRY_PAGE: usize = 1_000;
+const EXPIRY_KEY: &str = "expiresAtMs";
 
-/// [`TokenStore`] over the metadata KV.
-pub struct KvTokenStore {
-    kv: MetadataKvClient,
+pub struct CatalogTokenStore {
+    metadata: MetadataNodeHandle,
 }
 
-impl KvTokenStore {
-    pub fn new(kv: MetadataKvClient) -> Self {
-        Self { kv }
-    }
-
-    fn key(id: &str) -> String {
-        format!("{TOKEN_KEY_PREFIX}{id}")
+impl CatalogTokenStore {
+    pub fn new(metadata: MetadataNodeHandle) -> Self {
+        Self { metadata }
     }
 
     fn map_err(err: impl std::fmt::Display) -> AuthError {
@@ -40,42 +32,84 @@ fn validate_id(id: &str) -> Result<(), AuthError> {
     Ok(())
 }
 
+fn token_row(record: &TokenRecord) -> TokenRow {
+    let mut scope = scope_to_json(&record.scope);
+    if let Some(object) = scope.as_object_mut() {
+        object.remove(EXPIRY_KEY);
+    }
+
+    TokenRow {
+        token_id: record.id.clone(),
+        verifier: record.verifier.as_bytes().to_vec(),
+        scope,
+        created_at_ms: record.created_at_ms,
+        issued_by: (!record.issued_by.is_empty()).then(|| record.issued_by.clone()),
+        expires_at_ms: record.scope.expires_at_ms,
+    }
+}
+
+fn token_record(row: &TokenRow) -> Result<TokenRecord, AuthError> {
+    let verifier = row
+        .verifier
+        .as_slice()
+        .try_into()
+        .map(Verifier::from_bytes)
+        .map_err(|_| AuthError::Malformed)?;
+    let mut scope = scope_from_json(&row.scope)?;
+    scope.expires_at_ms = row.expires_at_ms;
+
+    Ok(TokenRecord {
+        id: row.token_id.clone(),
+        verifier,
+        scope,
+        created_at_ms: row.created_at_ms,
+        issued_by: row.issued_by.clone().unwrap_or_default(),
+    })
+}
+
 #[async_trait]
-impl TokenStore for KvTokenStore {
+impl TokenStore for CatalogTokenStore {
     async fn get(&self, id: &str) -> Result<Option<TokenRecord>, AuthError> {
-        let Some(bytes) = self.kv.get_kv(&Self::key(id)) else {
-            return Ok(None);
-        };
-        Ok(Some(TokenRecord::decode(&bytes)?))
+        self.metadata
+            .lookup()
+            .token(id)
+            .await
+            .map_err(Self::map_err)?
+            .as_ref()
+            .map(token_record)
+            .transpose()
     }
 
     async fn put_if_absent(&self, record: TokenRecord) -> Result<bool, AuthError> {
         validate_id(&record.id)?;
-        let key = Self::key(&record.id);
-        if self.kv.get_kv(&key).is_some() {
-            return Ok(false);
-        }
-        let encoded = record.encode();
+        let row = CatalogRow::Token(token_row(&record));
         let stored = self
-            .kv
-            .put_kv_if_absent(&key, encoded.clone())
+            .metadata
+            .put(row.clone(), Expected::Absent)
             .await
             .map_err(Self::map_err)?;
-        Ok(stored == encoded)
+        Ok(stored == Some(row))
     }
 
     async fn delete_if(&self, id: &str, expected: &Verifier) -> Result<bool, AuthError> {
-        let key = Self::key(id);
-        let Some(bytes) = self.kv.get_kv(&key) else {
+        let Some(row) = self
+            .metadata
+            .lookup()
+            .token(id)
+            .await
+            .map_err(Self::map_err)?
+        else {
             return Ok(false);
         };
-        let record = TokenRecord::decode(&bytes)?;
-        if &record.verifier != expected {
+        if row.verifier != expected.as_bytes() {
             return Ok(false);
         }
         let removed = self
-            .kv
-            .del_kv_if(&key, &bytes)
+            .metadata
+            .delete(
+                CatalogKey::Token(id.to_owned()),
+                Some(CatalogRow::Token(row)),
+            )
             .await
             .map_err(Self::map_err)?;
         Ok(removed.is_some())
@@ -87,28 +121,39 @@ impl TokenStore for KvTokenStore {
         after: Option<&str>,
         limit: usize,
     ) -> Result<Vec<TokenRecord>, AuthError> {
-        let after = after.map(Self::key);
-        self.kv
-            .list_kv_page(&Self::key(prefix), after.as_deref(), limit)
-            .into_iter()
-            .map(|(_, value)| TokenRecord::decode(&value))
+        self.metadata
+            .lookup()
+            .page(Listing::Tokens, prefix, after, limit)
+            .await
+            .map_err(Self::map_err)?
+            .iter()
+            .filter_map(|row| match row {
+                CatalogRow::Token(row) => Some(token_record(row)),
+                _ => None,
+            })
             .collect()
     }
 
     async fn count(&self) -> Result<usize, AuthError> {
-        Ok(self.kv.list_kv(TOKEN_KEY_PREFIX).len())
+        let counts = self
+            .metadata
+            .lookup()
+            .counts()
+            .await
+            .map_err(Self::map_err)?;
+        usize::try_from(counts.tokens).map_err(Self::map_err)
     }
 }
 
 /// Token control plane: owns the store and the authorizer built over it.
 pub struct TokenService {
-    store: Arc<KvTokenStore>,
+    store: Arc<CatalogTokenStore>,
     authorizer: Arc<Authorizer>,
 }
 
 impl TokenService {
-    pub fn new(kv: MetadataKvClient) -> Self {
-        let store = Arc::new(KvTokenStore::new(kv));
+    pub fn new(metadata: MetadataNodeHandle) -> Self {
+        let store = Arc::new(CatalogTokenStore::new(metadata));
         let authorizer = Arc::new(Authorizer::new(store.clone()));
         Self { store, authorizer }
     }
@@ -117,7 +162,7 @@ impl TokenService {
         self.authorizer.clone()
     }
 
-    pub fn store(&self) -> Arc<KvTokenStore> {
+    pub fn store(&self) -> Arc<CatalogTokenStore> {
         self.store.clone()
     }
 
@@ -170,20 +215,19 @@ impl TokenService {
 mod tests {
     use super::*;
     use picomq_auth::{AccessToken, Scope};
-    use picomq_metadata::{LocalSink, MetadataNodeHandle, Registration};
+    use picomq_metadata::{MemoryStore, MetadataNodeHandle, Registration};
 
-    async fn kv() -> MetadataKvClient {
-        let (sink, views) = LocalSink::new();
+    async fn metadata() -> MetadataNodeHandle {
+        let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
         let registration = Registration {
-            node_id: 1,
+            node_id: Some(1),
             node_epoch: 1,
             slots: 1,
             ..Default::default()
         };
-        MetadataNodeHandle::register(Arc::new(sink), views, registration)
+        MetadataNodeHandle::register(Arc::new(sink), lookup, registration)
             .await
             .unwrap()
-            .kv_client()
     }
 
     fn record(id: &str) -> TokenRecord {
@@ -199,7 +243,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_get_duplicate_and_delete_if() {
-        let store = KvTokenStore::new(kv().await);
+        let store = CatalogTokenStore::new(metadata().await);
         let first = record("a/one");
         assert!(store.put_if_absent(first.clone()).await.unwrap());
         assert_eq!(store.get("a/one").await.unwrap().as_ref(), Some(&first));
@@ -218,7 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_page_is_ordered_bounded_and_resumable() {
-        let store = KvTokenStore::new(kv().await);
+        let store = CatalogTokenStore::new(metadata().await);
         for id in ["t/b", "t/a", "u/x", "t/c"] {
             assert!(store.put_if_absent(record(id)).await.unwrap());
         }
@@ -239,15 +283,18 @@ mod tests {
         assert_eq!(store.count().await.unwrap(), 4);
     }
 
-    #[test]
-    fn auth_prefix_unreachable_from_stream_names() {
-        // Stream registry keys are URI paths from `uri.path()`, so they always
-        // begin with `/`. Auth keys must not.
-        assert!(!TOKEN_KEY_PREFIX.starts_with('/'));
-        assert!(TOKEN_KEY_PREFIX.starts_with("auth/"));
-        let stream_name = "/auth/token/collide";
-        assert!(stream_name.starts_with('/'));
-        assert_ne!(stream_name, format!("{TOKEN_KEY_PREFIX}collide"));
+    #[tokio::test]
+    async fn a_record_keeps_its_scope_and_expiry_through_a_row() {
+        let mut record = record("ops/root");
+        record.scope.auto_prefix = true;
+        record.scope.expires_at_ms = Some(99);
+        record.issued_by = "ops/admin".into();
+
+        let row = token_row(&record);
+
+        assert_eq!(row.expires_at_ms, Some(99));
+        assert!(row.scope.get(EXPIRY_KEY).is_none());
+        assert_eq!(token_record(&row).unwrap(), record);
     }
 
     fn expiring_record(id: &str, expires_at_ms: i64) -> TokenRecord {
@@ -258,9 +305,9 @@ mod tests {
 
     #[tokio::test]
     async fn remove_expired_only_removes_expired() {
-        let kv = kv().await;
-        let store = KvTokenStore::new(kv.clone());
-        let service = TokenService::new(kv);
+        let metadata = metadata().await;
+        let store = CatalogTokenStore::new(metadata.clone());
+        let service = TokenService::new(metadata);
         store
             .put_if_absent(expiring_record("dead", 10))
             .await
@@ -280,9 +327,9 @@ mod tests {
 
     #[tokio::test]
     async fn remove_expired_walks_every_page() {
-        let kv = kv().await;
-        let store = KvTokenStore::new(kv.clone());
-        let service = TokenService::new(kv);
+        let metadata = metadata().await;
+        let store = CatalogTokenStore::new(metadata.clone());
+        let service = TokenService::new(metadata);
         let total = EXPIRY_PAGE * 2 + 500;
         for n in 0..total {
             let id = format!("svc/{n:05}");
@@ -300,9 +347,9 @@ mod tests {
 
     #[tokio::test]
     async fn expiry_loop_gated_on_leadership() {
-        let kv = kv().await;
-        let store = KvTokenStore::new(kv.clone());
-        let service = Arc::new(TokenService::new(kv));
+        let metadata = metadata().await;
+        let store = CatalogTokenStore::new(metadata.clone());
+        let service = Arc::new(TokenService::new(metadata));
         store
             .put_if_absent(expiring_record("dead", 1))
             .await
@@ -330,7 +377,7 @@ mod tests {
 
     #[tokio::test]
     async fn empty_id_rejected_on_put() {
-        let store = KvTokenStore::new(kv().await);
+        let store = CatalogTokenStore::new(metadata().await);
         let mut rec = record("ok");
         rec.id.clear();
         assert!(matches!(

@@ -1,8 +1,6 @@
 //! Admin commands, spoken to a node's admin listener rather than the stream
 //! protocol endpoint. Data goes to stdout, acknowledgements to stderr.
 
-use std::time::{Duration, Instant};
-
 use clap::{Args, Subcommand};
 use picomq_client::ClientConfig;
 use picomq_protocol::{check_path, stream_segment};
@@ -10,9 +8,6 @@ use serde_json::Value;
 
 use crate::io::note;
 use crate::stream::Endpoint;
-
-const TRANSFER_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
-const TRANSFER_WAIT_POLL: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Args)]
 pub struct AdminArgs {
@@ -43,16 +38,16 @@ pub enum AdminCommand {
     Cluster,
     /// List registered nodes.
     Nodes,
-    /// List in-flight partition moves.
-    Transfers,
-    /// One partition of a stream: owner, state, offsets, size.
+    /// List the shards with the node that holds each.
+    Shards,
+    /// One partition of a stream: shard, owner, offsets, size.
     Stream {
         stream: String,
         /// The partition to inspect.
         #[arg(long, default_value_t = 0)]
         partition: u32,
     },
-    /// Move a stream to another node.
+    /// Move a stream to another node, with every stream in its shard.
     Transfer {
         stream: String,
         #[arg(long)]
@@ -60,9 +55,6 @@ pub enum AdminCommand {
         /// The partition to move, required when the topic has more than one.
         #[arg(long)]
         partition: Option<u32>,
-        /// Poll until the move completes.
-        #[arg(long)]
-        wait: bool,
     },
     /// Update a node's placement slot count.
     SetSlots {
@@ -96,20 +88,20 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                 return print_json(&body);
             }
             println!(
-                "cluster={} node={} epoch={} address={} registered={} version={}",
+                "cluster={} node={} epoch={} address={} membership={} version={}",
                 body["clusterId"].as_str().unwrap_or("-"),
                 body["nodeId"],
                 body["nodeEpoch"],
                 body["advertisedAddress"].as_str().unwrap_or("-"),
-                body["registered"],
+                body["membership"].as_str().unwrap_or("-"),
                 body["version"],
             );
             println!(
-                "streams={} objects={} gcBacklog={} pendingTransfers={} leaseHolder={}",
-                body["streamCount"],
+                "shards={} objects={} storedBytes={} gcBacklog={} leaseHolder={}",
+                body["shardCount"],
                 body["objectCount"],
+                body["storedBytes"],
                 body["gc"]["backlog"],
-                body["pendingTransferCount"],
                 body["leaseHolder"],
             );
         }
@@ -120,14 +112,13 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             }
             for node in &nodes {
                 println!(
-                    "node={} epoch={} address={} slots={} open={} closed={} fenced={}{}",
+                    "node={} epoch={} address={} slots={} shards={} membership={}{}",
                     node["nodeId"],
                     node["nodeEpoch"],
                     node["advertisedAddress"].as_str().unwrap_or("-"),
                     node["slots"],
-                    node["openingCount"],
-                    node["placedCount"],
-                    node["fenced"],
+                    node["shardCount"],
+                    node["membership"].as_str().unwrap_or("-"),
                     if node["local"] == Value::Bool(true) {
                         " (this node)"
                     } else {
@@ -136,21 +127,15 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                 );
             }
         }
-        AdminCommand::Transfers => {
-            let transfers = api.every("/admin/transfers").await?;
+        AdminCommand::Shards => {
+            let shards = api.every("/admin/shards").await?;
             if args.json {
-                return print_json(&Value::Array(transfers));
+                return print_json(&Value::Array(shards));
             }
-            for transfer in &transfers {
-                let log = &transfer["log"];
-                let moved = match (log["topic"].as_str(), log["group"].as_str()) {
-                    (Some(topic), _) => format!("topic={topic} partition={}", log["partition"]),
-                    (None, Some(group)) => format!("group={group}"),
-                    (None, None) => "log=-".to_owned(),
-                };
+            for shard in &shards {
                 println!(
-                    "{moved} from={} to={}",
-                    transfer["fromNode"], transfer["toNode"],
+                    "shard={} node={} epoch={}",
+                    shard["shard"], shard["nodeId"], shard["epoch"],
                 );
             }
         }
@@ -160,29 +145,18 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                 return print_json(&body);
             }
             println!(
-                "stream={stream} partition={} id={} owner={} state={} epoch={}",
-                body["index"],
-                body["streamId"],
-                body["ownerNodeId"],
-                body["state"].as_str().unwrap_or("-"),
-                body["epoch"],
+                "stream={stream} partition={} id={} shard={} owner={} epoch={}",
+                body["index"], body["streamId"], body["shard"], body["ownerNodeId"], body["epoch"],
             );
             println!(
                 "start={} next={} current={} stored_bytes={}",
                 body["startOffset"], body["nextOffset"], body["current"], body["storedBytes"],
             );
-            if body["pendingTransfer"].is_object() {
-                println!(
-                    "transfer from={} to={}",
-                    body["pendingTransfer"]["fromNode"], body["pendingTransfer"]["toNode"],
-                );
-            }
         }
         AdminCommand::Transfer {
             stream,
             to_node,
             partition,
-            wait,
         } => {
             let mut request = serde_json::json!({ "topic": stream, "toNode": to_node });
             if let Some(partition) = partition {
@@ -191,17 +165,9 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
 
             let body = api.post("/admin/transfers", &request).await?;
             note(format!(
-                "transfer accepted stream={} partition={} to={}",
-                stream, body["partition"], to_node
+                "moved stream={} partition={} shard={} from={} to={}",
+                stream, body["log"]["partition"], body["shard"], body["fromNode"], to_node
             ));
-            if wait {
-                let moved = body["partition"]
-                    .as_u64()
-                    .and_then(|partition| u32::try_from(partition).ok())
-                    .ok_or("the transfer reply names no partition")?;
-                await_transfer(&api, &stream, moved, to_node).await?;
-                note("transfer complete");
-            }
             if args.json {
                 return print_json(&body);
             }
@@ -304,25 +270,6 @@ fn partition_path(stream: &str, partition: u32) -> String {
 
 /// The move is done once no transfer is pending and the row points at the
 /// target.
-async fn await_transfer(
-    api: &Api,
-    stream: &str,
-    partition: u32,
-    to_node: i32,
-) -> Result<(), String> {
-    let deadline = Instant::now() + TRANSFER_WAIT_TIMEOUT;
-    loop {
-        let body = api.get(&partition_path(stream, partition)).await?;
-        if body["pendingTransfer"].is_null() && body["ownerNodeId"] == to_node {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("transfer of {stream} did not settle in time"));
-        }
-        tokio::time::sleep(TRANSFER_WAIT_POLL).await;
-    }
-}
-
 fn print_json(body: &Value) -> Result<i32, String> {
     println!(
         "{}",

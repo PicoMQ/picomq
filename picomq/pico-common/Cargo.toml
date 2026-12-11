@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 description = "PicoMQ shared helpers: time and other generic utilities with no domain types"
 repository.workspace = true
+publish = false
 
 [lints]
 workspace = true

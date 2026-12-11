@@ -12,15 +12,12 @@ async fn committed(node: &PicoNode, name: &str, records: u64) {
     let deadline = Instant::now() + Duration::from_secs(10);
 
     loop {
-        let view = node.views().load();
-        let end: u64 = (0..topic.partitions)
-            .filter_map(|index| {
-                let log = Log::Partition(Partition::new(topic.id, index));
-                log.stream_id(&view.state).unwrap()
-            })
-            .filter_map(|stream_id| view.state.streams().get(&stream_id))
-            .map(|row| row.end_offset)
-            .sum();
+        let mut end = 0;
+        for index in 0..topic.partitions {
+            let log = Log::Partition(Partition::new(topic.id, index));
+            let extents = node.service().extents(&log).await.unwrap_or_default();
+            end += extents.last().map_or(0, |extent| extent.end_offset);
+        }
         if end >= records {
             return;
         }
@@ -52,7 +49,8 @@ async fn topics_rank_by_stored_bytes_and_by_write_rate() {
     committed(&console.node, "/small", 5).await;
     let overview = console.node.overview();
 
-    let first = overview.rankings_at(1_000_000).await.unwrap();
+    let held = overview.usage_at(1_000_000).await.unwrap();
+    let first = overview.rank_at(&[held], 1_000_000).await.unwrap();
     assert_eq!(names(&first.by_size), ["/big", "/small", "/idle"]);
     assert!(first.by_size[0].1 > first.by_size[1].1);
     assert_eq!(first.by_size[2].1, 0);
@@ -61,17 +59,27 @@ async fn topics_rank_by_stored_bytes_and_by_write_rate() {
 
     console.append("/small", 0, 60).await;
     committed(&console.node, "/small", 65).await;
-    let cached = overview.rankings_at(1_059_000).await.unwrap();
+    let cached = overview.cached_at(1_059_000).await.unwrap();
     assert_eq!(
         cached.computed_at_ms, 1_000_000,
-        "within 60s the pass is reused"
+        "within 60s the ranking is reused"
     );
+    assert!(overview.cached_at(1_060_000).await.is_none());
 
-    let second = overview.rankings_at(1_060_000).await.unwrap();
+    let held = overview.usage_at(1_060_000).await.unwrap();
+    let second = overview.rank_at(&[held], 1_060_000).await.unwrap();
     assert_eq!(second.computed_at_ms, 1_060_000);
     assert_eq!(second.write_rate_since_ms, Some(1_000_000));
     assert_eq!(names(&second.by_write_rate), ["/small"]);
     assert_eq!(second.by_write_rate[0].1, 1.0);
+
+    let held = overview.usage_at(1_060_000).await.unwrap();
+    let again = overview.rank_at(&[held], 1_060_000).await.unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&second, &again),
+        "a second request in the same minute does not rank again"
+    );
+    assert_eq!(names(&again.by_write_rate), ["/small"]);
 
     console.server.shutdown().await;
 }
@@ -129,12 +137,9 @@ async fn the_overview_pass_stays_bounded_at_the_scale_target() {
     }
 
     let started = Instant::now();
-    let rankings = console
-        .node
-        .overview()
-        .rankings_at(1_000_000)
-        .await
-        .unwrap();
+    let overview = console.node.overview();
+    let held = overview.usage_at(1_000_000).await.unwrap();
+    let rankings = overview.rank_at(&[held], 1_000_000).await.unwrap();
     let elapsed = started.elapsed();
 
     println!("overview pass over 100k topics and 1M partitions: {elapsed:?}");

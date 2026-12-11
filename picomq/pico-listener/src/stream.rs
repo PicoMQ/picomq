@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use picomq_metrics::GaugeGuard;
+
+use crate::connections::Connection;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
@@ -12,6 +14,7 @@ use tokio_rustls::server::TlsStream;
 pub struct Stream {
     io: Io,
     open: GaugeGuard,
+    connection: Option<Arc<Connection>>,
 }
 
 enum Io {
@@ -22,6 +25,7 @@ enum Io {
 pub struct Reader {
     io: ReadIo,
     _open: Arc<GaugeGuard>,
+    _connection: Option<Arc<Connection>>,
 }
 
 enum ReadIo {
@@ -32,6 +36,7 @@ enum ReadIo {
 pub struct Writer {
     io: WriteIo,
     _open: Arc<GaugeGuard>,
+    _connection: Option<Arc<Connection>>,
 }
 
 enum WriteIo {
@@ -40,18 +45,32 @@ enum WriteIo {
 }
 
 impl Stream {
-    pub(crate) fn plain(socket: TcpStream, open: GaugeGuard) -> Self {
+    pub(crate) fn plain(
+        socket: TcpStream,
+        open: GaugeGuard,
+        connection: Option<Arc<Connection>>,
+    ) -> Self {
         Self {
             io: Io::Plain(socket),
             open,
+            connection,
         }
     }
 
-    pub(crate) fn tls(stream: TlsStream<TcpStream>, open: GaugeGuard) -> Self {
+    pub(crate) fn tls(
+        stream: TlsStream<TcpStream>,
+        open: GaugeGuard,
+        connection: Option<Arc<Connection>>,
+    ) -> Self {
         Self {
             io: Io::Tls(Box::new(stream)),
             open,
+            connection,
         }
+    }
+
+    pub fn connection(&self) -> Option<Arc<Connection>> {
+        self.connection.clone()
     }
 
     pub fn is_tls(&self) -> bool {
@@ -75,10 +94,12 @@ impl Stream {
             Reader {
                 io: read,
                 _open: open.clone(),
+                _connection: self.connection.clone(),
             },
             Writer {
                 io: write,
                 _open: open,
+                _connection: self.connection,
             },
         )
     }

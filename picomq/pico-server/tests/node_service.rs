@@ -4,31 +4,36 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use picomq_core::record::{LogRecord, batch_header, encode_batch};
-use picomq_core::topic::{MAX_NEW_PARTITIONS, Retention, Topic};
+use picomq_core::topic::{MAX_NEW_PARTITIONS, Retention, Topic, TopicId, TopicState};
 use picomq_metadata::sink::Proposed;
 use picomq_metadata::{
-    CommandSink, LocalSink, MetadataCommand, MetadataError, MetadataState, ViewPublisher, apply,
+    CatalogKey, CatalogRow, CommandSink, DurableSink, Lookup, MemoryStore, MetadataCommand,
+    MetadataError,
 };
 use picomq_server::ownership::OwnershipService as _;
+use picomq_server::retention::TopicRetention;
 use picomq_server::wal::ObjectWal;
 use picomq_server::{
-    AppendBatchResult, AppendCommand, CreateCommand, ErrorKind, Log, NodeConfig, OffsetToken,
-    PicoNode, ServiceError, Topics, partition_log,
+    AppendBatchResult, AppendCommand, CreateCommand, ErrorKind, Location, Log, NodeConfig,
+    NodeState, OffsetToken, PicoNode, ServiceError, Shards, Topics, WritePathMode, partition_log,
 };
-use s3stream::{MemoryObjectStorage, ObjectStorageTrait, StreamState};
+use s3stream::{
+    MemoryObjectStorage, ObjectStorageTrait, Retention as StreamRetention, RetentionPolicy as _,
+};
 
-async fn start_node(
-    node_id: i32,
-    sink: Arc<dyn CommandSink>,
-    views: Arc<ViewPublisher>,
-) -> PicoNode {
-    start_engine(node_id, sink, views, s3stream::Config::default()).await
+async fn start_node(node_id: i32, sink: Arc<dyn CommandSink>, lookup: Arc<Lookup>) -> PicoNode {
+    start_engine(node_id, sink, lookup, s3stream::Config::default()).await
+}
+
+async fn node_on(store: &Arc<MemoryStore>, node_id: i32) -> PicoNode {
+    let (sink, lookup) = store.sink().await;
+    start_node(node_id, Arc::new(sink), lookup).await
 }
 
 async fn start_engine(
     node_id: i32,
     sink: Arc<dyn CommandSink>,
-    views: Arc<ViewPublisher>,
+    lookup: Arc<Lookup>,
     engine: s3stream::Config,
 ) -> PicoNode {
     let object_storage: Arc<dyn ObjectStorageTrait> =
@@ -36,7 +41,7 @@ async fn start_engine(
     let wal_storage: Arc<dyn ObjectStorageTrait> =
         Arc::new(MemoryObjectStorage::new((node_id * 2 + 1) as i16));
     let config = NodeConfig {
-        node_id,
+        node_id: Some(node_id),
         node_epoch: 1,
         http_address: format!("http://127.0.0.1:{}", 4000 + node_id),
         heartbeat_interval: Duration::from_millis(100),
@@ -44,18 +49,25 @@ async fn start_engine(
         ..Default::default()
     };
     let wal = ObjectWal::new(&config.cluster_id, &config.engine.wal_config, wal_storage);
-    PicoNode::start(config, sink, views, object_storage, Arc::new(wal))
+    PicoNode::start(config, sink, lookup, object_storage, Arc::new(wal))
         .await
         .unwrap()
 }
 
 async fn local_node() -> PicoNode {
-    let (sink, views) = LocalSink::new();
-    start_node(1, Arc::new(sink), views).await
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    start_node(1, Arc::new(sink), lookup).await
 }
 
 fn create(name: &str, content_type: &str) -> CreateCommand {
     CreateCommand::new(name, content_type)
+}
+
+fn create_on(name: &str, node_id: i32) -> CreateCommand {
+    CreateCommand {
+        owners: vec![node_id],
+        ..create(name, "text/plain")
+    }
 }
 
 fn append(values: &[&[u8]], content_type: &str) -> AppendCommand {
@@ -254,15 +266,18 @@ async fn list_and_match_seq_via_topics() {
             .collect()
     };
 
-    let all = topics.list("/list/", None, 100, |_| true);
+    let all = topics.list("/list/", None, 100, |_| true).await.unwrap();
     assert_eq!(names(&all), ["/list/a", "/list/b", "/list/c"]);
     assert_eq!(all.next, None);
 
-    let page = topics.list("/list/", None, 2, |_| true);
+    let page = topics.list("/list/", None, 2, |_| true).await.unwrap();
     assert_eq!(names(&page), ["/list/a", "/list/b"]);
     assert_eq!(page.next.as_deref(), Some("list.b"));
 
-    let rest = topics.list("/list/", page.next.as_deref(), 100, |_| true);
+    let rest = topics
+        .list("/list/", page.next.as_deref(), 100, |_| true)
+        .await
+        .unwrap();
     assert_eq!(names(&rest), ["/list/c"]);
     assert_eq!(rest.next, None);
 
@@ -300,7 +315,7 @@ async fn core_flow_on_sql_sink() {
     let dir = tempfile::tempdir().unwrap();
     let store: Arc<dyn Store> =
         Arc::new(SqlStore::sqlite(&dir.path().join("meta.db")).await.unwrap());
-    let (sink, views) = DurableSink::open(
+    let (sink, lookup) = DurableSink::open(
         store,
         DurableConfig {
             poll_interval: Duration::from_millis(1),
@@ -309,7 +324,7 @@ async fn core_flow_on_sql_sink() {
     )
     .await
     .unwrap();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let topics = node.topics();
 
     topics
@@ -493,29 +508,26 @@ async fn producer_idempotency_and_closed_replay() {
 
 #[tokio::test]
 async fn ownership_routes_to_open_owner() {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let node1 = start_node(1, sink.clone(), views.clone()).await;
-    let node2 = start_node(2, sink.clone(), views.clone()).await;
+    let node1 = start_node(1, sink.clone(), lookup.clone()).await;
+    let node2 = start_node(2, sink.clone(), lookup.clone()).await;
 
+    let absent = picomq_server::Partition::new(picomq_core::topic::TopicId([7u8; 16]), 0);
     let unknown = node1
         .ownership()
-        .owner_of(&Log::Group("absent".into()))
+        .owner_of(&Log::Partition(absent))
         .await
         .unwrap();
-    assert!(unknown.local);
+    assert!(unknown.local());
     assert_eq!(unknown.stream_id, None);
 
-    node1
-        .topics()
-        .create(create("/own/a", "text/plain"))
-        .await
-        .unwrap();
+    node1.topics().create(create_on("/own/a", 1)).await.unwrap();
     let log = log_of(&node1.topics(), "/own/a").await;
 
     let placed = node2.ownership().owner_of(&log).await.unwrap();
-    assert!(!placed.local);
-    assert_eq!(placed.owner_node_id, Some(1));
+    assert!(!placed.local());
+    assert_eq!(placed.node_id(), Some(1));
 
     node1
         .topics()
@@ -523,20 +535,23 @@ async fn ownership_routes_to_open_owner() {
         .await
         .unwrap();
     let local = node1.ownership().owner_of(&log).await.unwrap();
-    assert!(local.local);
+    assert!(local.local());
 
     let remote = node2.ownership().owner_of(&log).await.unwrap();
-    assert!(!remote.local);
-    assert_eq!(remote.owner_node_id, Some(1));
+    assert!(!remote.local());
+    assert_eq!(remote.node_id(), Some(1));
     assert_eq!(remote.epoch, local.epoch);
     assert_eq!(
-        remote.owner_advertised_address.as_deref(),
-        Some("http://127.0.0.1:4001")
+        remote.location,
+        Location::Remote {
+            node_id: 1,
+            address: Some("http://127.0.0.1:4001".to_owned()),
+        }
     );
 
     node1.close().await;
     let released = node2.ownership().owner_of(&log).await.unwrap();
-    assert!(released.local);
+    assert!(released.local());
     assert!(released.stream_id.is_some());
 
     node2.close().await;
@@ -546,32 +561,34 @@ async fn start_shared_node(
     node_id: i32,
     node_epoch: u64,
     sink: Arc<dyn CommandSink>,
-    views: Arc<ViewPublisher>,
+    lookup: Arc<Lookup>,
     object_storage: Arc<dyn ObjectStorageTrait>,
     wal_storage: Arc<dyn ObjectStorageTrait>,
 ) -> PicoNode {
     let config = NodeConfig {
-        node_id,
+        node_id: Some(node_id),
         node_epoch,
         http_address: format!("http://127.0.0.1:{}", 4000 + node_id),
         ..Default::default()
     };
     let wal = ObjectWal::new(&config.cluster_id, &config.engine.wal_config, wal_storage);
-    PicoNode::start(config, sink, views, object_storage, Arc::new(wal))
+    PicoNode::start(config, sink, lookup, object_storage, Arc::new(wal))
         .await
         .unwrap()
 }
 
-async fn wait_for_view(
-    views: &ViewPublisher,
-    what: &str,
-    satisfied: impl Fn(&picomq_metadata::MetadataView) -> bool,
-) {
+async fn owner_node(node: &PicoNode, log: &Log) -> Option<i32> {
+    Shards::owner(&node.lookup().local(), shard_of(node, log).await)
+}
+
+async fn shard_of(node: &PicoNode, log: &Log) -> u64 {
+    let log_stream = node.service().log_stream(log).await.unwrap().unwrap();
+    log_stream.shard_id
+}
+
+async fn wait_until(what: &str, mut satisfied: impl AsyncFnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    loop {
-        if satisfied(&views.load()) {
-            return;
-        }
+    while !satisfied().await {
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for {what}"
@@ -581,8 +598,9 @@ async fn wait_for_view(
 }
 
 #[tokio::test]
-async fn transfer_moves_partition_to_target_node() {
-    let (sink, views) = LocalSink::new();
+async fn a_transfer_moves_the_logs_shard_to_the_target_node() {
+    let store = Arc::new(MemoryStore::new());
+    let (sink, lookup) = store.sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
@@ -590,24 +608,18 @@ async fn transfer_moves_partition_to_target_node() {
         1,
         1,
         sink.clone(),
-        views.clone(),
+        lookup.clone(),
         object_storage.clone(),
         wal_storage.clone(),
     )
     .await;
-    let node2 = start_shared_node(
-        2,
-        1,
-        sink.clone(),
-        views.clone(),
-        object_storage,
-        wal_storage,
-    )
-    .await;
+    let (sink2, lookup2) = store.sink().await;
+    let node2 =
+        start_shared_node(2, 1, Arc::new(sink2), lookup2, object_storage, wal_storage).await;
 
     node1
         .topics()
-        .create(create("/xfer/a", "text/plain"))
+        .create(create_on("/xfer/a", 1))
         .await
         .unwrap();
     node1
@@ -638,31 +650,21 @@ async fn transfer_moves_partition_to_target_node() {
             applied
         })
     };
-    node1.transfer(&log, 2).await.unwrap();
-    let stream_id = node1.service().stream_id(&log).unwrap().unwrap();
+    assert_eq!(node1.transfer(&log, 2).await.unwrap().node_id, Some(2));
     let raced = racer.await.unwrap();
 
-    wait_for_view(&views, "transfer completion", |view| {
-        !view.state.pending_transfers().contains_key(&stream_id)
-            && view
-                .state
-                .streams()
-                .get(&stream_id)
-                .is_some_and(|row| row.node_id == Some(2))
-    })
-    .await;
-    wait_for_view(&views, "target pre-warm open", |view| {
-        view.state
-            .streams()
-            .get(&stream_id)
-            .is_some_and(|row| row.state == s3stream::StreamState::Opened && row.node_id == Some(2))
-    })
-    .await;
-
+    let version = node1.lookup().local().version();
+    node2.lookup().wait(version).await;
     let owner = node1.ownership().owner_of(&log).await.unwrap();
-    assert!(!owner.local);
-    assert_eq!(owner.owner_node_id, Some(2));
-    assert!(node2.ownership().owner_of(&log).await.unwrap().local);
+    assert!(!owner.local());
+    assert_eq!(owner.node_id(), Some(2));
+    assert!(node2.ownership().owner_of(&log).await.unwrap().local());
+    let refused = node1
+        .topics()
+        .append("/xfer/a", 0, append(&[b"late"], "text/plain"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::Transferring);
 
     let appended = node2
         .topics()
@@ -684,83 +686,9 @@ async fn transfer_moves_partition_to_target_node() {
 
     let after = node2.topics().watermarks(&topic, 0).await.unwrap().epoch;
     assert!(after > before, "epoch {before} -> {after}");
-    assert_eq!(
-        node2.topics().epochs(&topic, 0).unwrap(),
-        [(before, 0), (after, 1 + raced)]
-    );
 
-    node1.close().await;
-    node2.close().await;
-}
-
-#[tokio::test]
-async fn stale_transfer_completes_when_source_restarts() {
-    use picomq_metadata::{MetadataCommand, Proposer};
-
-    let (sink, views) = LocalSink::new();
-    let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
-    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
-    let node2 = start_shared_node(
-        2,
-        1,
-        sink.clone(),
-        views.clone(),
-        object_storage.clone(),
-        wal_storage.clone(),
-    )
-    .await;
-
-    sink.propose(MetadataCommand::RegisterNode {
-        wal: String::new(),
-        node_id: 1,
-        node_epoch: 1,
-        http_address: "http://127.0.0.1:4001".into(),
-        protocol_addresses: Default::default(),
-        slots: 1,
-    })
-    .await
-    .unwrap();
-    sink.propose(MetadataCommand::CreateStream {
-        proposer: Proposer::new(1, 1),
-    })
-    .await
-    .unwrap();
-    let stream_id = views.load().state.counters().next_stream_id - 1;
-    sink.propose(MetadataCommand::OpenStream {
-        proposer: Proposer::new(1, 1),
-
-        stream_id,
-        epoch: 5,
-    })
-    .await
-    .unwrap();
-    sink.propose(MetadataCommand::TransferStream {
-        proposer: Proposer::new(1, 1),
-        stream_id,
-        from_node: 1,
-        to_node: 2,
-    })
-    .await
-    .unwrap();
-    assert!(
-        views
-            .load()
-            .state
-            .pending_transfers()
-            .contains_key(&stream_id)
-    );
-
-    let node1 = start_shared_node(1, 2, sink, views.clone(), object_storage, wal_storage).await;
-    wait_for_view(&views, "stale transfer completion", |view| {
-        !view.state.pending_transfers().contains_key(&stream_id)
-            && view
-                .state
-                .streams()
-                .get(&stream_id)
-                .is_some_and(|row| row.node_id == Some(2))
-    })
-    .await;
+    let unknown = node2.transfer(&log, 99).await.unwrap_err();
+    assert_eq!(unknown.kind, ErrorKind::BadRequest);
 
     node1.close().await;
     node2.close().await;
@@ -768,7 +696,7 @@ async fn stale_transfer_completes_when_source_restarts() {
 
 #[tokio::test]
 async fn topics_survive_restart() {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
@@ -777,7 +705,7 @@ async fn topics_survive_restart() {
         1,
         1,
         sink.clone(),
-        views.clone(),
+        lookup.clone(),
         object_storage.clone(),
         wal_storage.clone(),
     )
@@ -792,7 +720,7 @@ async fn topics_survive_restart() {
         .unwrap();
     node.close().await;
 
-    let node = start_shared_node(1, 2, sink, views, object_storage, wal_storage).await;
+    let node = start_shared_node(1, 2, sink, lookup, object_storage, wal_storage).await;
 
     let topic = node.topics().get("/durable/a").await.unwrap().unwrap();
     let offsets = node.topics().live_offsets(&topic, 0).await.unwrap();
@@ -832,6 +760,256 @@ async fn produce(
     let topic = topics.get(name).await.unwrap().unwrap();
     let submitted = topics.submit_batch(&topic, 0, payload).await?;
     topics.finish_batch(submitted).await
+}
+
+async fn slow_wal_node() -> PicoNode {
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let engine = s3stream::Config {
+        wal_config: "1@s3://wal?batchInterval=1500".to_owned(),
+        ..Default::default()
+    };
+    start_engine(1, Arc::new(sink), lookup, engine).await
+}
+
+#[tokio::test]
+async fn a_kafka_retry_of_an_append_in_flight_is_answered_once_it_is_durable() {
+    let node = slow_wal_node().await;
+    let topics = node.topics();
+    topics
+        .create(create("/topics/inflight", "application/octet-stream"))
+        .await
+        .unwrap();
+    let batch = kafka_batch(Some((42, 0, 0)), &[b"a", b"b"]);
+
+    let first = tokio::spawn({
+        let topics = topics.clone();
+        let batch = batch.clone();
+        async move { produce(&topics, "/topics/inflight", batch).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut retry = std::pin::pin!(produce(&topics, "/topics/inflight", batch));
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut retry).await;
+    assert!(
+        early.is_err(),
+        "answered before the first attempt was durable"
+    );
+
+    let first = first.await.unwrap().unwrap();
+    let retry = retry.await.unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.base_offset, first.base_offset);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_producer_the_log_has_no_state_for_continues_at_its_sequence() {
+    let node = local_node().await;
+    let topics = node.topics();
+    topics
+        .create(create("/topics/unknown", "application/octet-stream"))
+        .await
+        .unwrap();
+    let send = |seq: i32| kafka_batch(Some((42, 0, seq)), &[b"v"]);
+
+    let first = produce(&topics, "/topics/unknown", send(5)).await.unwrap();
+    let again = produce(&topics, "/topics/unknown", send(5)).await.unwrap();
+    let next = produce(&topics, "/topics/unknown", send(6)).await.unwrap();
+    let gap = produce(&topics, "/topics/unknown", send(9)).await;
+
+    assert_eq!((first.base_offset, first.duplicate), (0, false));
+    assert_eq!((again.base_offset, again.duplicate), (0, true));
+    assert_eq!(next.base_offset, 1);
+    assert_eq!(gap.unwrap_err().kind, ErrorKind::SequenceGap);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_producers_first_batch_is_taken_while_another_append_is_in_flight() {
+    let node = slow_wal_node().await;
+    let topics = node.topics();
+    topics
+        .create(create("/topics/behind", "application/octet-stream"))
+        .await
+        .unwrap();
+
+    let plain = tokio::spawn({
+        let topics = topics.clone();
+        let batch = kafka_batch(None, &[b"a"]);
+        async move { produce(&topics, "/topics/behind", batch).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let idempotent = produce(
+        &topics,
+        "/topics/behind",
+        kafka_batch(Some((42, 0, 0)), &[b"b"]),
+    )
+    .await;
+
+    assert_eq!(plain.await.unwrap().unwrap().base_offset, 0);
+    assert_eq!(idempotent.unwrap().base_offset, 1);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_log_dropped_from_memory_with_an_append_in_flight_is_read_once_that_is_durable() {
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let config = NodeConfig {
+        node_id: Some(1),
+        node_epoch: 1,
+        log_memory_bytes: 0,
+        engine: s3stream::Config {
+            wal_config: "1@s3://wal?batchInterval=1500".to_owned(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let wal = ObjectWal::new(
+        &config.cluster_id,
+        &config.engine.wal_config,
+        Arc::new(MemoryObjectStorage::new(1)),
+    );
+    let node = PicoNode::start(
+        config,
+        Arc::new(sink),
+        lookup,
+        Arc::new(MemoryObjectStorage::new(0)),
+        Arc::new(wal),
+    )
+    .await
+    .unwrap();
+    let topics = node.topics();
+    for name in ["/topics/left", "/topics/other"] {
+        topics
+            .create(create(name, "application/octet-stream"))
+            .await
+            .unwrap();
+    }
+    let abandon = |name: &'static str| {
+        let topics = topics.clone();
+        async move {
+            let topic = topics.get(name).await.unwrap().unwrap();
+            let batch = kafka_batch(None, &[b"a"]);
+            drop(topics.submit_batch(&topic, 0, batch).await.unwrap());
+        }
+    };
+
+    abandon("/topics/left").await;
+    abandon("/topics/other").await;
+    let idempotent = produce(
+        &topics,
+        "/topics/left",
+        kafka_batch(Some((42, 0, 0)), &[b"b"]),
+    )
+    .await;
+
+    assert_eq!(idempotent.unwrap().base_offset, 1);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn an_http_retry_of_an_append_in_flight_is_answered_once_it_is_durable() {
+    use picomq_server::types::Producer;
+
+    let node = slow_wal_node().await;
+    let topics = node.topics();
+    topics
+        .create(create("/inflight", "text/plain"))
+        .await
+        .unwrap();
+    let send = || AppendCommand {
+        producer: Some(Producer::new("p", 1, 0).unwrap()),
+        ..append(&[b"x"], "text/plain")
+    };
+
+    let first = tokio::spawn({
+        let topics = topics.clone();
+        let command = send();
+        async move { topics.append("/inflight", 0, command).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut retry = std::pin::pin!(topics.append("/inflight", 0, send()));
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut retry).await;
+    assert!(
+        early.is_err(),
+        "answered before the first attempt was durable"
+    );
+
+    assert!(first.await.unwrap().unwrap().applied);
+    assert!(!retry.await.unwrap().applied);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn kafka_producer_state_is_read_from_the_checkpoint_past_a_boundary() {
+    use picomq_server::producers::CHECKPOINT_INTERVAL;
+
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let sink: Arc<dyn CommandSink> = Arc::new(sink);
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
+    let node = start_shared_node(
+        1,
+        1,
+        sink.clone(),
+        lookup.clone(),
+        object_storage.clone(),
+        wal_storage.clone(),
+    )
+    .await;
+    let batch = |id: i64, seq: i32, count: usize| {
+        let values: Vec<&[u8]> = vec![b"v"; count];
+        kafka_batch(Some((id, 0, seq)), &values)
+    };
+    let interval = CHECKPOINT_INTERVAL as usize;
+
+    node.topics()
+        .create(create("/topics/checked", "application/octet-stream"))
+        .await
+        .unwrap();
+    let topics = node.topics();
+    produce(&topics, "/topics/checked", batch(7, 0, 2))
+        .await
+        .unwrap();
+    let crossing = produce(&topics, "/topics/checked", batch(42, 0, interval))
+        .await
+        .unwrap();
+    assert_eq!(crossing.base_offset, 2);
+    let after = produce(&topics, "/topics/checked", batch(42, interval as i32, 1))
+        .await
+        .unwrap();
+    assert_eq!(after.base_offset, CHECKPOINT_INTERVAL + 2);
+    node.close().await;
+
+    let node = start_shared_node(1, 2, sink, lookup, object_storage, wal_storage).await;
+    let topics = node.topics();
+    let early = produce(&topics, "/topics/checked", batch(7, 0, 2))
+        .await
+        .unwrap();
+    assert!(early.duplicate, "known from the checkpoint alone");
+    assert_eq!(early.base_offset, 0);
+    let late = produce(&topics, "/topics/checked", batch(42, interval as i32, 1))
+        .await
+        .unwrap();
+    assert!(late.duplicate);
+
+    let log = log_of(&topics, "/topics/checked").await;
+    let read = node
+        .service()
+        .read_batches(&log, 0, usize::MAX)
+        .await
+        .unwrap();
+    let records: u32 = read.batches.iter().map(|batch| batch.count).sum();
+    assert_eq!(u64::from(records), CHECKPOINT_INTERVAL + 3);
+    for batch in &read.batches {
+        assert!(picomq_core::record::batch_headers(&batch.payload).is_ok());
+    }
+
+    node.close().await;
 }
 
 #[tokio::test]
@@ -1040,7 +1218,7 @@ async fn http_and_kafka_writers_share_one_log() {
 
 #[tokio::test]
 async fn kafka_producer_state_survives_restart_via_rescan() {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
@@ -1048,7 +1226,7 @@ async fn kafka_producer_state_survives_restart_via_rescan() {
         1,
         1,
         sink.clone(),
-        views.clone(),
+        lookup.clone(),
         object_storage.clone(),
         wal_storage.clone(),
     )
@@ -1073,7 +1251,7 @@ async fn kafka_producer_state_survives_restart_via_rescan() {
     assert_eq!((first.base_offset, second.base_offset), (0, 3));
     node.close().await;
 
-    let node = start_shared_node(1, 2, sink, views, object_storage, wal_storage).await;
+    let node = start_shared_node(1, 2, sink, lookup, object_storage, wal_storage).await;
 
     let retry = produce(&node.topics(), "/topics/replayed", batch(3, 2))
         .await
@@ -1186,6 +1364,8 @@ async fn names_share_one_canonical_topic() {
 
     let kafka: Vec<String> = topics
         .kafka_topics()
+        .await
+        .unwrap()
         .into_iter()
         .map(|topic| topic.name.canonical().to_owned())
         .collect();
@@ -1231,37 +1411,244 @@ async fn topic_and_log_indexes_follow_create_and_delete() {
         .unwrap();
     let id = created.meta.topic.id;
     let log = log_of(&topics, "/topics/indexed").await;
-    let stream_id = node.service().stream_id(&log).unwrap().unwrap();
+    let stream_id = node.service().stream_id(&log).await.unwrap().unwrap();
 
-    let view = node.views().load();
-    assert!(view.state.get_kv("topic/topics.indexed").is_some());
+    let lookup = node.metadata().lookup().clone();
+    assert!(lookup.topic("topics.indexed").await.unwrap().is_some());
     assert_eq!(
-        view.state
-            .get_kv(&format!("topic-id/{}", id.hex()))
-            .as_deref(),
-        Some(b"topics.indexed".as_slice())
+        lookup
+            .topic_by_id(id)
+            .await
+            .unwrap()
+            .map(|topic| topic.name.canonical().to_owned()),
+        Some("topics.indexed".to_owned())
     );
-    assert_eq!(
-        view.state
-            .get_kv(&format!("idx/sid/{stream_id}"))
-            .as_deref(),
-        Some(log.key().as_bytes())
-    );
-    assert!(view.state.get_kv(&log.key()).is_some());
+    let found = lookup.topic_by_stream(stream_id).await.unwrap();
+    assert_eq!(found.map(|topic| topic.id), Some(id));
 
     assert!(topics.delete("/topics/indexed").await.unwrap());
     assert!(topics.by_id(&id).await.unwrap().is_none());
 
-    let view = node.views().load();
-    assert!(view.state.get_kv("topic/topics.indexed").is_none());
-    assert!(
-        view.state
-            .get_kv(&format!("topic-id/{}", id.hex()))
-            .is_none()
-    );
-    assert!(view.state.get_kv(&format!("idx/sid/{stream_id}")).is_none());
-    assert!(view.state.get_kv(&log.key()).is_none());
+    assert!(lookup.topic("topics.indexed").await.unwrap().is_none());
+    assert!(lookup.topic_by_id(id).await.unwrap().is_none());
+    assert!(lookup.topic_by_stream(stream_id).await.unwrap().is_none());
+    assert_eq!(node.service().stream_id(&log).await.unwrap(), None);
 
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_topics_partitions_are_the_streams_after_its_first() {
+    let node = local_node().await;
+    let topics = node.topics();
+    let mut command = create("/numbered", "text/plain");
+    command.partitions = 3;
+    let topic = topics.create(command).await.unwrap().meta.topic;
+    let other = topics.create(create("/next", "text/plain")).await.unwrap();
+
+    for index in 0..3 {
+        let log = partition_log(&topic, index).unwrap();
+        let stream_id = node.service().stream_id(&log).await.unwrap();
+        assert_eq!(stream_id, Some(topic.first_stream + u64::from(index)));
+    }
+    assert!(partition_log(&topic, 3).is_err());
+    assert!(other.meta.topic.first_stream >= topic.first_stream + (1 << 20));
+
+    let grown = grow(&topics, "/numbered", 5, &[]).await.unwrap();
+    assert_eq!(grown.first_stream, topic.first_stream);
+    let added = partition_log(&grown, 4).unwrap();
+    assert_eq!(
+        node.service().stream_id(&added).await.unwrap(),
+        Some(topic.first_stream + 4)
+    );
+    topics
+        .append("/numbered", 4, append(&[b"x"], "text/plain"))
+        .await
+        .unwrap();
+
+    node.close().await;
+}
+
+async fn left_creating(node: &PicoNode, name: &str, node_id: i32) -> Topic {
+    let template = node
+        .topics()
+        .create(create("/template", "text/plain"))
+        .await
+        .unwrap()
+        .meta
+        .topic;
+    let row = Topic {
+        id: TopicId([9; 16]),
+        name: picomq_core::topic::TopicName::parse(name).unwrap(),
+        state: TopicState::Creating { node_id },
+        ..template
+    };
+    match node
+        .metadata()
+        .create_log(CatalogRow::Topic(row))
+        .await
+        .unwrap()
+    {
+        CatalogRow::Topic(topic) => topic,
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_topic_left_half_created_by_a_node_that_is_gone_is_made_again() {
+    let node = local_node().await;
+    let topics = node.topics();
+    let abandoned = left_creating(&node, "/again", 99).await;
+    assert!(topics.get("/again").await.unwrap().is_none());
+
+    let created = topics.create(create("/again", "text/plain")).await.unwrap();
+
+    assert!(created.created);
+    assert_ne!(created.meta.topic.id, abandoned.id);
+    assert_ne!(created.meta.topic.first_stream, abandoned.first_stream);
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_topic_another_node_is_creating_is_hidden_and_left_alone() {
+    let (node1, node2) = shared_pair().await;
+    let creating = left_creating(&node2, "/staged", 2).await;
+    synced(&node2, &node1).await;
+    let topics = node1.topics();
+
+    assert!(topics.get("/staged").await.unwrap().is_none());
+    let appended = topics
+        .append("/staged", 0, append(&[b"x"], "text/plain"))
+        .await;
+    assert_eq!(appended.unwrap_err().kind, ErrorKind::NotFound);
+    let raced = topics.create(create("/staged", "text/plain")).await;
+    assert_eq!(raced.unwrap_err().kind, ErrorKind::Unavailable);
+    assert!(!topics.delete("/staged").await.unwrap());
+
+    let row = node1.lookup().topic("staged").await.unwrap();
+    assert_eq!(row, Some(creating));
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn a_topic_whose_first_records_cannot_be_written_is_not_left_behind() {
+    let (node, fail) = faulty_node().await;
+    let topics = node.topics();
+    let with_records = || CreateCommand {
+        initial_records: vec![LogRecord::value("first")],
+        closed: true,
+        ..create("/seeded", "text/plain")
+    };
+
+    fail.store(true, Ordering::SeqCst);
+    assert!(topics.create(with_records()).await.is_err());
+    assert!(node.lookup().topic("seeded").await.unwrap().is_none());
+
+    fail.store(false, Ordering::SeqCst);
+    let created = topics.create(with_records()).await.unwrap();
+    assert!(created.created);
+    assert!(created.meta.topic.closed);
+    assert_eq!(values(&topics, "/seeded").await, ["first"]);
+    node.close().await;
+}
+
+#[tokio::test]
+async fn first_records_are_written_by_the_node_that_creates_the_topic() {
+    let (node1, node2) = shared_pair().await;
+    let command = CreateCommand {
+        initial_records: vec![LogRecord::value("first")],
+        ..create_on("/elsewhere", 2)
+    };
+
+    let refused = node1.topics().create(command).await.unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::BadRequest);
+    assert!(node1.lookup().topic("elsewhere").await.unwrap().is_none());
+
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn growing_a_topic_keeps_the_shards_of_the_partitions_it_has() {
+    let node = local_node().await;
+    let topics = node.topics();
+    let mut command = create_on("/grown", 1);
+    command.partitions = 2;
+    command.owners = vec![1, 1];
+    let created = topics.create(command).await.unwrap().meta.topic;
+
+    let grown = topics
+        .update(picomq_server::UpdateTopicCommand {
+            name: "/grown".into(),
+            retention_ms: None,
+            retention_bytes: None,
+            partitions: Some(4),
+            owners: vec![1, 1],
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(grown.partitions, 4);
+    for partition in 0..2 {
+        assert_eq!(grown.shards.get(&partition), created.shards.get(&partition));
+    }
+    assert!(grown.shards.contains_key(&3));
+    node.close().await;
+}
+
+#[tokio::test]
+async fn two_nodes_creating_a_name_agree_on_one_topic() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node1, _, node2, _) = start_lagging_pair(&dir.path().join("meta.db")).await;
+
+    let first = node1
+        .topics()
+        .create(create("/raced", "text/plain"))
+        .await
+        .unwrap();
+    let second = node2
+        .topics()
+        .create(create("/raced", "text/plain"))
+        .await
+        .unwrap();
+
+    assert!(first.created);
+    assert!(!second.created);
+    assert_eq!(second.meta.topic.id, first.meta.topic.id);
+    assert_eq!(
+        second.meta.topic.first_stream,
+        first.meta.topic.first_stream
+    );
+
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn the_leader_removes_a_topic_whose_creator_is_gone() {
+    let node = local_node().await;
+    let topics = node.topics();
+    let topic = left_creating(&node, "/doomed", 99).await;
+    assert!(topics.get("/doomed").await.unwrap().is_none());
+
+    let (_leader, rx) = tokio::sync::watch::channel(true);
+    let sweep = topics.spawn_ttl_sweep(rx, Duration::from_millis(20));
+    let lookup = node.metadata().lookup().clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while lookup.topic("doomed").await.unwrap().is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the abandoned topic was never removed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    sweep.abort();
+
+    for index in 0..topic.partitions {
+        let log = partition_log(&topic, index).unwrap();
+        assert_eq!(node.service().stream_id(&log).await.unwrap(), None);
+    }
     node.close().await;
 }
 
@@ -1273,25 +1660,14 @@ async fn ttl_sweep_expires_untouched_topics() {
     let mut command = create("/streams/ephemeral", "text/plain");
     command.ttl_seconds = Some(1);
     topics.create(command).await.unwrap();
-    assert!(
-        node.views()
-            .load()
-            .state
-            .get_kv("topic/streams.ephemeral")
-            .is_some()
-    );
+    let lookup = node.metadata().lookup().clone();
+    assert!(lookup.topic("streams.ephemeral").await.unwrap().is_some());
 
     let (tx, rx) = tokio::sync::watch::channel(true);
     let sweep = topics.spawn_ttl_sweep(rx, Duration::from_millis(20));
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while node
-        .views()
-        .load()
-        .state
-        .get_kv("topic/streams.ephemeral")
-        .is_some()
-    {
+    while lookup.topic("streams.ephemeral").await.unwrap().is_some() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "sweep never expired the topic"
@@ -1318,14 +1694,17 @@ async fn a_filtered_list_spends_its_budget_and_resumes() {
         ["/page/15", "/page/25"].contains(&topic.name.spelling())
     };
 
-    let first = topics.list("/page/", None, 1, wanted);
+    let first = topics.list("/page/", None, 1, wanted).await.unwrap();
     assert!(first.items.is_empty());
     assert_eq!(first.next.as_deref(), Some("page.09"));
 
     let mut after = None;
     let mut found = Vec::new();
     loop {
-        let page = topics.list("/page/", after.as_deref(), 1, wanted);
+        let page = topics
+            .list("/page/", after.as_deref(), 1, wanted)
+            .await
+            .unwrap();
         found.extend(page.items.into_iter().map(|(name, _)| name));
         match page.next {
             Some(next) => after = Some(next),
@@ -1349,7 +1728,7 @@ async fn partitions_grow_and_stay_independent() {
         })
         .await
         .unwrap();
-    assert_eq!(created.meta.partitions.len(), 2);
+    assert_eq!(created.meta.topic.partitions, 2);
 
     topics
         .append("/parts", 1, append(&[b"one"], "text/plain"))
@@ -1437,41 +1816,26 @@ async fn partition_counts_are_capped() {
     node.close().await;
 }
 
-fn stream_ids(node: &PicoNode, topic: &Topic) -> Vec<u64> {
-    (0..topic.partitions)
-        .map(|index| {
-            let log = partition_log(topic, index).unwrap();
-            node.service().stream_id(&log).unwrap().unwrap()
-        })
-        .collect()
-}
-
-fn placements(node: &PicoNode, topic: &Topic) -> Vec<(i32, StreamState)> {
-    let view = node.views().load();
-
-    stream_ids(node, topic)
-        .iter()
-        .map(|stream_id| {
-            let row = view.state.streams()[stream_id];
-            (
-                row.node_id.expect("a placed partition has an owner"),
-                row.state,
-            )
-        })
-        .collect()
+async fn owner_nodes(node: &PicoNode, topic: &Topic) -> Vec<Option<i32>> {
+    let mut owners = Vec::new();
+    for index in 0..topic.partitions {
+        owners.push(owner_node(node, &partition_log(topic, index).unwrap()).await);
+    }
+    owners
 }
 
 #[tokio::test]
-async fn partitions_are_placed_across_nodes() {
-    let (sink, views) = LocalSink::new();
+async fn partitions_are_spread_over_the_nodes() {
+    let store = Arc::new(MemoryStore::new());
+    let (sink, lookup) = store.sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let node1 = start_node(1, sink.clone(), views.clone()).await;
-    let node2 = start_node(2, sink.clone(), views.clone()).await;
+    let node1 = start_node(1, sink.clone(), lookup.clone()).await;
+    let node2 = node_on(&store, 2).await;
 
     let topic = node1
         .topics()
         .create(CreateCommand {
-            partitions: 4,
+            partitions: 16,
             ..create("/spread", "text/plain")
         })
         .await
@@ -1479,26 +1843,15 @@ async fn partitions_are_placed_across_nodes() {
         .meta
         .topic;
 
-    let placed = placements(&node1, &topic);
-    assert!(
-        placed
-            .iter()
-            .all(|(_, state)| *state == StreamState::Closed)
-    );
+    let placed = owner_nodes(&node1, &topic).await;
     for node_id in [1, 2] {
-        assert!(
-            placed.iter().any(|(owner, _)| *owner == node_id),
-            "{placed:?}"
-        );
+        assert!(placed.contains(&Some(node_id)), "{placed:?}");
     }
 
-    let grown = grow(&node2.topics(), "/spread", 6, &[]).await.unwrap();
-    let added = &placements(&node1, &grown)[4..];
+    let grown = grow(&node2.topics(), "/spread", 32, &[]).await.unwrap();
+    let added = &owner_nodes(&node1, &grown).await[16..];
     for node_id in [1, 2] {
-        assert!(
-            added.iter().any(|(owner, _)| *owner == node_id),
-            "{added:?}"
-        );
+        assert!(added.contains(&Some(node_id)), "{added:?}");
     }
 
     node1.close().await;
@@ -1507,10 +1860,11 @@ async fn partitions_are_placed_across_nodes() {
 
 #[tokio::test]
 async fn initial_records_keep_the_first_partition_local() {
-    let (sink, views) = LocalSink::new();
+    let store = Arc::new(MemoryStore::new());
+    let (sink, lookup) = store.sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let node1 = start_node(1, sink.clone(), views.clone()).await;
-    let node2 = start_node(2, sink.clone(), views.clone()).await;
+    let node1 = start_node(1, sink.clone(), lookup.clone()).await;
+    let node2 = node_on(&store, 2).await;
 
     for name in ["/seeded/a", "/seeded/b", "/seeded/c"] {
         let topic = node2
@@ -1524,7 +1878,9 @@ async fn initial_records_keep_the_first_partition_local() {
             .meta
             .topic;
 
-        assert_eq!(placements(&node2, &topic), vec![(2, StreamState::Opened)]);
+        let log = partition_log(&topic, 0).unwrap();
+        let shard = node2.lookup().local().shard(shard_of(&node2, &log).await);
+        assert_eq!(shard.node_id, Some(2));
     }
 
     node1.close().await;
@@ -1532,124 +1888,188 @@ async fn initial_records_keep_the_first_partition_local() {
 }
 
 #[tokio::test]
-async fn deleted_topics_release_streams_held_by_other_nodes() {
-    let (sink, views) = LocalSink::new();
+async fn a_deleted_topic_is_gone_on_the_nodes_that_served_it() {
+    let store = Arc::new(MemoryStore::new());
+    let (sink, lookup) = store.sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let node1 = start_node(1, sink.clone(), views.clone()).await;
-    let node2 = start_node(2, sink.clone(), views.clone()).await;
+    let node1 = start_node(1, sink.clone(), lookup.clone()).await;
+    let node2 = node_on(&store, 2).await;
 
     let topic = node1
         .topics()
         .create(CreateCommand {
-            partitions: 4,
+            partitions: 2,
+            owners: vec![1, 2],
             ..create("/doomed", "text/plain")
         })
         .await
         .unwrap()
         .meta
         .topic;
-    let mut held = Vec::new();
-    for (index, stream_id) in stream_ids(&node1, &topic).into_iter().enumerate() {
-        if views.load().state.streams()[&stream_id].node_id != Some(2) {
-            continue;
-        }
-
-        node2
-            .topics()
-            .append("/doomed", index as u32, append(&[b"x"], "text/plain"))
-            .await
-            .unwrap();
-        held.push(stream_id);
-    }
-    assert!(!held.is_empty());
-    assert!(
-        held.iter()
-            .all(|id| views.load().state.streams()[id].state == StreamState::Opened)
-    );
+    let version = node1.lookup().local().version();
+    node2.lookup().wait(version).await;
+    node2
+        .topics()
+        .append("/doomed", 1, append(&[b"x"], "text/plain"))
+        .await
+        .unwrap();
+    let log = partition_log(&topic, 1).unwrap();
+    let stream_id = node2.service().stream_id(&log).await.unwrap().unwrap();
 
     assert!(node1.topics().delete("/doomed").await.unwrap());
-    wait_for_view(&views, "held streams deleted", |view| {
-        held.iter().all(|id| !view.state.streams().contains_key(id))
+    wait_until("the topic to be gone on node 2", async || {
+        node2.service().stream_id(&log).await.unwrap().is_none()
     })
     .await;
+    let refused = node2
+        .topics()
+        .append("/doomed", 1, append(&[b"y"], "text/plain"))
+        .await
+        .unwrap_err();
+    assert_eq!(refused.kind, ErrorKind::NotFound);
+    let policy = TopicRetention::new(node2.lookup());
+    assert_eq!(
+        policy.retention(stream_id).await.unwrap(),
+        StreamRetention::Deleted
+    );
 
     node1.close().await;
     node2.close().await;
 }
 
 #[tokio::test]
-async fn a_clean_shutdown_hands_streams_to_the_survivors() {
-    let (sink, views) = LocalSink::new();
+async fn a_clean_shutdown_frees_shards_for_the_survivors() {
+    let store = Arc::new(MemoryStore::new());
+    let (sink, lookup) = store.sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let node1 = start_node(1, sink.clone(), views.clone()).await;
-    let node2 = start_node(2, sink.clone(), views.clone()).await;
-    let (_lease, leadership) = tokio::sync::watch::channel(true);
-    let failover = node1.spawn_failover(leadership, Duration::from_millis(50));
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
+    let node1 = start_shared_node(
+        1,
+        1,
+        sink.clone(),
+        lookup.clone(),
+        object_storage.clone(),
+        wal_storage.clone(),
+    )
+    .await;
+    let (sink2, lookup2) = store.sink().await;
+    let node2 =
+        start_shared_node(2, 1, Arc::new(sink2), lookup2, object_storage, wal_storage).await;
 
-    let topic = node1
+    node2
         .topics()
-        .create(CreateCommand {
-            partitions: 2,
-            ..create("/handoff", "text/plain")
-        })
+        .create(create_on("/handoff", 2))
         .await
-        .unwrap()
-        .meta
-        .topic;
-    assert!(
-        placements(&node1, &topic)
-            .iter()
-            .any(|(owner, _)| *owner == 2)
-    );
+        .unwrap();
+    node2
+        .topics()
+        .append("/handoff", 0, append(&[b"kept"], "text/plain"))
+        .await
+        .unwrap();
+    let log = log_of(&node2.topics(), "/handoff").await;
+    let version = node2.lookup().local().version();
+    node1.lookup().wait(version).await;
+    assert_eq!(owner_node(&node1, &log).await, Some(2));
 
     node2.close().await;
 
-    let streams = stream_ids(&node1, &topic);
-    wait_for_view(&views, "streams of node 2 placed on node 1", |view| {
-        streams
-            .iter()
-            .all(|stream_id| view.state.streams()[stream_id].node_id == Some(1))
-    })
-    .await;
+    let version = node2.lookup().local().version();
+    node1.lookup().wait(version).await;
+    assert_eq!(owner_node(&node1, &log).await, Some(1));
+    assert_eq!(values(&node1.topics(), "/handoff").await, ["kept"]);
 
-    failover.abort();
     node1.close().await;
+}
+
+struct RefusedCommits {
+    inner: Arc<dyn CommandSink>,
+    refused: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl CommandSink for RefusedCommits {
+    async fn propose(&self, command: MetadataCommand) -> Result<Proposed, MetadataError> {
+        let commit = matches!(command, MetadataCommand::CommitShards { .. });
+        if commit && self.refused.load(Ordering::SeqCst) {
+            return Err(MetadataError::Unexpected {
+                message: "commit refused".into(),
+            });
+        }
+        self.inner.propose(command).await
+    }
+}
+
+#[tokio::test]
+async fn a_node_whose_uploads_stopped_fences_itself_when_it_closes() {
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let refusing = Arc::new(RefusedCommits {
+        inner: Arc::new(sink),
+        refused: std::sync::atomic::AtomicBool::new(false),
+    });
+    let engine = s3stream::Config {
+        wal_upload_interval_ms: 100,
+        ..Default::default()
+    };
+    let node = start_engine(1, refusing.clone(), lookup.clone(), engine).await;
+    let mut state = node.state();
+    node.topics()
+        .create(create("/stuck", "text/plain"))
+        .await
+        .unwrap();
+
+    refusing.refused.store(true, Ordering::SeqCst);
+    node.topics()
+        .append("/stuck", 0, append(&[b"x"], "text/plain"))
+        .await
+        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.wait_for(|state| *state == NodeState::Failed),
+    )
+    .await
+    .expect("the node never noticed its uploads stopped")
+    .unwrap();
+
+    node.close().await;
+
+    assert!(
+        lookup.local().nodes()[&1].fenced(),
+        "the node fenced itself, so its WAL is replayed at once"
+    );
 }
 
 #[tokio::test]
 async fn a_fenced_node_notices() {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let node1 = start_node(1, sink.clone(), views.clone()).await;
-    let node2 = start_node(2, sink.clone(), views.clone()).await;
-    let mut fenced = node2.fenced();
+    let node1 = start_node(1, sink.clone(), lookup.clone()).await;
+    let node2 = start_node(2, sink.clone(), lookup.clone()).await;
+    let mut state = node2.state();
 
-    let heartbeats = views.load().state.nodes()[&2].heartbeats;
+    let heartbeats = lookup.local().nodes()[&2].heartbeats;
     node1
         .metadata()
         .fence_node(2, node2.metadata().node_epoch(), heartbeats)
         .await
         .unwrap();
 
-    tokio::time::timeout(Duration::from_secs(5), fenced.wait_for(|fenced| *fenced))
-        .await
-        .expect("node 2 never noticed the fence")
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        state.wait_for(|state| *state == NodeState::Fenced),
+    )
+    .await
+    .expect("node 2 never noticed the fence")
+    .unwrap();
 
     node1.close().await;
     node2.close().await;
 }
 
 #[tokio::test]
-async fn delete_records_waits_for_the_upload() {
-    let (sink, views) = LocalSink::new();
-    let engine = s3stream::Config {
-        wal_upload_interval_ms: 100,
-        ..Default::default()
-    };
-    let node = start_engine(1, Arc::new(sink), views, engine).await;
+async fn delete_records_moves_the_log_start_before_and_after_the_upload() {
+    let node = uploading_node().await;
     let topics = node.topics();
-
     topics
         .create(create("/trimmed", "text/plain"))
         .await
@@ -1659,45 +2079,18 @@ async fn delete_records_waits_for_the_upload() {
         .await
         .unwrap();
     let topic = topics.get("/trimmed").await.unwrap().unwrap();
+    let start = async || {
+        let offsets = topics.live_offsets(&topic, 0).await.unwrap();
+        offsets.start_offset.record_offset()
+    };
 
-    let start = topics
-        .delete_records(&topic, 0, 2, Duration::from_secs(10))
-        .await
-        .unwrap();
-    assert!(start >= 2, "start {start}");
-    assert_eq!(
-        topics
-            .live_offsets(&topic, 0)
-            .await
-            .unwrap()
-            .start_offset
-            .record_offset(),
-        start
-    );
+    assert_eq!(topics.delete_records(&topic, 0, 1).await.unwrap(), 1);
+    assert_eq!(start().await, 1);
 
-    node.close().await;
-}
-
-#[tokio::test]
-async fn delete_records_times_out_before_the_upload() {
-    let node = local_node().await;
-    let topics = node.topics();
-
-    topics
-        .create(create("/pending", "text/plain"))
-        .await
-        .unwrap();
-    topics
-        .append("/pending", 0, append(&[b"a", b"b"], "text/plain"))
-        .await
-        .unwrap();
-    let topic = topics.get("/pending").await.unwrap().unwrap();
-
-    let error = topics
-        .delete_records(&topic, 0, 2, Duration::from_millis(200))
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind, ErrorKind::Timeout);
+    append_object(&node, "/trimmed", b"d", 1).await;
+    assert_eq!(topics.delete_records(&topic, 0, 3).await.unwrap(), 3);
+    assert_eq!(start().await, 3);
+    assert_eq!(topics.delete_records(&topic, 0, 99).await.unwrap(), 4);
 
     node.close().await;
 }
@@ -1738,12 +2131,12 @@ async fn start_sqlite_node(
     poll_interval: Duration,
     object_storage: Arc<dyn ObjectStorageTrait>,
     wal_storage: Arc<dyn ObjectStorageTrait>,
-) -> (PicoNode, Arc<ViewPublisher>) {
+) -> (PicoNode, Arc<Lookup>) {
     use picomq_metadata::{DurableConfig, DurableSink, Store};
     use picomq_sql::SqlStore;
 
     let store: Arc<dyn Store> = Arc::new(SqlStore::sqlite(path).await.unwrap());
-    let (sink, views) = DurableSink::open(
+    let (sink, lookup) = DurableSink::open(
         store,
         DurableConfig {
             poll_interval,
@@ -1756,20 +2149,20 @@ async fn start_sqlite_node(
         node_id,
         1,
         Arc::new(sink),
-        views.clone(),
+        lookup.clone(),
         object_storage,
         wal_storage,
     )
     .await;
-    (node, views)
+    (node, lookup)
 }
 
 async fn start_lagging_pair(
     path: &std::path::Path,
-) -> (PicoNode, Arc<ViewPublisher>, PicoNode, Arc<ViewPublisher>) {
+) -> (PicoNode, Arc<Lookup>, PicoNode, Arc<Lookup>) {
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
-    let (node1, views1) = start_sqlite_node(
+    let (node1, lookup1) = start_sqlite_node(
         path,
         1,
         Duration::from_millis(1),
@@ -1777,7 +2170,7 @@ async fn start_lagging_pair(
         wal_storage.clone(),
     )
     .await;
-    let (node2, views2) = start_sqlite_node(
+    let (node2, lookup2) = start_sqlite_node(
         path,
         2,
         Duration::from_secs(60),
@@ -1785,60 +2178,114 @@ async fn start_lagging_pair(
         wal_storage,
     )
     .await;
-    (node1, views1, node2, views2)
+    (node1, lookup1, node2, lookup2)
 }
 
 #[tokio::test]
-async fn a_lagging_node_syncs_before_reporting_a_topic_missing() {
+async fn a_lagging_node_updates_a_topic_another_node_changed() {
     let dir = tempfile::tempdir().unwrap();
-    let (node1, views1, node2, views2) = start_lagging_pair(&dir.path().join("meta.db")).await;
+    let (node1, _, node2, _) = start_lagging_pair(&dir.path().join("meta.db")).await;
+    let retention = |name: &str, ms: u64| picomq_server::UpdateTopicCommand {
+        name: name.to_owned(),
+        retention_ms: Some(Some(ms)),
+        ..Default::default()
+    };
 
+    node1
+        .topics()
+        .create(create("/shared", "text/plain"))
+        .await
+        .unwrap();
+    assert!(node2.topics().get("/shared").await.unwrap().is_some());
+    node1
+        .topics()
+        .update(retention("/shared", 60_000))
+        .await
+        .unwrap();
+
+    let updated = node2
+        .topics()
+        .update(retention("/shared", 120_000))
+        .await
+        .unwrap();
+
+    assert_eq!(updated.retention.ms, Some(120_000));
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn a_lagging_node_finds_a_topic_another_node_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let (node1, lookup1, node2, lookup2) = start_lagging_pair(&dir.path().join("meta.db")).await;
+
+    assert!(node2.topics().get("/fresh").await.unwrap().is_none());
     node1
         .topics()
         .create(create("/fresh", "text/plain"))
         .await
         .unwrap();
-    assert!(views2.load().version < views1.load().version);
 
-    let found = tokio::time::timeout(Duration::from_secs(5), node2.topics().get("/fresh"))
-        .await
-        .expect("the lookup waited for the poll")
-        .unwrap();
-    assert!(found.is_some());
+    assert!(node2.topics().get("/fresh").await.unwrap().is_some());
     assert!(node2.topics().get("/missing").await.unwrap().is_none());
+    assert!(lookup2.local().version() < lookup1.local().version());
 
     node1.close().await;
     node2.close().await;
 }
 
 #[tokio::test]
-async fn deleted_topics_destroy_streams_that_were_never_opened() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views.clone()).await;
+async fn the_engine_is_told_what_each_stream_keeps() {
+    let node = local_node().await;
     let topics = node.topics();
+    let policy = TopicRetention::new(node.lookup());
+    let retention = Retention {
+        ms: Some(60_000),
+        bytes: Some(1 << 20),
+    };
 
     topics
-        .create(create("/never-opened", "text/plain"))
+        .create(CreateCommand {
+            retention,
+            ..create("/aged", "text/plain")
+        })
         .await
         .unwrap();
-    let log = log_of(&topics, "/never-opened").await;
-    let stream_id = node.service().stream_id(&log).unwrap().unwrap();
-    let row = views.load().state.streams()[&stream_id];
-    assert_eq!(row.state, StreamState::Closed);
-    assert_eq!(row.node_id, Some(1));
+    let log = log_of(&topics, "/aged").await;
+    let stream_id = node.service().stream_id(&log).await.unwrap().unwrap();
+    assert_eq!(
+        policy.retention(stream_id).await.unwrap(),
+        StreamRetention::Limits {
+            age_ms: Some(60_000),
+            bytes: Some(1 << 20)
+        }
+    );
 
-    assert!(topics.delete("/never-opened").await.unwrap());
-    wait_for_view(&views, "the placed stream to be destroyed", |view| {
-        !view.state.streams().contains_key(&stream_id)
-    })
-    .await;
+    let group = Log::Group("offsets".into());
+    node.service().create_group("offsets").await.unwrap();
+    let group_stream = node.service().stream_id(&group).await.unwrap().unwrap();
+    assert_eq!(
+        policy.retention(group_stream).await.unwrap(),
+        StreamRetention::UNLIMITED
+    );
+
+    assert!(topics.delete("/aged").await.unwrap());
+    assert_eq!(
+        policy.retention(stream_id).await.unwrap(),
+        StreamRetention::Deleted
+    );
+    assert_eq!(
+        policy.retention(u64::MAX).await.unwrap(),
+        StreamRetention::Deleted
+    );
 
     node.close().await;
 }
 
 #[tokio::test]
 async fn partitions_go_to_the_requested_owners() {
-    let (sink, views) = LocalSink::new();
+    let store = Arc::new(MemoryStore::new());
+    let (sink, lookup) = store.sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
@@ -1846,24 +2293,18 @@ async fn partitions_go_to_the_requested_owners() {
         1,
         1,
         sink.clone(),
-        views.clone(),
+        lookup.clone(),
         object_storage.clone(),
         wal_storage.clone(),
     )
     .await;
-    let node2 = start_shared_node(2, 1, sink, views.clone(), object_storage, wal_storage).await;
+    let (sink2, lookup2) = store.sink().await;
+    let node2 =
+        start_shared_node(2, 1, Arc::new(sink2), lookup2, object_storage, wal_storage).await;
     let topics = node1.topics();
-    let owners_of = |topic: &Topic| -> Vec<i32> {
-        let state = &views.load().state;
-        (0..topic.partitions)
-            .map(|index| {
-                let log = partition_log(topic, index).unwrap();
-                let stream_id = node1.service().stream_id(&log).unwrap().unwrap();
-                state.streams()[&stream_id]
-                    .node_id
-                    .expect("a placed partition has an owner")
-            })
-            .collect()
+    let owners_of = async |topic: &Topic| -> Vec<i32> {
+        let owners = owner_nodes(&node1, topic).await;
+        owners.into_iter().map(Option::unwrap).collect()
     };
 
     topics
@@ -1875,10 +2316,10 @@ async fn partitions_go_to_the_requested_owners() {
         .await
         .unwrap();
     let topic = topics.get("/assigned").await.unwrap().unwrap();
-    assert_eq!(owners_of(&topic), [2, 1, 2, 1]);
+    assert_eq!(owners_of(&topic).await, [2, 1, 2, 1]);
 
     let grown = grow(&topics, "/assigned", 6, &[1, 2]).await.unwrap();
-    assert_eq!(owners_of(&grown), [2, 1, 2, 1, 1, 2]);
+    assert_eq!(owners_of(&grown).await, [2, 1, 2, 1, 1, 2]);
 
     let missing = grow(&topics, "/assigned", 8, &[1]).await.unwrap_err();
     assert_eq!(missing.kind, ErrorKind::BadRequest);
@@ -1891,7 +2332,7 @@ async fn partitions_go_to_the_requested_owners() {
 async fn a_restarted_coordinator_keeps_the_members_that_join_it() {
     use picomq_server::{JoinInput, Membership};
 
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
@@ -1911,7 +2352,7 @@ async fn a_restarted_coordinator_keeps_the_members_that_join_it() {
         1,
         1,
         sink.clone(),
-        views.clone(),
+        lookup.clone(),
         object_storage.clone(),
         wal_storage.clone(),
     )
@@ -1919,7 +2360,7 @@ async fn a_restarted_coordinator_keeps_the_members_that_join_it() {
     assert!(node.groups().join(None, join()).await.result.is_ok());
     node.close().await;
 
-    let restarted = start_shared_node(1, 2, sink, views, object_storage, wal_storage).await;
+    let restarted = start_shared_node(1, 2, sink, lookup, object_storage, wal_storage).await;
     assert!(restarted.groups().join(None, join()).await.result.is_ok());
     let described = restarted.groups().describe(None, "g").await.unwrap();
     assert_eq!(described.members.len(), 1);
@@ -1927,126 +2368,142 @@ async fn a_restarted_coordinator_keeps_the_members_that_join_it() {
     restarted.close().await;
 }
 
-struct Recorder {
-    sink: LocalSink,
-    applied: std::sync::Mutex<Vec<(u64, MetadataCommand)>>,
-}
-
-#[async_trait::async_trait]
-impl CommandSink for Recorder {
-    async fn propose(&self, command: MetadataCommand) -> Result<Proposed, MetadataError> {
-        let proposed = self.sink.propose(command.clone()).await?;
-        self.applied
-            .lock()
-            .unwrap()
-            .push((proposed.version, command));
-        Ok(proposed)
-    }
-
-    async fn sync(&self) -> Result<(), MetadataError> {
-        self.sink.sync().await
-    }
-}
-
 #[tokio::test]
-async fn new_logs_are_published_with_their_owner() {
-    let (sink, views) = LocalSink::new();
-    let recorder = Arc::new(Recorder {
-        sink,
-        applied: Default::default(),
-    });
-    let node = start_node(1, recorder.clone(), views).await;
-    let service = node.service();
-    let local = Log::Group("local".into());
-    let placed = Log::Group("placed".into());
-
-    service.create_local_log(&local).await.unwrap();
-    service.create_placed_log(&placed, None).await.unwrap();
-
-    let streams =
-        [&local, &placed].map(|log| (log.key(), service.stream_id(log).unwrap().unwrap()));
-    let mut applied = recorder.applied.lock().unwrap().clone();
-    applied.sort_by_key(|(index, _)| *index);
-    let mut state = MetadataState::new();
-    for (_, command) in &applied {
-        apply(&mut state, command).unwrap();
-        for (key, stream_id) in &streams {
-            if state.get_kv(key).is_some() {
-                assert!(
-                    state.streams()[stream_id].node_id.is_some(),
-                    "{key} was published before it had an owner"
-                );
-            }
-        }
-    }
-
-    node.close().await;
-}
-
-#[tokio::test]
-async fn a_lost_claim_destroys_its_stream() {
+async fn a_log_created_twice_keeps_its_first_stream() {
     let dir = tempfile::tempdir().unwrap();
-    let (node1, _, node2, views2) = start_lagging_pair(&dir.path().join("meta.db")).await;
-    let log = Log::Group("claimed".into());
+    let (node1, _, node2, _) = start_lagging_pair(&dir.path().join("meta.db")).await;
+    let log = Log::Group("raced".into());
 
-    node1.service().create_local_log(&log).await.unwrap();
-    node2.service().create_local_log(&log).await.unwrap();
+    assert_eq!(node2.service().stream_id(&log).await.unwrap(), None);
+    node1.service().create_group("raced").await.unwrap();
+    node2.service().create_group("raced").await.unwrap();
 
-    let winner = node1.service().stream_id(&log).unwrap().unwrap();
-    assert_eq!(node2.service().stream_id(&log).unwrap(), Some(winner));
-    assert!(views2.load().state.streams().keys().eq([&winner]));
+    let winner = node1.service().stream_id(&log).await.unwrap().unwrap();
+    assert_eq!(node2.service().stream_id(&log).await.unwrap(), Some(winner));
 
     node1.close().await;
     node2.close().await;
 }
 
 #[tokio::test]
-async fn a_claim_that_cannot_own_its_stream_destroys_it() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views.clone()).await;
-    let log = Log::Group("unowned".into());
+async fn a_shard_changes_hands_at_a_higher_epoch() {
+    let store = Arc::new(MemoryStore::new());
+    let node1 = node_on(&store, 1).await;
+    let node2 = node_on(&store, 2).await;
+    let first = node1.service().shards().clone();
+    let second = node2.service().shards().clone();
+    let synced = async || {
+        let version = node1.lookup().local().version();
+        let version = version.max(node2.lookup().local().version());
+        node1.lookup().wait(version).await;
+        node2.lookup().wait(version).await;
+    };
 
-    let placed = node.service().create_placed_log(&log, Some(99)).await;
-    assert!(placed.is_err());
-    assert_eq!(node.service().stream_id(&log).unwrap(), None);
-    let state = &views.load().state;
-    assert!(state.streams().is_empty());
-    assert!(state.get_kv(&log.key()).is_none());
+    let local = node1.lookup().local();
+    let shard = (0..first.count())
+        .find(|shard| Shards::owner(&local, *shard) == Some(1))
+        .unwrap();
+    let elsewhere = second.serve(shard).await.unwrap_err();
+    assert_eq!(elsewhere.kind, ErrorKind::Transferring);
+    assert_eq!(first.serve(shard).await.unwrap(), 1);
+    assert_eq!(first.serve(shard).await.unwrap(), 1);
+
+    first.transfer(shard, 2).await.unwrap();
+    synced().await;
+    assert_eq!(first.epoch(shard), None);
+    assert_eq!(
+        first.serve(shard).await.unwrap_err().kind,
+        ErrorKind::Transferring
+    );
+    assert_eq!(second.serve(shard).await.unwrap(), 3);
+
+    second.release(shard).await.unwrap();
+    synced().await;
+    assert_eq!(Shards::owner(&node2.lookup().local(), shard), Some(1));
+    assert_eq!(first.serve(shard).await.unwrap(), 5);
+    assert_eq!(first.served(), [shard]);
+
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn a_release_the_store_refuses_leaves_the_shard_with_the_node() {
+    let (sink, lookup) = CatalogFaults::new().await;
+    let node = start_node(1, sink.clone(), lookup).await;
+    let topics = node.topics();
+    topics.create(create("/kept", "text/plain")).await.unwrap();
+    topics
+        .append("/kept", 0, append(&[b"one"], "text/plain"))
+        .await
+        .unwrap();
+    let shards = node.service().shards().clone();
+    let shard = shard_of(&node, &log_of(&topics, "/kept").await).await;
+    let epoch = shards.epoch(shard).unwrap();
+
+    sink.releases.store(1, Ordering::SeqCst);
+    assert!(shards.release(shard).await.is_err());
+    assert_eq!(shards.epoch(shard), None);
+    assert_eq!(node.lookup().local().shard(shard).node_id, Some(1));
+
+    topics
+        .append("/kept", 0, append(&[b"two"], "text/plain"))
+        .await
+        .unwrap();
+    assert!(shards.epoch(shard).unwrap() > epoch);
+    assert_eq!(values(&topics, "/kept").await, ["one", "two"]);
+
+    shards.release(shard).await.unwrap();
+    assert_eq!(node.lookup().local().shard(shard).node_id, None);
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_release_that_finds_the_shard_moved_drops_it() {
+    let (sink, lookup) = CatalogFaults::new().await;
+    let node = start_node(1, sink.clone(), lookup).await;
+    let topics = node.topics();
+    topics.create(create("/moved", "text/plain")).await.unwrap();
+    topics
+        .append("/moved", 0, append(&[b"one"], "text/plain"))
+        .await
+        .unwrap();
+    let shards = node.service().shards().clone();
+    let shard = shard_of(&node, &log_of(&topics, "/moved").await).await;
+
+    sink.fences.store(1, Ordering::SeqCst);
+    let fenced = shards.release(shard).await.unwrap_err();
+    assert_eq!(fenced.kind, ErrorKind::Transferring);
+    assert_eq!(shards.epoch(shard), None);
+    shards.release(shard).await.unwrap();
 
     node.close().await;
 }
 
 #[tokio::test]
-async fn a_failed_append_reopens_the_stream_at_a_new_epoch() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views.clone()).await;
+async fn a_delete_the_store_refuses_is_an_error_not_a_miss() {
+    let (sink, lookup) = CatalogFaults::new().await;
+    let node = start_node(1, sink.clone(), lookup).await;
     let topics = node.topics();
-    topics
-        .create(create("/reopened", "text/plain"))
-        .await
-        .unwrap();
-    topics
-        .append("/reopened", 0, append(&[b"first"], "text/plain"))
-        .await
-        .unwrap();
-    let log = log_of(&topics, "/reopened").await;
-    let stream_id = node.service().stream_id(&log).unwrap().unwrap();
-    let held = node.service().streams().held(stream_id).unwrap();
+    topics.create(create("/kept", "text/plain")).await.unwrap();
 
-    held.close().await.unwrap();
-    let failed = topics
-        .append("/reopened", 0, append(&[b"lost"], "text/plain"))
-        .await
-        .unwrap_err();
-    assert_eq!(failed.kind, ErrorKind::Durability);
+    sink.topics.store(1, Ordering::SeqCst);
+    let refused = topics.delete("/kept").await;
 
-    let appended = topics
-        .append("/reopened", 0, append(&[b"second"], "text/plain"))
-        .await
-        .unwrap();
-    assert_eq!(appended.next_offset.record_offset(), 2);
-    let row = views.load().state.streams()[&stream_id];
-    assert_eq!((row.state, row.epoch), (StreamState::Opened, 2));
+    assert_eq!(refused.unwrap_err().kind, ErrorKind::Unavailable);
+    assert!(topics.get("/kept").await.unwrap().is_some());
+    assert!(topics.delete("/kept").await.unwrap());
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_log_is_not_created_for_a_node_that_is_not_live() {
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup.clone()).await;
+    let placed = node.topics().create(create_on("/unowned", 99)).await;
+
+    assert_eq!(placed.unwrap_err().kind, ErrorKind::BadRequest);
+    assert!(node.topics().get("/unowned").await.unwrap().is_none());
 
     node.close().await;
 }
@@ -2079,6 +2536,10 @@ impl picomq_server::wal::Wal for Faulty {
         request: &s3stream::FailoverRequest,
     ) -> Result<Arc<dyn s3stream::WriteAheadLogTrait>, s3stream::Error> {
         self.wal.take_over(request).await
+    }
+
+    async fn remove(&self, request: &s3stream::FailoverRequest) -> Result<(), s3stream::Error> {
+        self.wal.remove(request).await
     }
 }
 
@@ -2155,7 +2616,7 @@ impl s3stream::WriteAheadLogTrait for FaultyLog {
 }
 
 async fn faulty_node() -> (PicoNode, Arc<AtomicBool>) {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let fail = Arc::new(AtomicBool::new(false));
     let wal = Faulty {
         wal: ObjectWal::new("picomq", "", Arc::new(MemoryObjectStorage::new(1))),
@@ -2163,12 +2624,12 @@ async fn faulty_node() -> (PicoNode, Arc<AtomicBool>) {
     };
     let node = PicoNode::start(
         NodeConfig {
-            node_id: 1,
+            node_id: Some(1),
             node_epoch: 1,
             ..Default::default()
         },
         Arc::new(sink),
-        views,
+        lookup,
         Arc::new(MemoryObjectStorage::new(0)),
         Arc::new(wal),
     )
@@ -2267,7 +2728,7 @@ async fn a_kafka_retry_after_a_failed_append_is_written_not_deduplicated() {
 }
 
 struct Outage {
-    sink: LocalSink,
+    sink: DurableSink,
     down: AtomicBool,
 }
 
@@ -2281,20 +2742,16 @@ impl CommandSink for Outage {
         }
         self.sink.propose(command).await
     }
-
-    async fn sync(&self) -> Result<(), MetadataError> {
-        self.sink.sync().await
-    }
 }
 
 #[tokio::test]
 async fn a_metadata_outage_is_reported_as_unavailable() {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let outage = Arc::new(Outage {
         sink,
         down: Default::default(),
     });
-    let node = start_node(1, outage.clone(), views).await;
+    let node = start_node(1, outage.clone(), lookup).await;
     let topics = node.topics();
 
     outage.down.store(true, Ordering::SeqCst);
@@ -2328,12 +2785,12 @@ fn timed_batch(timestamp_ms: i64, values: &[&[u8]]) -> Vec<u8> {
 
 #[tokio::test]
 async fn timestamp_lookups_skip_records_trimmed_inside_a_batch() {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let engine = s3stream::Config {
         wal_upload_interval_ms: 100,
         ..Default::default()
     };
-    let node = start_engine(1, Arc::new(sink), views, engine).await;
+    let node = start_engine(1, Arc::new(sink), lookup, engine).await;
     let topics = node.topics();
     topics
         .create(create("/topics/timed", "application/octet-stream"))
@@ -2347,10 +2804,7 @@ async fn timestamp_lookups_skip_records_trimmed_inside_a_batch() {
     .await
     .unwrap();
     let topic = topics.get("/topics/timed").await.unwrap().unwrap();
-    let start = topics
-        .delete_records(&topic, 0, 1, Duration::from_secs(10))
-        .await
-        .unwrap();
+    let start = topics.delete_records(&topic, 0, 1).await.unwrap();
     assert_eq!(start, 1);
 
     let found = topics
@@ -2436,9 +2890,8 @@ async fn the_max_timestamp_is_found_before_a_later_older_batch() {
         .unwrap();
     }
     let log = log_of(&topics, "/skewed").await;
-    let stream_id = node.service().stream_id(&log).unwrap().unwrap();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while node.views().load().state.extents(stream_id).is_empty() {
+    while node.service().extents(&log).await.unwrap().is_empty() {
         assert!(tokio::time::Instant::now() < deadline, "no upload");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -2459,167 +2912,90 @@ async fn the_max_timestamp_is_found_before_a_later_older_batch() {
 }
 
 async fn uploading_node() -> PicoNode {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let engine = s3stream::Config {
         wal_upload_interval_ms: 100,
         ..Default::default()
     };
-    start_engine(1, Arc::new(sink), views, engine).await
+    start_engine(1, Arc::new(sink), lookup, engine).await
 }
 
-async fn append_object(node: &PicoNode, name: &str, value: &[u8], objects: usize) -> u64 {
+async fn append_object(node: &PicoNode, name: &str, value: &[u8], objects: usize) {
     let topics = node.topics();
     topics
         .append(name, 0, append(&[value], "text/plain"))
         .await
         .unwrap();
     let log = log_of(&topics, name).await;
-    let stream_id = node.service().stream_id(&log).unwrap().unwrap();
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while node.views().load().state.extents(stream_id).len() < objects {
+    while node.service().extents(&log).await.unwrap().len() < objects {
         assert!(tokio::time::Instant::now() < deadline, "no upload");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    stream_id
 }
 
 #[tokio::test]
-async fn retention_trims_a_closed_partition_without_reopening_it() {
+async fn aged_records_go_when_their_shard_is_compacted() {
     let node = uploading_node().await;
     let retention = Retention {
-        ms: Some(1_000),
+        ms: Some(1),
         bytes: None,
     };
     node.topics()
         .create(CreateCommand {
             retention,
-            ..create("/kept", "text/plain")
+            ..create("/aged", "text/plain")
         })
         .await
         .unwrap();
-    let stream_id = append_object(&node, "/kept", b"old", 1).await;
-    node.service()
-        .release_for_transfer(stream_id)
-        .await
-        .unwrap();
-    let log = log_of(&node.topics(), "/kept").await;
+    append_object(&node, "/aged", b"old", 1).await;
+    append_object(&node, "/aged", b"new", 2).await;
+    let topic = node.topics().get("/aged").await.unwrap().unwrap();
+    assert_eq!(
+        node.topics()
+            .watermarks(&topic, 0)
+            .await
+            .unwrap()
+            .log_start_offset,
+        0
+    );
 
-    node.service()
-        .apply_retention(&log, retention, picomq_common::now_ms() + 60_000)
-        .await
-        .unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(node.engine().compact().await > 0);
 
-    let row = node.views().load().state.streams()[&stream_id];
-    assert_eq!(row.state, StreamState::Closed);
-    assert_eq!(row.start_offset, row.end_offset);
-    assert!(node.service().streams().held(stream_id).is_none());
+    let kept = node.topics().watermarks(&topic, 0).await.unwrap();
+    assert_eq!((kept.log_start_offset, kept.high_watermark), (1, 2));
+    let log = log_of(&node.topics(), "/aged").await;
+    assert_eq!(node.service().extents(&log).await.unwrap().len(), 1);
 
     node.close().await;
 }
 
 #[tokio::test]
-async fn retention_does_not_reopen_a_partition_released_while_it_waited() {
+async fn records_beyond_the_byte_budget_go_when_their_shard_is_compacted() {
     let node = uploading_node().await;
-    let retention = Retention {
-        ms: Some(1_000),
-        bytes: None,
-    };
-    node.topics()
-        .create(CreateCommand {
-            retention,
-            ..create("/moving", "text/plain")
-        })
-        .await
-        .unwrap();
-    let stream_id = append_object(&node, "/moving", b"old", 1).await;
-    let log = log_of(&node.topics(), "/moving").await;
-    let service = node.service();
-
-    let held = service.begin_append(&log).await.unwrap();
-    let release = tokio::spawn({
-        let service = service.clone();
-        async move { service.release_for_transfer(stream_id).await }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let trim = tokio::spawn({
-        let service = service.clone();
-        let log = log.clone();
-        async move {
-            service
-                .apply_retention(&log, retention, picomq_common::now_ms() + 60_000)
-                .await
-        }
-    });
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    drop(held);
-
-    release.await.unwrap().unwrap();
-    trim.await.unwrap().unwrap();
-
-    let row = node.views().load().state.streams()[&stream_id];
-    assert_eq!(row.state, StreamState::Closed);
-    assert_eq!(row.start_offset, row.end_offset);
-    assert!(service.streams().held(stream_id).is_none());
-
-    node.close().await;
-}
-
-#[tokio::test]
-async fn retention_with_nothing_expired_does_not_wait_on_appends() {
-    let node = uploading_node().await;
-    let retention = Retention {
-        ms: Some(60_000),
-        bytes: None,
-    };
-    node.topics()
-        .create(CreateCommand {
-            retention,
-            ..create("/fresh", "text/plain")
-        })
-        .await
-        .unwrap();
-    append_object(&node, "/fresh", b"new", 1).await;
-    let log = log_of(&node.topics(), "/fresh").await;
-    let service = node.service();
-
-    let held = service.begin_append(&log).await.unwrap();
-    tokio::time::timeout(
-        Duration::from_secs(1),
-        service.apply_retention(&log, retention, picomq_common::now_ms()),
-    )
-    .await
-    .expect("retention waited on the append gate")
-    .unwrap();
-    drop(held);
-
-    node.close().await;
-}
-
-#[tokio::test]
-async fn retention_bytes_keeps_the_newest_object_of_an_open_partition() {
-    let node = uploading_node().await;
-    node.topics()
-        .create(create("/sized", "text/plain"))
-        .await
-        .unwrap();
+    let topics = node.topics();
+    topics.create(create("/sized", "text/plain")).await.unwrap();
     append_object(&node, "/sized", b"first", 1).await;
-    let stream_id = append_object(&node, "/sized", b"second", 2).await;
-    let spans = node.views().load().state.extents(stream_id);
-    let retention = Retention {
-        ms: None,
-        bytes: Some(spans[1].bytes),
-    };
-    let log = log_of(&node.topics(), "/sized").await;
+    append_object(&node, "/sized", b"second", 2).await;
+    let log = log_of(&topics, "/sized").await;
+    let spans = node.service().extents(&log).await.unwrap();
 
-    node.service()
-        .apply_retention(&log, retention, picomq_common::now_ms())
+    topics
+        .update(picomq_server::UpdateTopicCommand {
+            name: "/sized".to_owned(),
+            retention_bytes: Some(Some(spans[1].bytes)),
+            ..Default::default()
+        })
         .await
         .unwrap();
+    assert!(node.engine().compact().await > 0);
 
-    let row = node.views().load().state.streams()[&stream_id];
-    assert_eq!(row.state, StreamState::Opened);
-    assert_eq!(row.start_offset, spans[0].end_offset);
+    let topic = topics.get("/sized").await.unwrap().unwrap();
+    let kept = topics.watermarks(&topic, 0).await.unwrap();
+    assert_eq!(kept.log_start_offset, spans[0].end_offset);
+    assert_eq!(node.service().extents(&log).await.unwrap().len(), 1);
 
     node.close().await;
 }
@@ -2640,25 +3016,16 @@ async fn grow(
         .await
 }
 
-async fn move_log(from: &PicoNode, views: &ViewPublisher, log: &Log, to: i32) {
+async fn move_log(from: &PicoNode, log: &Log, to: i32) {
     from.transfer(log, to).await.unwrap();
-    let stream_id = from.service().stream_id(log).unwrap().unwrap();
-    wait_for_view(views, "transfer completion", |view| {
-        !view.state.pending_transfers().contains_key(&stream_id)
-            && view
-                .state
-                .streams()
-                .get(&stream_id)
-                .is_some_and(|row| row.node_id == Some(to))
-    })
-    .await;
 }
 
 #[tokio::test]
 async fn a_named_producer_retry_after_a_round_trip_transfer_is_deduplicated() {
     use picomq_server::types::Producer;
 
-    let (sink, views) = LocalSink::new();
+    let store = Arc::new(MemoryStore::new());
+    let (sink, lookup) = store.sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
@@ -2666,12 +3033,14 @@ async fn a_named_producer_retry_after_a_round_trip_transfer_is_deduplicated() {
         1,
         1,
         sink.clone(),
-        views.clone(),
+        lookup.clone(),
         object_storage.clone(),
         wal_storage.clone(),
     )
     .await;
-    let node2 = start_shared_node(2, 1, sink, views.clone(), object_storage, wal_storage).await;
+    let (sink2, lookup2) = store.sink().await;
+    let node2 =
+        start_shared_node(2, 1, Arc::new(sink2), lookup2, object_storage, wal_storage).await;
     let send = |payload: &'static [u8], seq: u64| AppendCommand {
         producer: Some(Producer::new("p", 1, seq).unwrap()),
         ..append(&[payload], "text/plain")
@@ -2689,14 +3058,14 @@ async fn a_named_producer_retry_after_a_round_trip_transfer_is_deduplicated() {
         .await
         .unwrap();
 
-    move_log(&node1, &views, &log, 2).await;
+    move_log(&node1, &log, 2).await;
     let moved = node2
         .topics()
         .append("/xfer/dedup", 0, send(b"one", 1))
         .await
         .unwrap();
     assert!(moved.applied);
-    move_log(&node2, &views, &log, 1).await;
+    move_log(&node2, &log, 1).await;
 
     let retried = node1
         .topics()
@@ -2726,7 +3095,7 @@ async fn a_named_producer_retry_after_a_round_trip_transfer_is_deduplicated() {
 #[tokio::test]
 async fn kafka_producer_state_is_replayed_after_a_restart_even_when_the_first_append_has_no_producer()
  {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
@@ -2734,7 +3103,7 @@ async fn kafka_producer_state_is_replayed_after_a_restart_even_when_the_first_ap
         1,
         1,
         sink.clone(),
-        views.clone(),
+        lookup.clone(),
         object_storage.clone(),
         wal_storage.clone(),
     )
@@ -2757,7 +3126,7 @@ async fn kafka_producer_state_is_replayed_after_a_restart_even_when_the_first_ap
         .unwrap();
     node.close().await;
 
-    let node = start_shared_node(1, 2, sink, views, object_storage, wal_storage).await;
+    let node = start_shared_node(1, 2, sink, lookup, object_storage, wal_storage).await;
     let plain = produce(
         &node.topics(),
         "/topics/replayed-late",
@@ -2781,130 +3150,134 @@ async fn kafka_producer_state_is_replayed_after_a_restart_even_when_the_first_ap
     node.close().await;
 }
 
-/// A metadata sink that refuses or holds writes under a key prefix.
-struct KvFaults {
-    inner: LocalSink,
-    refuse: std::sync::Mutex<Option<&'static str>>,
-    hold: std::sync::Mutex<Option<&'static str>>,
-    release: tokio::sync::Notify,
+struct CatalogFaults {
+    inner: DurableSink,
+    releases: std::sync::atomic::AtomicUsize,
+    fences: std::sync::atomic::AtomicUsize,
+    topics: std::sync::atomic::AtomicUsize,
+    assigns: std::sync::atomic::AtomicUsize,
 }
 
-impl KvFaults {
-    fn new() -> (Arc<Self>, Arc<ViewPublisher>) {
-        let (inner, views) = LocalSink::new();
+impl CatalogFaults {
+    async fn new() -> (Arc<Self>, Arc<Lookup>) {
+        Self::with_store(&Arc::new(MemoryStore::new())).await
+    }
+
+    async fn with_store(store: &Arc<MemoryStore>) -> (Arc<Self>, Arc<Lookup>) {
+        let (inner, lookup) = store.sink().await;
         let sink = Self {
             inner,
-            refuse: std::sync::Mutex::new(None),
-            hold: std::sync::Mutex::new(None),
-            release: tokio::sync::Notify::new(),
+            releases: std::sync::atomic::AtomicUsize::new(0),
+            fences: std::sync::atomic::AtomicUsize::new(0),
+            topics: std::sync::atomic::AtomicUsize::new(0),
+            assigns: std::sync::atomic::AtomicUsize::new(0),
         };
-        (Arc::new(sink), views)
-    }
-
-    fn refuse(&self, prefix: Option<&'static str>) {
-        *self.refuse.lock().unwrap() = prefix;
-    }
-
-    fn hold_next(&self, prefix: &'static str) {
-        *self.hold.lock().unwrap() = Some(prefix);
-    }
-}
-
-fn kv_key(command: &MetadataCommand) -> Option<&str> {
-    match command {
-        MetadataCommand::PutKv { key, .. }
-        | MetadataCommand::PutKvIfAbsent { key, .. }
-        | MetadataCommand::PutKvIfMatches { key, .. } => Some(key),
-        _ => None,
+        (Arc::new(sink), lookup)
     }
 }
 
 #[async_trait::async_trait]
-impl CommandSink for KvFaults {
+impl CommandSink for CatalogFaults {
     async fn propose(&self, command: MetadataCommand) -> Result<Proposed, MetadataError> {
-        if let Some(key) = kv_key(&command) {
-            let refused = self
-                .refuse
-                .lock()
-                .unwrap()
-                .is_some_and(|prefix| key.starts_with(prefix));
-            if refused {
-                return Err(MetadataError::Unavailable {
-                    message: "write refused".into(),
+        let refused = |left: usize| left.checked_sub(1);
+        if matches!(command, MetadataCommand::AssignShards { .. }) {
+            self.assigns.fetch_add(1, Ordering::SeqCst);
+        }
+        if let MetadataCommand::AssignShards { assignments, .. } = &command
+            && let Some(freed) = assignments.iter().find(|shard| shard.node_id.is_none())
+        {
+            let (shard_id, expected_epoch) = (freed.shard_id, freed.expected_epoch);
+            let count = |left: &std::sync::atomic::AtomicUsize| {
+                left.try_update(Ordering::SeqCst, Ordering::SeqCst, refused)
+                    .is_ok()
+            };
+            if count(&self.releases) {
+                return Err(MetadataError::Unexpected {
+                    message: "release refused".into(),
                 });
             }
-            let held = {
-                let mut hold = self.hold.lock().unwrap();
-                match *hold {
-                    Some(prefix) if key.starts_with(prefix) => hold.take().is_some(),
-                    _ => false,
-                }
-            };
-            if held {
-                self.release.notified().await;
+            if count(&self.fences) {
+                return Err(MetadataError::ShardFenced {
+                    shard_id,
+                    epoch: expected_epoch,
+                    message: "fenced".into(),
+                });
             }
         }
+        let topic = matches!(
+            command,
+            MetadataCommand::PutCatalog {
+                row: CatalogRow::Topic(_),
+                ..
+            } | MetadataCommand::DeleteCatalog {
+                key: CatalogKey::Topic(_),
+                ..
+            }
+        );
+        if topic
+            && self
+                .topics
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, refused)
+                .is_ok()
+        {
+            return Err(MetadataError::Unavailable {
+                message: "topic write refused".into(),
+            });
+        }
         self.inner.propose(command).await
-    }
-
-    async fn sync(&self) -> Result<(), MetadataError> {
-        self.inner.sync().await
     }
 }
 
 #[tokio::test]
-async fn http_producers_are_acknowledged_while_checkpoints_cannot_be_written() {
+async fn producer_state_outlives_appends_by_a_node_that_never_read_it() {
+    use picomq_server::producers::CHECKPOINT_INTERVAL;
     use picomq_server::types::Producer;
 
-    let (sink, views) = KvFaults::new();
-    let node = start_node(1, sink.clone() as Arc<dyn CommandSink>, views).await;
-    let topics = node.topics();
-    topics
-        .create(create("/unsaved", "text/plain"))
-        .await
-        .unwrap();
-    let send = |payloads: Vec<&'static [u8]>, seq: u64| AppendCommand {
+    let (node1, node2) = shared_pair().await;
+    let send = |seq: u64| AppendCommand {
         producer: Some(Producer::new("p", 0, seq).unwrap()),
-        ..append(&payloads, "text/plain")
+        ..append(&[b"x"], "text/plain")
     };
-    topics
-        .append("/unsaved", 0, send(vec![b"zero"], 0))
+    node1
+        .topics()
+        .create(create_on("/carried", 1))
         .await
         .unwrap();
+    let log = log_of(&node1.topics(), "/carried").await;
+    node1.topics().append("/carried", 0, send(0)).await.unwrap();
 
-    sink.refuse(Some("producers/"));
-    let many: Vec<&'static [u8]> =
-        vec![b"x"; picomq_server::producers::CHECKPOINT_INTERVAL as usize];
-    let crossed = topics
-        .append("/unsaved", 0, send(many.clone(), 1))
+    move_log(&node1, &log, 2).await;
+    let many: Vec<&[u8]> = vec![b"y"; CHECKPOINT_INTERVAL as usize];
+    let plain = node2
+        .topics()
+        .append("/carried", 0, append(&many, "text/plain"))
         .await
         .unwrap();
-    assert!(
-        crossed.applied,
-        "a refused checkpoint never fails an append"
-    );
-    let retried = topics.append("/unsaved", 0, send(many, 1)).await.unwrap();
-    assert!(!retried.applied);
-    assert!(
-        topics
-            .append("/unsaved", 0, send(vec![b"two"], 2))
-            .await
-            .unwrap()
-            .applied
-    );
     assert_eq!(
-        values(&topics, "/unsaved").await.len() as u64,
-        2 + picomq_server::producers::CHECKPOINT_INTERVAL
+        plain.next_offset.record_offset(),
+        CHECKPOINT_INTERVAL + 1,
+        "control records take no offsets"
+    );
+    move_log(&node2, &log, 1).await;
+
+    let retried = node1.topics().append("/carried", 0, send(0)).await.unwrap();
+    assert!(!retried.applied);
+    let next = node1.topics().append("/carried", 0, send(1)).await.unwrap();
+    assert!(next.applied);
+    assert_eq!(
+        values(&node1.topics(), "/carried").await.len() as u64,
+        CHECKPOINT_INTERVAL + 2
     );
 
-    node.close().await;
+    node1.close().await;
+    node2.close().await;
 }
 
 #[tokio::test]
 async fn http_producer_state_is_rebuilt_from_the_log_after_a_restart() {
     use picomq_server::types::Producer;
 
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
@@ -2912,7 +3285,7 @@ async fn http_producer_state_is_rebuilt_from_the_log_after_a_restart() {
         1,
         1,
         sink.clone(),
-        views.clone(),
+        lookup.clone(),
         object_storage.clone(),
         wal_storage.clone(),
     )
@@ -2935,7 +3308,7 @@ async fn http_producer_state_is_rebuilt_from_the_log_after_a_restart() {
     }
     node.close().await;
 
-    let node = start_shared_node(1, 2, sink, views, object_storage, wal_storage).await;
+    let node = start_shared_node(1, 2, sink, lookup, object_storage, wal_storage).await;
     let retried = node
         .topics()
         .append("/rebuilt", 0, send(b"two", 2))
@@ -2968,41 +3341,51 @@ async fn http_producer_state_is_rebuilt_from_the_log_after_a_restart() {
 }
 
 #[tokio::test]
-async fn a_new_session_is_refused_while_its_row_cannot_be_written() {
+async fn an_http_producer_is_restored_from_any_of_its_appends_still_in_the_log() {
     use picomq_server::types::Producer;
 
-    let (sink, views) = KvFaults::new();
-    let node = start_node(1, sink.clone() as Arc<dyn CommandSink>, views).await;
-    let topics = node.topics();
-    topics
-        .create(create("/sessions", "text/plain"))
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let sink: Arc<dyn CommandSink> = Arc::new(sink);
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
+    let node = start_shared_node(
+        1,
+        1,
+        sink.clone(),
+        lookup.clone(),
+        object_storage.clone(),
+        wal_storage.clone(),
+    )
+    .await;
+    let send = |payload: &'static [u8], seq: u64| AppendCommand {
+        producer: Some(Producer::new("p", 2, seq).unwrap()),
+        ..append(&[payload], "text/plain")
+    };
+
+    node.topics()
+        .create(create("/trimmed", "text/plain"))
         .await
         .unwrap();
-    let send = |id: &'static str, seq: u64| AppendCommand {
-        producer: Some(Producer::new(id, 0, seq).unwrap()),
-        ..append(&[b"x"], "text/plain")
-    };
-    topics.append("/sessions", 0, send("p", 0)).await.unwrap();
-
-    sink.refuse(Some("producer/"));
-    assert!(
-        topics
-            .append("/sessions", 0, send("p", 1))
+    let payloads: [&'static [u8]; 3] = [b"zero", b"one", b"two"];
+    for (seq, payload) in payloads.into_iter().enumerate() {
+        node.topics()
+            .append("/trimmed", 0, send(payload, seq as u64))
             .await
-            .unwrap()
-            .applied
-    );
-    let refused = topics
-        .append("/sessions", 0, send("q", 0))
-        .await
-        .unwrap_err();
-    assert_eq!(refused.kind, ErrorKind::Unavailable);
-    assert_eq!(values(&topics, "/sessions").await.len(), 2);
+            .unwrap();
+    }
+    assert_eq!(node.topics().trim("/trimmed", 0, 2).await.unwrap(), 2);
+    node.close().await;
 
-    sink.refuse(None);
+    let node = start_shared_node(1, 2, sink, lookup, object_storage, wal_storage).await;
+    let retried = node
+        .topics()
+        .append("/trimmed", 0, send(b"two", 2))
+        .await
+        .unwrap();
+    assert!(!retried.applied);
     assert!(
-        topics
-            .append("/sessions", 0, send("q", 0))
+        node.topics()
+            .append("/trimmed", 0, send(b"three", 3))
             .await
             .unwrap()
             .applied
@@ -3012,46 +3395,240 @@ async fn a_new_session_is_refused_while_its_row_cannot_be_written() {
 }
 
 #[tokio::test]
-async fn a_former_owners_late_stream_seq_is_rejected() {
-    let (sink, views) = KvFaults::new();
-    let shared: Arc<dyn CommandSink> = sink.clone();
+async fn http_producer_state_outlives_a_trim_of_all_its_records_and_a_restart() {
+    use picomq_server::types::Producer;
+
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
-    let node1 = start_shared_node(
+    let node = start_shared_node(
         1,
         1,
-        shared.clone(),
-        views.clone(),
+        sink.clone(),
+        lookup.clone(),
         object_storage.clone(),
         wal_storage.clone(),
     )
     .await;
-    let node2 = start_shared_node(2, 1, shared, views.clone(), object_storage, wal_storage).await;
+    let send = |payload: &'static [u8], seq: u64, stream_seq: &str| AppendCommand {
+        producer: Some(Producer::new("p", 2, seq).unwrap()),
+        stream_seq: Some(stream_seq.to_owned()),
+        ..append(&[payload], "text/plain")
+    };
+
+    node.topics()
+        .create(create("/emptied", "text/plain"))
+        .await
+        .unwrap();
+    node.topics()
+        .append("/emptied", 0, send(b"zero", 0, "a"))
+        .await
+        .unwrap();
+    node.topics()
+        .append("/emptied", 0, send(b"one", 1, "b"))
+        .await
+        .unwrap();
+    assert_eq!(node.topics().trim("/emptied", 0, 2).await.unwrap(), 2);
+    node.close().await;
+
+    let node = start_shared_node(1, 2, sink, lookup, object_storage, wal_storage).await;
+    let retried = node
+        .topics()
+        .append("/emptied", 0, send(b"one", 1, "b"))
+        .await
+        .unwrap();
+    assert!(!retried.applied);
+    let regressed = node
+        .topics()
+        .append("/emptied", 0, send(b"two", 2, "a"))
+        .await
+        .unwrap_err();
+    assert_eq!(regressed.kind, ErrorKind::Conflict);
+    assert!(
+        node.topics()
+            .append("/emptied", 0, send(b"two", 2, "c"))
+            .await
+            .unwrap()
+            .applied
+    );
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn kafka_producer_state_outlives_a_trim_of_all_its_records_and_a_restart() {
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let sink: Arc<dyn CommandSink> = Arc::new(sink);
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
+    let node = start_shared_node(
+        1,
+        1,
+        sink.clone(),
+        lookup.clone(),
+        object_storage.clone(),
+        wal_storage.clone(),
+    )
+    .await;
+    let batch = |seq: i32, count: usize| {
+        let values: Vec<Vec<u8>> = (0..count).map(|i| vec![i as u8]).collect();
+        let values: Vec<&[u8]> = values.iter().map(Vec::as_slice).collect();
+        kafka_batch(Some((42, 0, seq)), &values)
+    };
+
+    node.topics()
+        .create(create("/topics/emptied", "application/octet-stream"))
+        .await
+        .unwrap();
+    produce(&node.topics(), "/topics/emptied", batch(0, 3))
+        .await
+        .unwrap();
+    produce(&node.topics(), "/topics/emptied", batch(3, 2))
+        .await
+        .unwrap();
+    assert_eq!(
+        node.topics().trim("/topics/emptied", 0, 5).await.unwrap(),
+        5
+    );
+    node.close().await;
+
+    let node = start_shared_node(1, 2, sink, lookup, object_storage, wal_storage).await;
+    let retry = produce(&node.topics(), "/topics/emptied", batch(3, 2))
+        .await
+        .unwrap();
+    assert!(retry.duplicate);
+    assert_eq!(retry.base_offset, 3);
+    let next = produce(&node.topics(), "/topics/emptied", batch(5, 1))
+        .await
+        .unwrap();
+    assert!(!next.duplicate);
+    assert_eq!(next.base_offset, 5);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn an_http_producer_keeps_its_sequence_when_retention_passes_its_producers_row() {
+    use picomq_server::types::Producer;
+
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let sink: Arc<dyn CommandSink> = Arc::new(sink);
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
+    let start = |epoch: u64| {
+        start_shared_node(
+            1,
+            epoch,
+            sink.clone(),
+            lookup.clone(),
+            object_storage.clone(),
+            wal_storage.clone(),
+        )
+    };
+    let send = |seq: u64| AppendCommand {
+        producer: Some(Producer::new("p", 1, seq).unwrap()),
+        ..append(&[b"x"], "text/plain")
+    };
+
+    let node = start(1).await;
+    node.topics()
+        .create(create("/passed", "text/plain"))
+        .await
+        .unwrap();
+    for seq in 0..3 {
+        node.topics().append("/passed", 0, send(seq)).await.unwrap();
+    }
+    assert_eq!(node.topics().trim("/passed", 0, 3).await.unwrap(), 3);
+    for seq in 3..5 {
+        node.topics().append("/passed", 0, send(seq)).await.unwrap();
+    }
+    node.close().await;
+
+    let node = start(2).await;
+    node.topics().append("/passed", 0, send(5)).await.unwrap();
+    node.close().await;
+
+    let node = start(3).await;
+    let log = log_of(&node.topics(), "/passed").await;
+    let spans = node.service().extents(&log).await.unwrap();
+    assert_eq!(spans.len(), 2);
+    node.topics()
+        .update(picomq_server::UpdateTopicCommand {
+            name: "/passed".to_owned(),
+            retention_bytes: Some(Some(spans[1].bytes)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(node.engine().compact().await > 0);
+    let topic = node.topics().get("/passed").await.unwrap().unwrap();
+    let kept = node.topics().watermarks(&topic, 0).await.unwrap();
+    assert_eq!(kept.log_start_offset, 5, "past the row's end at 3");
+
+    let next = node.topics().append("/passed", 0, send(6)).await.unwrap();
+    assert!(next.applied);
+    let retried = node.topics().append("/passed", 0, send(6)).await.unwrap();
+    assert!(!retried.applied);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_log_keeps_a_producer_row_only_once_a_trim_needs_it_and_until_its_topic_goes() {
+    use picomq_server::types::Producer;
+
+    let node = local_node().await;
+    let topics = node.topics();
+    let send = |seq: u64| AppendCommand {
+        producer: Some(Producer::new("p", 1, seq).unwrap()),
+        ..append(&[b"x"], "text/plain")
+    };
+    let row = |stream_id: u64| {
+        let lookup = node.lookup().clone();
+        async move { lookup.producers(stream_id).await.unwrap() }
+    };
+
+    topics.create(create("/plain", "text/plain")).await.unwrap();
+    topics
+        .append("/plain", 0, append(&[b"x"], "text/plain"))
+        .await
+        .unwrap();
+    topics.trim("/plain", 0, 1).await.unwrap();
+    let plain = node.lookup().topic("plain").await.unwrap().unwrap();
+    assert_eq!(row(plain.stream(0).unwrap()).await, None, "no producers");
+
+    topics.create(create("/kept", "text/plain")).await.unwrap();
+    topics.append("/kept", 0, send(0)).await.unwrap();
+    let kept = node.lookup().topic("kept").await.unwrap().unwrap();
+    let stream_id = kept.stream(0).unwrap();
+    assert_eq!(row(stream_id).await, None, "nothing trimmed yet");
+
+    topics.trim("/kept", 0, 1).await.unwrap();
+    assert_eq!(row(stream_id).await.map(|row| row.end), Some(1));
+
+    assert!(topics.delete("/kept").await.unwrap());
+    assert_eq!(row(stream_id).await, None, "gone with its topic");
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_stream_seq_is_kept_when_the_log_moves() {
+    let (node1, node2) = shared_pair().await;
     let send = |payload: &'static [u8], seq: &str| AppendCommand {
         stream_seq: Some(seq.to_owned()),
         ..append(&[payload], "text/plain")
     };
 
-    node1
-        .topics()
-        .create(create("/taken", "text/plain"))
-        .await
-        .unwrap();
+    node1.topics().create(create_on("/taken", 1)).await.unwrap();
     let log = log_of(&node1.topics(), "/taken").await;
     node1
         .topics()
         .append("/taken", 0, send(b"a", "a"))
         .await
         .unwrap();
-
-    sink.hold_next("stream_seq/");
-    let stalled = tokio::spawn({
-        let topics = node1.topics();
-        async move { topics.append("/taken", 0, send(b"b", "b")).await }
-    });
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let stream_id = node1.service().stream_id(&log).unwrap().unwrap();
-    node1.service().streams().release(stream_id).await.unwrap();
+    move_log(&node1, &log, 2).await;
 
     let taken = node2
         .topics()
@@ -3059,10 +3636,6 @@ async fn a_former_owners_late_stream_seq_is_rejected() {
         .await
         .unwrap();
     assert!(taken.applied);
-    sink.release.notify_one();
-    let late = stalled.await.unwrap().unwrap_err();
-    assert_eq!(late.kind, ErrorKind::Transferring);
-
     let regressed = node2
         .topics()
         .append("/taken", 0, send(b"b", "b"))
@@ -3073,4 +3646,705 @@ async fn a_former_owners_late_stream_seq_is_rejected() {
 
     node1.close().await;
     node2.close().await;
+}
+
+async fn shared_pair() -> (PicoNode, PicoNode) {
+    let store = Arc::new(MemoryStore::new());
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
+    let (sink1, lookup1) = store.sink().await;
+    let node1 = start_shared_node(
+        1,
+        1,
+        Arc::new(sink1),
+        lookup1,
+        object_storage.clone(),
+        wal_storage.clone(),
+    )
+    .await;
+    let (sink2, lookup2) = store.sink().await;
+    let node2 =
+        start_shared_node(2, 1, Arc::new(sink2), lookup2, object_storage, wal_storage).await;
+    (node1, node2)
+}
+
+struct AtFence {
+    inner: Arc<dyn CommandSink>,
+    lookup: Arc<Lookup>,
+    shard: std::sync::Mutex<Option<u64>>,
+    owner: std::sync::Mutex<Option<Option<i32>>>,
+}
+
+#[async_trait::async_trait]
+impl CommandSink for AtFence {
+    async fn propose(&self, command: MetadataCommand) -> Result<Proposed, MetadataError> {
+        let shard = *self.shard.lock().unwrap();
+        if let (MetadataCommand::FenceNode { .. }, Some(shard_id)) = (&command, shard) {
+            let owner = Shards::owner(&self.lookup.local(), shard_id);
+            *self.owner.lock().unwrap() = Some(owner);
+        }
+        self.inner.propose(command).await
+    }
+}
+
+#[tokio::test]
+async fn a_node_that_leaves_is_given_none_of_the_shards_it_frees() {
+    let store = Arc::new(MemoryStore::new());
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
+    let (sink1, lookup1) = store.sink().await;
+    let node1 = start_shared_node(
+        1,
+        1,
+        Arc::new(sink1),
+        lookup1,
+        object_storage.clone(),
+        wal_storage.clone(),
+    )
+    .await;
+    let (sink2, lookup2) = store.sink().await;
+    let leaving = Arc::new(AtFence {
+        inner: Arc::new(sink2),
+        lookup: lookup2.clone(),
+        shard: std::sync::Mutex::new(None),
+        owner: std::sync::Mutex::new(None),
+    });
+    let node2 =
+        start_shared_node(2, 1, leaving.clone(), lookup2, object_storage, wal_storage).await;
+
+    node2.topics().create(create_on("/left", 2)).await.unwrap();
+    node2
+        .topics()
+        .append("/left", 0, append(&[b"x"], "text/plain"))
+        .await
+        .unwrap();
+    let log = log_of(&node2.topics(), "/left").await;
+    *leaving.shard.lock().unwrap() = Some(shard_of(&node2, &log).await);
+
+    node2.close().await;
+
+    assert_eq!(
+        *leaving.owner.lock().unwrap(),
+        Some(Some(1)),
+        "the freed shard is the other node's before this one is fenced"
+    );
+    synced(&node2, &node1).await;
+    assert_eq!(values(&node1.topics(), "/left").await, ["x"]);
+
+    node1.close().await;
+}
+
+#[tokio::test]
+async fn a_node_that_leaves_frees_the_shards_it_was_given_and_never_served() {
+    let (node1, node2) = shared_pair().await;
+    node1.topics().create(create_on("/given", 1)).await.unwrap();
+    node1
+        .topics()
+        .append("/given", 0, append(&[b"x"], "text/plain"))
+        .await
+        .unwrap();
+    let log = log_of(&node1.topics(), "/given").await;
+    let shard_id = shard_of(&node1, &log).await;
+    move_log(&node1, &log, 2).await;
+    synced(&node1, &node2).await;
+
+    node2.close().await;
+
+    synced(&node2, &node1).await;
+    assert_eq!(
+        node1.lookup().local().shard(shard_id).node_id,
+        None,
+        "nothing is left in the name of the node that left"
+    );
+    assert_eq!(values(&node1.topics(), "/given").await, ["x"]);
+
+    node1.close().await;
+}
+
+async fn synced(from: &PicoNode, to: &PicoNode) {
+    to.lookup().wait(from.lookup().local().version()).await;
+}
+
+async fn fence(leader: &PicoNode, dead: &PicoNode) {
+    let node_id = dead.node_id();
+    synced(dead, leader).await;
+    let heartbeats = leader.lookup().local().nodes()[&node_id].heartbeats;
+    leader
+        .metadata()
+        .fence_node(node_id, dead.metadata().node_epoch(), heartbeats)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_dead_nodes_records_are_served_by_a_survivor() {
+    let (node1, node2) = shared_pair().await;
+    node2
+        .topics()
+        .create(create_on("/orphan", 2))
+        .await
+        .unwrap();
+    node2
+        .topics()
+        .append("/orphan", 0, append(&[b"a", b"b"], "text/plain"))
+        .await
+        .unwrap();
+    let log = log_of(&node2.topics(), "/orphan").await;
+
+    fence(&node1, &node2).await;
+    assert_eq!(owner_node(&node1, &log).await, None);
+    let waiting = node1
+        .topics()
+        .append("/orphan", 0, append(&[b"early"], "text/plain"))
+        .await
+        .unwrap_err();
+    assert_eq!(waiting.kind, ErrorKind::Transferring);
+
+    let (_lease, leadership) = tokio::sync::watch::channel(true);
+    let failover = node1.spawn_failover(leadership, Duration::from_millis(20));
+    wait_until("the shard to be recovered", async || {
+        owner_node(&node1, &log).await == Some(1)
+    })
+    .await;
+
+    assert_eq!(values(&node1.topics(), "/orphan").await, ["a", "b"]);
+    node1
+        .topics()
+        .append("/orphan", 0, append(&[b"c"], "text/plain"))
+        .await
+        .unwrap();
+    assert_eq!(values(&node1.topics(), "/orphan").await, ["a", "b", "c"]);
+    let zombie = node2
+        .topics()
+        .append("/orphan", 0, append(&[b"late"], "text/plain"))
+        .await;
+    assert!(zombie.is_err());
+    assert_eq!(values(&node1.topics(), "/orphan").await, ["a", "b", "c"]);
+
+    failover.stop(Duration::from_secs(5)).await;
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn a_fenced_node_that_no_shard_names_is_removed() {
+    let (node1, node2) = shared_pair().await;
+    fence(&node1, &node2).await;
+    assert!(node1.lookup().local().nodes()[&2].fenced());
+
+    let (_lease, leadership) = tokio::sync::watch::channel(true);
+    let failover = node1.spawn_failover(leadership, Duration::from_millis(20));
+    wait_until("the fenced node's row to be removed", async || {
+        !node1.lookup().local().nodes().contains_key(&2)
+    })
+    .await;
+
+    failover.stop(Duration::from_secs(5)).await;
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn a_recovery_that_stopped_halfway_is_finished() {
+    let (node1, node2) = shared_pair().await;
+    node2.topics().create(create_on("/half", 2)).await.unwrap();
+    node2
+        .topics()
+        .append("/half", 0, append(&[b"a", b"b"], "text/plain"))
+        .await
+        .unwrap();
+    let log = log_of(&node2.topics(), "/half").await;
+    fence(&node1, &node2).await;
+
+    let shard = shard_of(&node1, &log).await;
+    let row = node1.lookup().local().shard(shard);
+    let raised = node1
+        .metadata()
+        .assign_shard(shard, Some(2), row.epoch)
+        .await
+        .unwrap();
+    assert_eq!(node1.lookup().local().shard(shard).node_id, Some(2));
+    assert_eq!(owner_node(&node1, &log).await, None);
+
+    let (_lease, leadership) = tokio::sync::watch::channel(true);
+    let failover = node1.spawn_failover(leadership, Duration::from_millis(20));
+    wait_until("the shard to be recovered", async || {
+        owner_node(&node1, &log).await == Some(1)
+    })
+    .await;
+
+    assert_eq!(values(&node1.topics(), "/half").await, ["a", "b"]);
+    assert!(node1.lookup().local().shard(shard).epoch > raised);
+
+    failover.stop(Duration::from_secs(5)).await;
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn a_node_that_joins_is_handed_its_share_of_the_shards() {
+    let store = Arc::new(MemoryStore::new());
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
+    let (sink1, lookup1) = store.sink().await;
+    let node1 = start_shared_node(
+        1,
+        1,
+        Arc::new(sink1),
+        lookup1,
+        object_storage.clone(),
+        wal_storage.clone(),
+    )
+    .await;
+    let names = ["/share/a", "/share/b", "/share/c", "/share/d"];
+    for name in names {
+        node1
+            .topics()
+            .create(create(name, "text/plain"))
+            .await
+            .unwrap();
+        node1
+            .topics()
+            .append(name, 0, append(&[name.as_bytes()], "text/plain"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(node1.shards_served(), 4);
+
+    let (sink2, lookup2) = store.sink().await;
+    let node2 =
+        start_shared_node(2, 1, Arc::new(sink2), lookup2, object_storage, wal_storage).await;
+    let balancing = [
+        node1.spawn_balance(Duration::from_millis(10)),
+        node2.spawn_balance(Duration::from_millis(10)),
+    ];
+    let held_by = |node_id: i32| {
+        let local = node1.lookup().local();
+        let held = local
+            .shards()
+            .values()
+            .filter(|row| row.node_id == Some(node_id));
+        held.count()
+    };
+    wait_until("node 2 to hold half the shards", async || held_by(2) == 2).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!((held_by(1), held_by(2)), (2, 2));
+
+    synced(&node1, &node2).await;
+    for name in names {
+        let log = log_of(&node1.topics(), name).await;
+        let node = match owner_node(&node1, &log).await {
+            Some(1) => &node1,
+            _ => &node2,
+        };
+        assert_eq!(values(&node.topics(), name).await, [name.as_bytes()]);
+    }
+
+    for task in balancing {
+        task.stop(Duration::from_secs(5)).await;
+    }
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn topics_are_ranked_by_what_the_nodes_hold_of_them() {
+    let node = uploading_node().await;
+    let topics = node.topics();
+    let overview = node.overview();
+    for name in ["/big", "/small"] {
+        topics.create(create(name, "text/plain")).await.unwrap();
+    }
+    append_object(&node, "/big", &[7u8; 4096], 1).await;
+    append_object(&node, "/small", b"x", 1).await;
+    let id = async |name: &str| topics.get(name).await.unwrap().unwrap().id;
+    let (big, small) = (id("/big").await, id("/small").await);
+
+    let held = overview.usage_at(1_000).await.unwrap();
+    assert!(held.topics[&big].bytes > held.topics[&small].bytes);
+    assert_eq!(
+        (held.topics[&big].records, held.topics[&small].records),
+        (1, 1)
+    );
+    assert!(overview.cached_at(1_000).await.is_none());
+
+    let first = overview
+        .rank_at(std::slice::from_ref(&held), 1_000)
+        .await
+        .unwrap();
+    let by_size: Vec<TopicId> = first.by_size.iter().map(|(topic, _)| topic.id).collect();
+    assert_eq!(by_size, [big, small]);
+    assert!(first.by_write_rate.is_empty());
+    assert!(overview.cached_at(2_000).await.is_some());
+    assert!(overview.cached_at(61_000).await.is_none());
+
+    append_object(&node, "/small", b"y", 2).await;
+    assert_eq!(overview.usage_at(2_000).await.unwrap(), held);
+    let later = overview.usage_at(61_000).await.unwrap();
+    let second = overview.rank_at(&[later], 61_000).await.unwrap();
+    let rates: Vec<(TopicId, f64)> = second
+        .by_write_rate
+        .iter()
+        .map(|(topic, rate)| (topic.id, *rate))
+        .collect();
+    assert_eq!(rates, [(small, 1.0 / 60.0)]);
+    assert_eq!(second.write_rate_since_ms, Some(1_000));
+
+    assert!(topics.delete("/big").await.unwrap());
+    let third = overview.rank_at(&[held], 121_000).await.unwrap();
+    let by_size: Vec<TopicId> = third.by_size.iter().map(|(topic, _)| topic.id).collect();
+    assert_eq!(by_size, [small]);
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_node_back_before_its_recovery_finished_serves_its_own_records() {
+    let store = Arc::new(MemoryStore::new());
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
+    let started = async |node_id: i32, node_epoch: u64| {
+        let (sink, lookup) = store.sink().await;
+        start_shared_node(
+            node_id,
+            node_epoch,
+            Arc::new(sink),
+            lookup,
+            object_storage.clone(),
+            wal_storage.clone(),
+        )
+        .await
+    };
+    let node1 = started(1, 1).await;
+    let node2 = started(2, 1).await;
+    node2.topics().create(create_on("/back", 2)).await.unwrap();
+    node2
+        .topics()
+        .append("/back", 0, append(&[b"a", b"b"], "text/plain"))
+        .await
+        .unwrap();
+    let log = log_of(&node2.topics(), "/back").await;
+
+    fence(&node1, &node2).await;
+    let shard = shard_of(&node1, &log).await;
+    let row = node1.lookup().local().shard(shard);
+    let raised = node1
+        .metadata()
+        .assign_shard(shard, Some(2), row.epoch)
+        .await
+        .unwrap();
+
+    let returned = started(2, 2).await;
+    let held = returned.lookup().local().shard(shard);
+    assert_eq!(held.node_id, Some(2));
+    assert!(held.epoch > raised);
+    assert_eq!(returned.service().shards().epoch(shard), Some(held.epoch));
+    assert_eq!(values(&returned.topics(), "/back").await, ["a", "b"]);
+    returned
+        .topics()
+        .append("/back", 0, append(&[b"c"], "text/plain"))
+        .await
+        .unwrap();
+    assert_eq!(values(&returned.topics(), "/back").await, ["a", "b", "c"]);
+
+    let late = node1.metadata().assign_shard(shard, None, raised).await;
+    assert!(
+        late.is_err(),
+        "a recovery cannot free a shard its node took back"
+    );
+
+    node1.close().await;
+    returned.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn a_log_on_a_fenced_nodes_shard_is_unavailable_until_it_is_recovered() {
+    let (node1, node2) = shared_pair().await;
+    node2
+        .topics()
+        .create(create_on("/waiting", 2))
+        .await
+        .unwrap();
+    let log = log_of(&node2.topics(), "/waiting").await;
+
+    fence(&node1, &node2).await;
+    let owner = node1.ownership().owner_of(&log).await.unwrap();
+    assert_eq!(owner.location, Location::Unavailable);
+    assert!(!owner.local());
+    assert_eq!(owner.node_id(), None);
+
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn a_read_after_a_trim_gives_nothing_below_the_new_start() {
+    let node = local_node().await;
+    let topics = node.topics();
+    topics.create(create("/cut", "text/plain")).await.unwrap();
+    for value in [b"a", b"b", b"c"] {
+        topics
+            .append("/cut", 0, append(&[value], "text/plain"))
+            .await
+            .unwrap();
+    }
+    assert_eq!(values(&topics, "/cut").await, ["a", "b", "c"]);
+
+    let topic = topics.get("/cut").await.unwrap().unwrap();
+    assert_eq!(topics.delete_records(&topic, 0, 2).await.unwrap(), 2);
+    let below = topics
+        .read("/cut", 0, OffsetToken::beginning(), 1 << 20, 0)
+        .await;
+    assert!(below.is_err());
+    let read = topics
+        .read("/cut", 0, OffsetToken::of_record_offset(2), 1 << 20, 0)
+        .await
+        .unwrap();
+    assert_eq!(read.records.len(), 1);
+    assert_eq!(read.records[0].record.value.as_deref(), Some(&b"c"[..]));
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_log_is_sized_on_a_shard_its_node_owns_but_does_not_serve_yet() {
+    let node = uploading_node().await;
+    let topics = node.topics();
+    topics.create(create("/sized", "text/plain")).await.unwrap();
+    append_object(&node, "/sized", b"one", 1).await;
+    let log = log_of(&topics, "/sized").await;
+    let shards = node.service().shards().clone();
+    let shard = shard_of(&node, &log).await;
+
+    shards.release(shard).await.unwrap();
+    assert_eq!(shards.epoch(shard), None);
+    assert!(shards.owned().contains(&shard));
+
+    let stored = node.service().stored_bytes(&[log]).await.unwrap();
+    assert!(stored[0].is_some_and(|bytes| bytes > 0));
+    assert_eq!(shards.epoch(shard), None, "sizing a shard does not take it");
+
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_log_dropped_from_memory_is_read_again_from_the_log() {
+    use picomq_server::types::Producer;
+
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let config = NodeConfig {
+        node_id: Some(1),
+        node_epoch: 1,
+        log_memory_bytes: 0,
+        ..Default::default()
+    };
+    let wal = ObjectWal::new(
+        &config.cluster_id,
+        &config.engine.wal_config,
+        Arc::new(MemoryObjectStorage::new(1)),
+    );
+    let node = PicoNode::start(
+        config,
+        Arc::new(sink),
+        lookup,
+        Arc::new(MemoryObjectStorage::new(0)),
+        Arc::new(wal),
+    )
+    .await
+    .unwrap();
+    let topics = node.topics();
+    let send = |payload: &'static [u8], seq: u64| AppendCommand {
+        producer: Some(Producer::new("p", 0, seq).unwrap()),
+        stream_seq: Some(format!("s{seq}")),
+        ..append(&[payload], "text/plain")
+    };
+    topics
+        .create(create("/dropped", "text/plain"))
+        .await
+        .unwrap();
+    topics.create(create("/other", "text/plain")).await.unwrap();
+
+    topics.append("/dropped", 0, send(b"a", 0)).await.unwrap();
+    topics
+        .append("/other", 0, append(&[b"x"], "text/plain"))
+        .await
+        .unwrap();
+
+    let retried = topics.append("/dropped", 0, send(b"a", 0)).await.unwrap();
+    assert!(!retried.applied);
+    topics
+        .append("/other", 0, append(&[b"y"], "text/plain"))
+        .await
+        .unwrap();
+    let regressed = AppendCommand {
+        stream_seq: Some("s0".into()),
+        ..append(&[b"late"], "text/plain")
+    };
+    let conflict = topics.append("/dropped", 0, regressed).await.unwrap_err();
+    assert_eq!(conflict.kind, ErrorKind::Conflict);
+    let next = topics.append("/dropped", 0, send(b"b", 1)).await.unwrap();
+    assert!(next.applied);
+
+    assert_eq!(values(&topics, "/dropped").await, ["a", "b"]);
+    assert_eq!(values(&topics, "/other").await, ["x", "y"]);
+    node.close().await;
+}
+
+async fn three_served_shards(node: &PicoNode) -> Vec<u64> {
+    let topics = node.topics();
+    let mut shards = Vec::new();
+    for name in ["/one", "/two", "/three"] {
+        topics.create(create(name, "text/plain")).await.unwrap();
+        topics
+            .append(name, 0, append(&[b"x"], "text/plain"))
+            .await
+            .unwrap();
+        shards.push(shard_of(node, &log_of(&topics, name).await).await);
+    }
+    shards.sort_unstable();
+    shards.dedup();
+    assert_eq!(shards.len(), 3);
+    shards
+}
+
+#[tokio::test]
+async fn a_clean_stop_frees_every_shard_in_one_commit() {
+    let (sink, lookup) = CatalogFaults::new().await;
+    let node = start_node(1, sink.clone(), lookup).await;
+    let shards = three_served_shards(&node).await;
+    let before = sink.assigns.load(Ordering::SeqCst);
+
+    node.service().shards().release_all().await;
+
+    assert_eq!(sink.assigns.load(Ordering::SeqCst), before + 1);
+    for shard in shards {
+        assert_eq!(node.lookup().local().shard(shard).node_id, None);
+    }
+    node.close().await;
+}
+
+#[tokio::test]
+async fn a_restart_takes_its_shards_back_in_one_commit() {
+    let store = Arc::new(MemoryStore::new());
+    let (sink, lookup) = CatalogFaults::with_store(&store).await;
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
+    let crashed = start_shared_node(
+        1,
+        1,
+        sink.clone(),
+        lookup.clone(),
+        object_storage.clone(),
+        wal_storage.clone(),
+    )
+    .await;
+    let shards = three_served_shards(&crashed).await;
+    let epochs: Vec<u64> = shards
+        .iter()
+        .map(|shard| lookup.local().shard(*shard).epoch)
+        .collect();
+    let before = sink.assigns.load(Ordering::SeqCst);
+
+    let node = start_shared_node(1, 2, sink.clone(), lookup, object_storage, wal_storage).await;
+
+    assert_eq!(sink.assigns.load(Ordering::SeqCst), before + 1);
+    for (shard, epoch) in shards.iter().zip(epochs) {
+        let row = node.lookup().local().shard(*shard);
+        assert_eq!((row.node_id, row.epoch), (Some(1), epoch + 1));
+    }
+    for name in ["/one", "/two", "/three"] {
+        assert_eq!(values(&node.topics(), name).await, ["x"]);
+    }
+    node.close().await;
+}
+
+async fn start_on_path(
+    node_epoch: u64,
+    write_path: WritePathMode,
+    sink: Arc<dyn CommandSink>,
+    lookup: Arc<Lookup>,
+    object_storage: Arc<dyn ObjectStorageTrait>,
+    wal_storage: Arc<dyn ObjectStorageTrait>,
+) -> PicoNode {
+    let config = NodeConfig {
+        node_id: Some(1),
+        node_epoch,
+        write_path,
+        engine: s3stream::Config {
+            flush_interval_ms: 20,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let wal = ObjectWal::new(&config.cluster_id, &config.engine.wal_config, wal_storage);
+    PicoNode::start(config, sink, lookup, object_storage, Arc::new(wal))
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn records_written_directly_outlive_a_crash_with_no_wal_to_replay() {
+    use picomq_server::types::Producer;
+
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let sink: Arc<dyn CommandSink> = Arc::new(sink);
+    let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
+    let crashed = start_on_path(
+        1,
+        WritePathMode::Direct,
+        sink.clone(),
+        lookup.clone(),
+        object_storage.clone(),
+        Arc::new(MemoryObjectStorage::new(1)),
+    )
+    .await;
+    let send = |payload: &'static [u8], seq: u64| AppendCommand {
+        producer: Some(Producer::new("p", 0, seq).unwrap()),
+        ..append(&[payload], "text/plain")
+    };
+    let topics = crashed.topics();
+    topics
+        .create(create("/direct", "text/plain"))
+        .await
+        .unwrap();
+    topics.append("/direct", 0, send(b"a", 0)).await.unwrap();
+    topics.append("/direct", 0, send(b"b", 1)).await.unwrap();
+    topics
+        .create(create("/topics/direct", "application/octet-stream"))
+        .await
+        .unwrap();
+    let produced = produce(
+        &topics,
+        "/topics/direct",
+        kafka_batch(Some((42, 0, 0)), &[b"k"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(produced.base_offset, 0);
+    assert_eq!(values(&topics, "/direct").await, ["a", "b"]);
+
+    let node = start_on_path(
+        2,
+        WritePathMode::Direct,
+        sink,
+        lookup,
+        object_storage,
+        Arc::new(MemoryObjectStorage::new(1)),
+    )
+    .await;
+    let topics = node.topics();
+
+    assert_eq!(values(&topics, "/direct").await, ["a", "b"]);
+    let retried = topics.append("/direct", 0, send(b"b", 1)).await.unwrap();
+    assert!(!retried.applied);
+    let again = produce(
+        &topics,
+        "/topics/direct",
+        kafka_batch(Some((42, 0, 0)), &[b"k"]),
+    )
+    .await
+    .unwrap();
+    assert!(again.duplicate);
+    node.close().await;
 }

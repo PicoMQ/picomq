@@ -10,10 +10,10 @@ use picomq_http::forward::Forward;
 use picomq_http::{HttpProtocol, RoutingMode, RunningServer, ServeOptions, serve};
 use picomq_listener::testing::Authority;
 use picomq_listener::{Listener, Tls};
-use picomq_metadata::{CommandSink, LocalSink, MetadataCommand, ViewPublisher};
+use picomq_metadata::{CommandSink, MemoryStore, MetadataCommand};
 use picomq_metrics::Metrics;
 use picomq_server::wal::ObjectWal;
-use picomq_server::{CreateCommand, JoinInput, Log, Membership, NodeConfig, PicoNode};
+use picomq_server::{CreateCommand, JoinInput, Membership, NodeConfig, PicoNode};
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait};
 
 fn loopback() -> SocketAddr {
@@ -21,17 +21,14 @@ fn loopback() -> SocketAddr {
 }
 
 struct Shared {
-    sink: Arc<dyn CommandSink>,
-    views: Arc<ViewPublisher>,
+    store: Arc<MemoryStore>,
     storage: Arc<dyn ObjectStorageTrait>,
 }
 
 impl Shared {
-    fn new() -> Self {
-        let (sink, views) = LocalSink::new();
+    async fn new() -> Self {
         Self {
-            sink: Arc::new(sink),
-            views,
+            store: Arc::new(MemoryStore::new()),
             storage: Arc::new(MemoryObjectStorage::new(2)),
         }
     }
@@ -83,7 +80,7 @@ async fn start(id: i32, shared: &Shared, options: Options) -> Node {
         protocol_addresses.insert(picomq_http::admin::PROTOCOL_NAME.to_owned(), address);
     }
     let config = NodeConfig {
-        node_id: id,
+        node_id: Some(id),
         node_epoch: 1,
         http_address: format!("http://{}", listener.local_addr()),
         protocol_addresses,
@@ -97,11 +94,12 @@ async fn start(id: i32, shared: &Shared, options: Options) -> Node {
     let wal_storage: Arc<dyn ObjectStorageTrait> =
         Arc::new(MemoryObjectStorage::new((10 + id) as i16));
     let wal = ObjectWal::new(&config.cluster_id, &config.engine.wal_config, wal_storage);
+    let (sink, lookup) = shared.store.sink().await;
     let node = Arc::new(
         PicoNode::start(
             config,
-            shared.sink.clone(),
-            shared.views.clone(),
+            Arc::new(sink),
+            lookup,
             shared.storage.clone(),
             Arc::new(wal),
         )
@@ -160,7 +158,7 @@ fn node_id_of(response: &reqwest::Response) -> Option<String> {
 
 #[tokio::test]
 async fn node_metrics_are_answered_by_the_node_asked() {
-    let shared = Shared::new();
+    let shared = Shared::new().await;
     let first = start(
         1,
         &shared,
@@ -189,7 +187,13 @@ async fn node_metrics_are_answered_by_the_node_asked() {
             .unwrap();
         assert_eq!(response.status(), 200);
         assert_eq!(node_id_of(&response).as_deref(), Some(id));
-        assert!(response.text().await.unwrap().contains("pico_logs_owned"));
+        assert!(
+            response
+                .text()
+                .await
+                .unwrap()
+                .contains("pico_shards_served")
+        );
     }
 
     second.server.shutdown().await;
@@ -198,7 +202,7 @@ async fn node_metrics_are_answered_by_the_node_asked() {
 
 #[tokio::test]
 async fn forwarding_refuses_what_it_cannot_reach() {
-    let shared = Shared::new();
+    let shared = Shared::new().await;
     let first = start(
         1,
         &shared,
@@ -246,7 +250,7 @@ async fn forwarding_refuses_what_it_cannot_reach() {
 
 #[tokio::test]
 async fn the_node_asked_checks_the_callers_scope() {
-    let shared = Shared::new();
+    let shared = Shared::new().await;
     let auth = || Options {
         advertise_admin: true,
         auth: true,
@@ -330,7 +334,7 @@ async fn forwarding_over_tls_trusts_the_configured_ca() {
     .unwrap();
     let ca = authority.root_pem().as_bytes().to_vec();
 
-    let shared = Shared::new();
+    let shared = Shared::new().await;
     let trusting = start(
         1,
         &shared,
@@ -409,7 +413,7 @@ async fn transfers_completed(node: &Node, client: &reqwest::Client) -> f64 {
 
 #[tokio::test]
 async fn a_completed_transfer_is_counted() {
-    let shared = Shared::new();
+    let shared = Shared::new().await;
     let first = start(
         1,
         &shared,
@@ -452,7 +456,7 @@ async fn a_completed_transfer_is_counted() {
         .await
         .unwrap();
     let status = requested.status();
-    assert_eq!(status, 202, "{}", requested.text().await.unwrap());
+    assert_eq!(status, 200, "{}", requested.text().await.unwrap());
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while transfers_completed(&first, &client).await < before + 1.0 {
@@ -469,7 +473,7 @@ async fn a_completed_transfer_is_counted() {
 
 #[tokio::test]
 async fn partition_offsets_come_live_from_the_owner() {
-    let shared = Shared::new();
+    let shared = Shared::new().await;
     let first = start(
         1,
         &shared,
@@ -501,7 +505,7 @@ async fn partition_offsets_come_live_from_the_owner() {
     let client = reqwest::Client::new();
     for (topic, owner) in [("/live", &second), ("/dark", &unreachable)] {
         let mut command = CreateCommand::new(topic, "text/plain");
-        command.owners = vec![owner.node.config().node_id];
+        command.owners = vec![owner.node.node_id()];
         first.node.topics().create(command).await.unwrap();
         for record in ["a", "b", "c"] {
             let appended = client
@@ -530,12 +534,13 @@ async fn partition_offsets_come_live_from_the_owner() {
     let dark = partition("%2Fdark").await;
     assert_eq!(dark["ownerNodeId"], 3);
     assert_eq!(
-        dark["nextOffset"], 0,
-        "only the committed offsets are known"
+        dark["nextOffset"],
+        serde_json::Value::Null,
+        "offsets are only known to the node that serves the partition"
     );
     assert_eq!(dark["current"], false);
 
-    let fenced = first.node.views().load().state.nodes()[&2].clone();
+    let fenced = first.node.lookup().local().nodes()[&2].clone();
     first
         .node
         .metadata()
@@ -543,7 +548,12 @@ async fn partition_offsets_come_live_from_the_owner() {
         .await
         .unwrap();
     let unasked = partition("%2Flive").await;
-    assert_eq!(unasked["nextOffset"], 0, "a fenced owner is not asked");
+    assert_eq!(
+        unasked["ownerNodeId"],
+        serde_json::Value::Null,
+        "a fenced node's shard has no owner until its WAL is replayed"
+    );
+    assert_eq!(unasked["nextOffset"], serde_json::Value::Null);
     assert_eq!(unasked["current"], false);
 
     unreachable.server.shutdown().await;
@@ -553,7 +563,7 @@ async fn partition_offsets_come_live_from_the_owner() {
 
 #[tokio::test]
 async fn groups_are_described_by_their_coordinator() {
-    let shared = Shared::new();
+    let shared = Shared::new().await;
     let first = start(
         1,
         &shared,
@@ -578,13 +588,20 @@ async fn groups_are_described_by_their_coordinator() {
         .create(CreateCommand::new("/orders", "text/plain"))
         .await
         .unwrap();
+    let mut names = (0..).map(|candidate| format!("g{candidate}"));
+    let group_id = loop {
+        let name = names.next().expect("names do not run out");
+        if second.node.groups().find_coordinator(None, &name).await == Ok(2) {
+            break name;
+        }
+    };
     let joined = second
         .node
         .groups()
         .join(
             None,
             JoinInput {
-                group_id: "g".to_owned(),
+                group_id: group_id.clone(),
                 member_id: String::new(),
                 instance_id: None,
                 client_id: "worker".to_owned(),
@@ -608,13 +625,13 @@ async fn groups_are_described_by_their_coordinator() {
 
     let (_, listed) = get("/admin/groups").await;
     let group = &listed["items"][0];
-    assert_eq!(group["groupId"], "g");
+    assert_eq!(group["groupId"], group_id.as_str());
     assert_eq!(group["coordinatorNodeId"], 2);
     assert_eq!(group["state"], "Stable");
     assert_eq!(group["members"], 1);
     assert_eq!(group["current"], true);
 
-    let (status, members) = get("/admin/groups/g/members").await;
+    let (status, members) = get(&format!("/admin/groups/{group_id}/members")).await;
     assert_eq!(status, 200);
     assert_eq!(members["items"][0]["memberId"], joined.member_id);
     assert_eq!(members["items"][0]["clientHost"], "10.0.0.2");
@@ -625,7 +642,7 @@ async fn groups_are_described_by_their_coordinator() {
 
 #[tokio::test]
 async fn records_are_read_and_produced_on_their_owner() {
-    let shared = Shared::new();
+    let shared = Shared::new().await;
     let options = || Options {
         advertise_admin: true,
         ..Options::default()
@@ -697,20 +714,12 @@ async fn records_are_read_and_produced_on_their_owner() {
         .await
         .unwrap();
     assert_eq!(last["value"]["data"], "d");
-    let owners: Vec<Option<i32>> = first
-        .node
-        .views()
-        .load()
-        .state
-        .streams()
-        .values()
-        .map(|row| row.node_id)
-        .collect();
     assert_eq!(
-        owners,
-        [Some(2)],
-        "the first node never opened the partition"
+        first.node.shards_served(),
+        0,
+        "the first node never served the partition"
     );
+    assert_eq!(second.node.shards_served(), 1);
 
     second.server.shutdown().await;
     first.server.shutdown().await;
@@ -718,7 +727,7 @@ async fn records_are_read_and_produced_on_their_owner() {
 
 #[tokio::test]
 async fn a_trim_is_not_sent_to_a_fenced_owner() {
-    let shared = Shared::new();
+    let shared = Shared::new().await;
     let first = start(
         1,
         &shared,
@@ -732,7 +741,7 @@ async fn a_trim_is_not_sent_to_a_fenced_owner() {
     let mut command = CreateCommand::new("/stranded", "text/plain");
     command.owners = vec![2];
     first.node.topics().create(command).await.unwrap();
-    let row = first.node.views().load().state.nodes()[&2].clone();
+    let row = first.node.lookup().local().nodes()[&2].clone();
     first
         .node
         .metadata()
@@ -785,12 +794,12 @@ async fn every(client: &reqwest::Client, url: &str) -> (Vec<serde_json::Value>, 
 }
 
 #[tokio::test]
-async fn nodes_page_by_id_and_filter_by_fenced() {
-    let shared = Shared::new();
+async fn nodes_page_by_id_and_filter_by_membership() {
+    let shared = Shared::new().await;
     let first = start(1, &shared, Options::default()).await;
     let second = start(2, &shared, Options::default()).await;
     let third = start(3, &shared, Options::default()).await;
-    let row = first.node.views().load().state.nodes()[&2].clone();
+    let row = first.node.lookup().local().nodes()[&2].clone();
     first
         .node
         .metadata()
@@ -809,13 +818,15 @@ async fn nodes_page_by_id_and_filter_by_fenced() {
     let (all, pages) = every(&client, &format!("{nodes}?limit=1")).await;
     assert_eq!(ids(&all), [1, 2, 3]);
     assert_eq!(pages, 3);
-    let (fenced, _) = every(&client, &format!("{nodes}?fenced=true")).await;
+    let (fenced, _) = every(&client, &format!("{nodes}?membership=fenced")).await;
     assert_eq!(ids(&fenced), [2]);
-    let (live, _) = every(&client, &format!("{nodes}?fenced=false")).await;
-    assert_eq!(ids(&live), [1, 3]);
+    let (active, _) = every(&client, &format!("{nodes}?membership=active")).await;
+    assert_eq!(ids(&active), [1, 3]);
+    let (joining, _) = every(&client, &format!("{nodes}?membership=joining")).await;
+    assert_eq!(ids(&joining), Vec::<i64>::new());
 
     let refused = client
-        .get(format!("{nodes}?fenced=maybe"))
+        .get(format!("{nodes}?membership=live"))
         .send()
         .await
         .unwrap();
@@ -827,93 +838,89 @@ async fn nodes_page_by_id_and_filter_by_fenced() {
 }
 
 #[tokio::test]
-async fn transfers_list_the_partitions_and_group_logs_in_flight() {
-    let shared = Shared::new();
+async fn shards_list_their_holders_and_a_transfer_moves_one() {
+    let shared = Shared::new().await;
     let first = start(1, &shared, Options::default()).await;
-    shared
-        .sink
+    let (ninth, _) = shared.store.sink().await;
+    ninth
         .propose(MetadataCommand::RegisterNode {
-            node_id: 9,
+            node_id: Some(9),
             node_epoch: 1,
             http_address: String::new(),
             slots: 1,
             protocol_addresses: BTreeMap::new(),
             wal: String::new(),
+            joining: false,
         })
         .await
         .unwrap();
-    let mut command = CreateCommand::new("/moving", "text/plain");
-    command.partitions = 2;
-    first.node.topics().create(command).await.unwrap();
     first
         .node
-        .groups()
-        .commit_offsets(None, "workers", None, &[])
+        .topics()
+        .create(CreateCommand {
+            owners: vec![1],
+            ..CreateCommand::new("/moving", "text/plain")
+        })
+        .await
+        .unwrap();
+    first
+        .node
+        .topics()
+        .append(
+            "/moving",
+            0,
+            picomq_server::AppendCommand {
+                records: vec![picomq_core::record::LogRecord::value("x")],
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
     let client = reqwest::Client::new();
-    let unopened = client
+    let listed = async || {
+        let url = format!("{}/admin/shards?limit=100", first.admin());
+        every(&client, &url).await
+    };
+
+    let (shards, pages) = listed().await;
+    assert_eq!((shards.len(), pages), (256, 3));
+    let held: Vec<&serde_json::Value> = shards
+        .iter()
+        .filter(|shard| !shard["nodeId"].is_null())
+        .collect();
+    assert_eq!(held.len(), 1);
+    assert_eq!(
+        (&held[0]["nodeId"], &held[0]["epoch"]),
+        (&1.into(), &1.into())
+    );
+    let shard = held[0]["shard"].clone();
+
+    let moved = client
         .post(format!("{}/admin/transfers", first.admin()))
-        .json(&serde_json::json!({ "topic": "/moving", "partition": 0, "toNode": 9 }))
+        .json(&serde_json::json!({ "topic": "/moving", "toNode": 9 }))
         .send()
         .await
         .unwrap();
-    assert_eq!(unopened.status(), 409);
-    for partition in 0..2 {
-        first
-            .node
-            .topics()
-            .append(
-                "/moving",
-                partition,
-                picomq_server::AppendCommand {
-                    records: vec![picomq_core::record::LogRecord::value("x")],
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-    }
-
-    for partition in 0..2 {
-        let requested = client
-            .post(format!("{}/admin/transfers", first.admin()))
-            .json(&serde_json::json!({ "topic": "/moving", "partition": partition, "toNode": 9 }))
-            .send()
-            .await
-            .unwrap();
-        let status = requested.status();
-        assert_eq!(status, 202, "{}", requested.text().await.unwrap());
-    }
-    first
-        .node
-        .transfer(&Log::Group("workers".into()), 9)
-        .await
-        .unwrap();
-
-    let (transfers, pages) = every(
-        &client,
-        &format!("{}/admin/transfers?limit=2", first.admin()),
-    )
-    .await;
-    assert_eq!(pages, 2);
-    let mut logs: Vec<serde_json::Value> = transfers
-        .iter()
-        .map(|transfer| {
-            assert_eq!(transfer["fromNode"], 1);
-            assert_eq!(transfer["toNode"], 9);
-            transfer["log"].clone()
-        })
-        .collect();
-    logs.sort_by_key(|log| log.to_string());
+    assert_eq!(moved.status(), 200);
+    let moved: serde_json::Value = moved.json().await.unwrap();
     assert_eq!(
-        logs,
-        [
-            serde_json::json!({ "group": "workers" }),
-            serde_json::json!({ "topic": "/moving", "partition": 0 }),
-            serde_json::json!({ "topic": "/moving", "partition": 1 }),
-        ]
+        moved,
+        serde_json::json!({
+            "log": { "topic": "/moving", "partition": 0 },
+            "shard": shard,
+            "fromNode": 1,
+            "toNode": 9,
+        })
     );
+
+    let (shards, _) = listed().await;
+    let held: Vec<&serde_json::Value> = shards
+        .iter()
+        .filter(|listed| !listed["nodeId"].is_null())
+        .collect();
+    assert_eq!(held.len(), 1);
+    assert_eq!((&held[0]["shard"], &held[0]["nodeId"]), (&shard, &9.into()));
+    assert_eq!(held[0]["epoch"], 2);
 
     let cluster: serde_json::Value = client
         .get(format!("{}/admin/cluster", first.admin()))
@@ -923,7 +930,7 @@ async fn transfers_list_the_partitions_and_group_logs_in_flight() {
         .json()
         .await
         .unwrap();
-    assert_eq!(cluster["pendingTransferCount"], 3);
+    assert_eq!(cluster["shardCount"], 256);
 
     first.server.shutdown().await;
 }

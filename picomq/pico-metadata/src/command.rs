@@ -8,7 +8,12 @@
 //! callers), and adding a command is an explicit change. Commands carry their own timestamps (`now_ms`).
 //! Must not read the clock.
 
-use s3stream::{CommitStreamSetObjectRequest, CompactStreamObjectRequest, StreamMetadata};
+use s3stream::ShardChange;
+
+use crate::error::MetadataError;
+
+use crate::catalog::{CatalogKey, CatalogRow, Expected};
+use crate::state::ProducersRow;
 
 /// The registered node that proposes a command. Apply rejects a proposer
 /// that is unregistered, fenced, or not at its node's current epoch.
@@ -27,20 +32,41 @@ impl Proposer {
     }
 }
 
-/// A metadata command, applied by a sink.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShardAssignment {
+    pub shard_id: u64,
+    pub node_id: Option<i32>,
+    pub expected_epoch: u64,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataCommand {
     /// Registers a node and assigns its epoch: the requested epoch, or one
-    /// past the stored epoch when that is not higher. The new epoch fences
-    /// every earlier incarnation. An empty `http_address`,
-    /// `protocol_addresses` or `wal` keeps the stored value.
+    /// past the last epoch any node was given when that is not higher. The
+    /// new epoch fences every earlier incarnation. An empty `http_address`,
+    /// `protocol_addresses` or `wal` keeps the stored value. A node that
+    /// registers as `joining` is given no shard until it joins. A node that
+    /// registers without an id is given one no node had before.
     RegisterNode {
-        node_id: i32,
+        node_id: Option<i32>,
         node_epoch: u64,
         http_address: String,
         slots: u32,
         protocol_addresses: std::collections::BTreeMap<String, String>,
         wal: String,
+        joining: bool,
+    },
+
+    JoinNode {
+        proposer: Proposer,
+    },
+
+    /// Removes the row of `node_id`, fenced at `node_epoch`. The proposer
+    /// has seen, in one view, the node fenced and no shard naming it.
+    RemoveNode {
+        proposer: Proposer,
+        node_id: i32,
+        node_epoch: u64,
     },
 
     /// Sets a registered node's placement weight.
@@ -64,158 +90,56 @@ pub enum MetadataCommand {
         heartbeats: u64,
     },
 
-    /// Puts a stream without a live owner on `node_id`, or on the least
-    /// loaded live node when `None`.
-    PlaceStream {
+    SetShards {
         proposer: Proposer,
-        stream_id: u64,
-        node_id: Option<i32>,
+        count: u64,
     },
 
-    /// Assigns the next stream id.
-    /// The new stream starts CLOSED at epoch 0, with no owner.
-    CreateStream {
+    AssignShards {
         proposer: Proposer,
+        assignments: Vec<ShardAssignment>,
     },
 
-    /// Bumps the stream epoch (fencing older writers) and makes the proposer
-    /// the owner. Re-open with the same (epoch, node) is idempotent.
-    OpenStream {
+    PrepareObjects {
         proposer: Proposer,
-        stream_id: u64,
-        epoch: u64,
-    },
-
-    /// Advances the start offset of a stream at its current epoch, opened or
-    /// closed, so an idle stream is trimmed without reopening it. Only its
-    /// owner may trim. Stream objects wholly below the new start are marked
-    /// destroyed.
-    TrimStream {
-        proposer: Proposer,
-        stream_id: u64,
-        epoch: u64,
-        new_start_offset: u64,
-    },
-
-    /// Releases ownership. Only the owner closes a stream, unless the owner
-    /// is fenced (failover recovery). A later `OpenStream` with a newer epoch
-    /// may move the stream to another node.
-    CloseStream {
-        proposer: Proposer,
-        stream_id: u64,
-        epoch: u64,
-    },
-
-    /// Removes a CLOSED stream and marks all of its stream objects destroyed.
-    /// Only the owner deletes a stream, unless the owner is fenced.
-    DeleteStream {
-        proposer: Proposer,
-        stream_id: u64,
-        epoch: u64,
-    },
-
-    /// Leases `count` consecutive
-    /// object ids with a TTL. Uncommitted ids expire via [`Self::ExpirePreparedObjects`].
-    PrepareObject {
-        proposer: Proposer,
-        count: u32,
-        ttl_ms: i64,
+        count: u64,
+        ttl_ms: u64,
         now_ms: i64,
     },
 
-    /// Atomically commits
-    /// one delta-WAL upload (or stream-set compaction): the stream-set object, its
-    /// split stream objects, end-offset advances, and compacted-object destruction.
-    CommitStreamSetObject {
+    CommitShards {
         proposer: Proposer,
-        request: CommitStreamSetObjectRequest,
+        changes: Vec<ShardChange>,
         now_ms: i64,
     },
 
-    /// Commits one
-    /// stream-object compaction: replacement object in, source objects marked
-    /// destroyed per their `CompactOperations`.
-    CompactStreamObject {
-        proposer: Proposer,
-        request: CompactStreamObjectRequest,
-        now_ms: i64,
-    },
-
-    /// Reclaims prepared
-    /// object ids whose deadline passed (driven by the leader's timer, `now_ms`
-    /// rides in the command so replay is deterministic).
-    ExpirePreparedObjects {
-        proposer: Proposer,
-        now_ms: i64,
-    },
-
-    /// Acknowledges that
-    /// the object cleaner physically deleted these ids.
-    CleanDestroyedObjects {
+    DeleteObjects {
         proposer: Proposer,
         object_ids: Vec<u64>,
     },
-
-    PutKv {
+    PutCatalog {
         proposer: Proposer,
-        key: String,
-        value: bytes::Bytes,
+        row: CatalogRow,
+        expected: Expected,
     },
 
-    /// Returns the existing value
-    /// when present (no overwrite).
-    PutKvIfAbsent {
+    DeleteCatalog {
         proposer: Proposer,
-        key: String,
-        value: bytes::Bytes,
+        key: CatalogKey,
+        expected: Option<CatalogRow>,
     },
 
-    /// Returns the removed value.
-    DeleteKv {
+    PutProducers {
         proposer: Proposer,
-        key: String,
-    },
-
-    /// Deletes only when the stored value equals `expected`. Mismatch or a
-    /// missing key is redundant so revoke/expiry cannot wipe a rotated record.
-    DeleteKvIfMatches {
-        proposer: Proposer,
-        key: String,
-        expected: bytes::Bytes,
-    },
-
-    PutKvIfMatches {
-        proposer: Proposer,
-        key: String,
-        expected: bytes::Bytes,
-        value: bytes::Bytes,
-    },
-
-    /// Requests a live ownership move. The stream must be OPENED on
-    /// `from_node` and `to_node` must be live. Records a pending transfer
-    /// that the owning node observes and completes after draining and
-    /// closing.
-    TransferStream {
-        proposer: Proposer,
-        stream_id: u64,
-        from_node: i32,
-        to_node: i32,
-    },
-
-    /// Finishes a pending transfer. The stream must be CLOSED at `epoch`.
-    /// Re-points the stream at the transfer target and clears the pending
-    /// entry.
-    CompleteTransfer {
-        proposer: Proposer,
-        stream_id: u64,
+        shard_id: u64,
         epoch: u64,
+        stream_id: u64,
+        row: ProducersRow,
     },
 
-    /// Batched create. Assigns `count` consecutive stream ids and returns
-    /// the first.
-    CreateStreams {
+    CreateLog {
         proposer: Proposer,
-        count: u32,
+        row: CatalogRow,
     },
 
     /// Leases `count` consecutive numeric producer ids and returns the
@@ -235,26 +159,18 @@ impl MetadataCommand {
             MetadataCommand::RegisterNode { .. } => None,
             MetadataCommand::SetNodeSlots { proposer, .. }
             | MetadataCommand::Heartbeat { proposer }
+            | MetadataCommand::JoinNode { proposer }
+            | MetadataCommand::RemoveNode { proposer, .. }
             | MetadataCommand::FenceNode { proposer, .. }
-            | MetadataCommand::PlaceStream { proposer, .. }
-            | MetadataCommand::CreateStream { proposer }
-            | MetadataCommand::OpenStream { proposer, .. }
-            | MetadataCommand::TrimStream { proposer, .. }
-            | MetadataCommand::CloseStream { proposer, .. }
-            | MetadataCommand::DeleteStream { proposer, .. }
-            | MetadataCommand::PrepareObject { proposer, .. }
-            | MetadataCommand::CommitStreamSetObject { proposer, .. }
-            | MetadataCommand::CompactStreamObject { proposer, .. }
-            | MetadataCommand::ExpirePreparedObjects { proposer, .. }
-            | MetadataCommand::CleanDestroyedObjects { proposer, .. }
-            | MetadataCommand::PutKv { proposer, .. }
-            | MetadataCommand::PutKvIfAbsent { proposer, .. }
-            | MetadataCommand::DeleteKv { proposer, .. }
-            | MetadataCommand::DeleteKvIfMatches { proposer, .. }
-            | MetadataCommand::PutKvIfMatches { proposer, .. }
-            | MetadataCommand::TransferStream { proposer, .. }
-            | MetadataCommand::CompleteTransfer { proposer, .. }
-            | MetadataCommand::CreateStreams { proposer, .. }
+            | MetadataCommand::SetShards { proposer, .. }
+            | MetadataCommand::AssignShards { proposer, .. }
+            | MetadataCommand::PrepareObjects { proposer, .. }
+            | MetadataCommand::CommitShards { proposer, .. }
+            | MetadataCommand::DeleteObjects { proposer, .. }
+            | MetadataCommand::PutCatalog { proposer, .. }
+            | MetadataCommand::DeleteCatalog { proposer, .. }
+            | MetadataCommand::PutProducers { proposer, .. }
+            | MetadataCommand::CreateLog { proposer, .. }
             | MetadataCommand::AllocateProducerIds { proposer, .. } => Some(*proposer),
         }
     }
@@ -262,18 +178,14 @@ impl MetadataCommand {
 
 /// The result of applying one command.
 ///
-/// `Long`, `Integer`, `StreamMetadata`, `CommitStreamSetObjectResponse`, or
-/// `byte[]`. This enum is the typed version of that union.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataResult {
     Unit,
-    Node(i32),
+    Node { node_id: i32, epoch: u64 },
     Epoch(u64),
-    /// `CreateStream` → assigned stream id.`PrepareObject` → first leased object
     Id(u64),
     Count(u64),
-    Stream(StreamMetadata),
-    /// `PutKVIfAbsent` → existing-or-inserted value.`DeleteKV` → removed value
-    /// (`None` if the key was absent).
-    Value(Option<bytes::Bytes>),
+    Row(Option<Box<CatalogRow>>),
+    Shards(Vec<Result<(), MetadataError>>),
+    Epochs(Vec<Result<u64, MetadataError>>),
 }

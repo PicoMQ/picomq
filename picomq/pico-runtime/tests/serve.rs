@@ -9,6 +9,7 @@ use std::time::Duration;
 use picomq_auth::AccessToken;
 use picomq_http::HttpProtocol;
 use picomq_listener::testing::Authority;
+use picomq_metadata::{FIRST_ASSIGNED_NODE_ID, Membership};
 use picomq_runtime::{AuthMode, KafkaConfig, MetaBackend, RuntimeError, ServerConfig, TlsConfig};
 
 fn loopback() -> SocketAddr {
@@ -80,6 +81,93 @@ async fn pico_protocol_over_a_started_process() {
     let records: serde_json::Value = read.json().await.unwrap();
     assert_eq!(records[0]["seq"], 0);
     assert_eq!(records[0]["body"], "hello-from-pico");
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_node_whose_address_answers_has_joined_when_it_is_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = picomq_runtime::start(config(dir.path(), HttpProtocol::Pico, 1))
+        .await
+        .unwrap();
+
+    let row = server.node().registration().unwrap();
+    assert_eq!(row.membership, Membership::Active);
+
+    server.shutdown().await;
+}
+
+async fn joins_once_the_limit_is_over(unreachable: impl FnOnce(&mut ServerConfig)) {
+    let dir = tempfile::tempdir().unwrap();
+    let first = picomq_runtime::start(config(dir.path(), HttpProtocol::Pico, 1))
+        .await
+        .unwrap();
+    let mut second = config(dir.path(), HttpProtocol::Pico, 2);
+    second.node_id = Some(2);
+    second.join_timeout = Duration::from_secs(1);
+    unreachable(&mut second);
+
+    let second = picomq_runtime::start(second).await.unwrap();
+    let membership = || second.node().registration().unwrap().membership;
+    assert_eq!(membership(), Membership::Joining);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while membership() != Membership::Active {
+        assert!(tokio::time::Instant::now() < deadline, "never joined");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    second.shutdown().await;
+    first.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_node_whose_address_does_not_answer_joins_once_the_limit_is_over() {
+    joins_once_the_limit_is_over(|config| {
+        config.advertised_url = Some("http://127.0.0.1:9".to_owned());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_node_whose_kafka_address_does_not_answer_joins_once_the_limit_is_over() {
+    joins_once_the_limit_is_over(|config| {
+        config.kafka.advertise = Some("127.0.0.1:9".to_owned());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_node_with_no_other_active_node_does_not_wait_to_join() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = picomq_runtime::start(ServerConfig {
+        advertised_url: Some("http://127.0.0.1:9".to_owned()),
+        join_timeout: Duration::from_secs(30),
+        ..config(dir.path(), HttpProtocol::Pico, 1)
+    })
+    .await
+    .unwrap();
+
+    let row = server.node().registration().unwrap();
+    assert_eq!(row.membership, Membership::Active);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_node_started_without_a_join_wait_is_active_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = picomq_runtime::start(ServerConfig {
+        advertised_url: Some("http://127.0.0.1:9".to_owned()),
+        join_timeout: Duration::ZERO,
+        ..config(dir.path(), HttpProtocol::Pico, 1)
+    })
+    .await
+    .unwrap();
+
+    let row = server.node().registration().unwrap();
+    assert_eq!(row.membership, Membership::Active);
 
     server.shutdown().await;
 }
@@ -299,6 +387,46 @@ async fn bootstrap_enforces_and_stays_idempotent() {
     ));
 }
 
+#[tokio::test]
+async fn a_node_without_an_id_comes_back_as_a_new_node_and_serves_what_was_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let http = reqwest::Client::new();
+    let assigned = |node_epoch| ServerConfig {
+        node_id: None,
+        ..config(dir.path(), HttpProtocol::Pico, node_epoch)
+    };
+
+    let first = picomq_runtime::start(assigned(1)).await.unwrap();
+    assert_eq!(first.node().node_id(), FIRST_ASSIGNED_NODE_ID);
+    let url = format!("http://{}/streams/assigned", first.local_addr());
+    http.put(&url)
+        .header("Content-Type", "text/plain")
+        .send()
+        .await
+        .unwrap();
+    let appended = http
+        .post(&url)
+        .header("Content-Type", "text/plain")
+        .body("kept")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(appended.status(), 200);
+    first.shutdown().await;
+
+    let second = picomq_runtime::start(assigned(2)).await.unwrap();
+    assert_eq!(second.node().node_id(), FIRST_ASSIGNED_NODE_ID + 1);
+    let url = format!(
+        "http://{}/streams/assigned?seq=0&format=raw",
+        second.local_addr()
+    );
+    let read = http.get(&url).send().await.unwrap();
+    assert_eq!(read.status(), 200);
+    assert_eq!(read.text().await.unwrap(), "kept");
+
+    second.shutdown().await;
+}
+
 /// The point of a SQL log plus object storage: state survives the process.
 #[tokio::test]
 async fn state_survives_a_restart() {
@@ -381,9 +509,8 @@ async fn nodes_register_their_admin_address() {
     let admin = |server: &picomq_runtime::PicoServer| {
         server
             .node()
-            .views()
-            .load()
-            .state
+            .lookup()
+            .local()
             .nodes()
             .get(&1)
             .and_then(|node| node.protocol_addresses.get("admin").cloned())

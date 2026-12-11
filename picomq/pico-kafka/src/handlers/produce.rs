@@ -12,16 +12,17 @@ use picomq_auth::Operation;
 use crate::broker::BrokerContext;
 use crate::dispatch::RequestContext;
 use crate::handlers::common::{
-    NO_ERROR, encode_response, leader_partition, resolve_topic, service_error_code, topic_name,
+    NO_ERROR, encode_response, leader_partition, resolve_topic, service_error_code,
+    throttle_time_ms, topic_name,
 };
 use crate::handlers::{HandlerError, HandlerOutcome};
 
 pub async fn handle(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = ProduceRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 
@@ -56,6 +57,7 @@ pub async fn handle(
 
     let topics = ctx.topics.clone();
     let acks = request.acks;
+    let throttle_time_ms = throttle_time_ms(req.reservation.waited);
     let correlation_id = req.correlation_id;
     let api_version = req.api_version;
     Ok(HandlerOutcome::Deferred(Box::pin(async move {
@@ -90,7 +92,9 @@ pub async fn handle(
             return Ok(HandlerOutcome::NoResponse);
         }
 
-        let response = ProduceResponse::default().with_responses(topic_responses);
+        let response = ProduceResponse::default()
+            .with_responses(topic_responses)
+            .with_throttle_time_ms(throttle_time_ms);
         Ok(HandlerOutcome::Response(encode_response(
             correlation_id,
             api_version,

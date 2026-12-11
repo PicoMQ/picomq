@@ -1737,8 +1737,8 @@ components:
         streamSetObjectCount: { type: integer }
         streamObjectCount: { type: integer }
         preparedObjectCount: { type: integer }
-        kvEntryCount: { type: integer }
-        kvBytes: { type: integer }
+        topicCount: { type: integer }
+        tokenCount: { type: integer }
         gc:
           type: object
           description: Destroyed-object cleanup backlog.

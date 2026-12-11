@@ -761,6 +761,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-queue"
 version = "0.3.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1933,6 +1942,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "moka"
+version = "0.12.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4293f18e7567a1caf3c584855554377025c65e0aa445344d04171f5ad63d19b9"
+dependencies = [
+ "crossbeam-channel",
+ "crossbeam-epoch",
+ "crossbeam-utils",
+ "equivalent",
+ "parking_lot",
+ "portable-atomic",
+ "smallvec",
+ "tagptr",
+ "uuid",
+]
+
+[[package]]
 name = "nix"
 version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2205,6 +2231,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "paste"
+version = "1.0.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
+
+[[package]]
 name = "pem"
 version = "4.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2226,7 +2258,6 @@ version = "0.1.3"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
- "bytes",
  "getrandom 0.4.3",
  "picomq-common",
  "proptest",
@@ -2249,18 +2280,21 @@ dependencies = [
  "keyring",
  "picomq-auth",
  "picomq-client",
+ "picomq-common",
  "picomq-http",
  "picomq-listener",
  "picomq-protocol",
  "picomq-runtime",
  "rdkafka",
  "reqwest 0.13.5",
- "s3stream",
  "serde",
  "serde_json",
  "tempfile",
+ "tikv-jemalloc-ctl",
+ "tikv-jemallocator",
  "tokio",
  "toml",
+ "tracing",
  "tracing-subscriber",
 ]
 
@@ -2333,6 +2367,8 @@ dependencies = [
  "flate2",
  "futures",
  "humantime",
+ "hyper",
+ "hyper-util",
  "kafka-protocol",
  "picomq-auth",
  "picomq-common",
@@ -2350,6 +2386,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-stream",
+ "tower",
  "tracing",
 ]
 
@@ -2357,9 +2394,7 @@ dependencies = [
 name = "picomq-kafka"
 version = "0.1.3"
 dependencies = [
- "async-trait",
  "bytes",
- "fastrand",
  "futures",
  "kafka-protocol",
  "picomq-auth",
@@ -2375,7 +2410,6 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-rustls",
- "tokio-test",
  "tracing",
  "uuid",
 ]
@@ -2405,10 +2439,11 @@ dependencies = [
  "async-trait",
  "bytes",
  "imbl",
+ "moka",
  "picomq-common",
  "picomq-core",
- "proptest",
  "s3stream",
+ "serde_json",
  "thiserror",
  "tokio",
  "tracing",
@@ -2468,15 +2503,15 @@ dependencies = [
  "async-trait",
  "bytes",
  "crc32c",
- "futures",
  "hex",
+ "imbl",
  "kafka-protocol",
+ "lru",
  "picomq-auth",
  "picomq-common",
  "picomq-core",
  "picomq-metadata",
  "picomq-metrics",
- "picomq-protocol",
  "picomq-sql",
  "s3stream",
  "s3stream-wal",
@@ -2494,9 +2529,11 @@ version = "0.1.3"
 dependencies = [
  "async-trait",
  "bytes",
+ "picomq-core",
  "picomq-metadata",
  "picomq-sql",
  "s3stream",
+ "serde_json",
  "sqlx",
  "tempfile",
  "thiserror",
@@ -3110,7 +3147,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 [[package]]
 name = "s3stream"
 version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?tag=v0.1.2#6c7cc5c58dcbc2746e2548fe1adf72a274b67523"
+source = "git+https://github.com/PicoMQ/s3stream?rev=e09c602b707072f46ca6d0090d8d504970258bf0#e09c602b707072f46ca6d0090d8d504970258bf0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3118,15 +3155,13 @@ dependencies = [
  "s3stream-core",
  "s3stream-object",
  "s3stream-wal",
- "thiserror",
  "tokio",
- "tracing",
 ]
 
 [[package]]
 name = "s3stream-codec"
 version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?tag=v0.1.2#6c7cc5c58dcbc2746e2548fe1adf72a274b67523"
+source = "git+https://github.com/PicoMQ/s3stream?rev=e09c602b707072f46ca6d0090d8d504970258bf0#e09c602b707072f46ca6d0090d8d504970258bf0"
 dependencies = [
  "bytes",
  "crc32fast",
@@ -3136,7 +3171,7 @@ dependencies = [
 [[package]]
 name = "s3stream-core"
 version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?tag=v0.1.2#6c7cc5c58dcbc2746e2548fe1adf72a274b67523"
+source = "git+https://github.com/PicoMQ/s3stream?rev=e09c602b707072f46ca6d0090d8d504970258bf0#e09c602b707072f46ca6d0090d8d504970258bf0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3154,14 +3189,13 @@ dependencies = [
 [[package]]
 name = "s3stream-object"
 version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?tag=v0.1.2#6c7cc5c58dcbc2746e2548fe1adf72a274b67523"
+source = "git+https://github.com/PicoMQ/s3stream?rev=e09c602b707072f46ca6d0090d8d504970258bf0#e09c602b707072f46ca6d0090d8d504970258bf0"
 dependencies = [
  "async-trait",
  "bytes",
  "fastrand",
  "futures",
  "hex",
- "md-5",
  "object_store",
  "s3stream-codec",
  "thiserror",
@@ -3172,7 +3206,7 @@ dependencies = [
 [[package]]
 name = "s3stream-wal"
 version = "0.1.2"
-source = "git+https://github.com/PicoMQ/s3stream?tag=v0.1.2#6c7cc5c58dcbc2746e2548fe1adf72a274b67523"
+source = "git+https://github.com/PicoMQ/s3stream?rev=e09c602b707072f46ca6d0090d8d504970258bf0#e09c602b707072f46ca6d0090d8d504970258bf0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3727,6 +3761,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tagptr"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7b2093cf4c8eb1e67749a6762251bc9cd836b6fc171623bd0a9d324d37af2417"
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3766,6 +3806,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "tikv-jemalloc-ctl"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "661f1f6a57b3a36dc9174a2c10f19513b4866816e13425d3e418b11cc37bc24c"
+dependencies = [
+ "libc",
+ "paste",
+ "tikv-jemalloc-sys",
+]
+
+[[package]]
+name = "tikv-jemalloc-sys"
+version = "0.6.1+5.3.0-1-ge13ca993e8ccb9ba9847cc330696e02839f328f7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd8aa5b2ab86a2cefa406d889139c162cbb230092f7d1d7cbc1716405d852a3b"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
+name = "tikv-jemallocator"
+version = "0.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0359b4327f954e0567e69fb191cf1436617748813819c94b8cd4a431422d053a"
+dependencies = [
+ "libc",
+ "tikv-jemalloc-sys",
 ]
 
 [[package]]
@@ -3860,17 +3931,6 @@ dependencies = [
  "futures-core",
  "pin-project-lite",
  "tokio",
-]
-
-[[package]]
-name = "tokio-test"
-version = "0.4.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12bc5db7778a8e08ee255090861e0e7aac55e784300077e7ed293c7be36168b2"
-dependencies = [
- "futures-core",
- "tokio",
- "tokio-stream",
 ]
 
 [[package]]

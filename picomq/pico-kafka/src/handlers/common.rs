@@ -1,10 +1,12 @@
+use std::time::Duration;
+
 use bytes::{Bytes, BytesMut};
 use kafka_protocol::messages::{BrokerId, ResponseHeader, TopicName};
 use kafka_protocol::protocol::{Encodable, HeaderVersion, StrBytes};
 use picomq_auth::Operation;
 use picomq_core::record::leader_epoch;
 use picomq_core::topic::Topic;
-use picomq_metadata::MetadataState;
+use picomq_metadata::Local;
 use picomq_server::{ErrorKind, Log, OwnershipService, Partition, ServiceError, StreamWatermarks};
 use uuid::Uuid;
 
@@ -14,11 +16,14 @@ use crate::dispatch::RequestContext;
 #[derive(Debug, Clone)]
 pub struct ResponseFrame(pub Bytes);
 
+pub const MAX_THROTTLE: Duration = Duration::from_secs(1);
+
 pub const UNKNOWN_SERVER_ERROR: i16 = -1;
 pub const NO_ERROR: i16 = 0;
 pub const OFFSET_OUT_OF_RANGE: i16 = 1;
 pub const CORRUPT_MESSAGE: i16 = 2;
 pub const UNKNOWN_TOPIC_OR_PARTITION: i16 = 3;
+pub const LEADER_NOT_AVAILABLE: i16 = 5;
 pub const NOT_LEADER_OR_FOLLOWER: i16 = 6;
 pub const REQUEST_TIMED_OUT: i16 = 7;
 pub const COORDINATOR_NOT_AVAILABLE: i16 = 15;
@@ -105,7 +110,7 @@ pub fn assigned_broker(ctx: &BrokerContext, brokers: &[BrokerId]) -> Result<i32,
         ));
     };
 
-    if broker_address(&ctx.views.load().state, broker.0).is_none() {
+    if broker_address(&ctx.lookup.local(), broker.0).is_none() {
         return Err((
             INVALID_REPLICA_ASSIGNMENT,
             Some(format!("broker {} is not registered", broker.0)),
@@ -134,7 +139,7 @@ pub fn service_error_code(error: &ServiceError) -> i16 {
 }
 
 /// Advertised Kafka listener of `node_id`, `None` when the node is unknown.
-pub fn broker_address(state: &MetadataState, node_id: i32) -> Option<&str> {
+pub fn broker_address(state: &Local, node_id: i32) -> Option<&str> {
     state.get_node_protocol_address(node_id, crate::PROTOCOL_NAME)
 }
 
@@ -145,18 +150,18 @@ pub struct Broker {
     pub fenced: bool,
 }
 
-pub fn brokers(state: &MetadataState, include_fenced: bool) -> Vec<Broker> {
+pub fn brokers(state: &Local, include_fenced: bool) -> Vec<Broker> {
     state
         .nodes()
         .values()
-        .filter(|node| include_fenced || !node.fenced)
+        .filter(|node| include_fenced || !node.fenced())
         .filter_map(|node| {
             let (host, port) = parse_host_port(broker_address(state, node.node_id)?);
             Some(Broker {
                 id: node.node_id,
                 host,
                 port,
-                fenced: node.fenced,
+                fenced: node.fenced(),
             })
         })
         .collect()
@@ -210,7 +215,7 @@ pub async fn leader_partition(ctx: &BrokerContext, topic: &Topic, index: i32) ->
         .await
         .map_err(|_| NOT_LEADER_OR_FOLLOWER)?;
 
-    if !owner.local {
+    if !owner.local() {
         return Err(NOT_LEADER_OR_FOLLOWER);
     }
 
@@ -229,28 +234,21 @@ pub async fn leader_watermarks(
         .await
         .map_err(|error| service_error_code(&error))?;
 
-    let epoch = leader_epoch(watermarks.epoch);
+    check_leader_epoch(watermarks.epoch, current_leader_epoch)?;
+    Ok(watermarks)
+}
+
+pub fn check_leader_epoch(epoch: u64, current_leader_epoch: i32) -> Result<(), i16> {
+    let epoch = leader_epoch(epoch);
     match current_leader_epoch {
-        current if current < 0 || current == epoch => Ok(watermarks),
+        current if current < 0 || current == epoch => Ok(()),
         current if current < epoch => Err(FENCED_LEADER_EPOCH),
         _ => Err(UNKNOWN_LEADER_EPOCH),
     }
 }
 
-pub fn leader_epochs(
-    ctx: &BrokerContext,
-    topic: &Topic,
-    partition: u32,
-) -> Result<Vec<(i32, u64)>, i16> {
-    let epochs = ctx
-        .topics
-        .epochs(topic, partition)
-        .map_err(|error| service_error_code(&error))?;
-
-    Ok(epochs
-        .into_iter()
-        .map(|(epoch, start_offset)| (leader_epoch(epoch), start_offset))
-        .collect())
+pub fn throttle_time_ms(waited: Duration) -> i32 {
+    i32::try_from(waited.min(MAX_THROTTLE).as_millis()).unwrap_or(i32::MAX)
 }
 
 pub fn concat_batches(batches: &[picomq_server::StreamBatch]) -> Bytes {

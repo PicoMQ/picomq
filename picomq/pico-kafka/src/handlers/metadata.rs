@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use kafka_protocol::messages::describe_cluster_response::{
     DescribeClusterBroker, DescribeClusterResponse,
 };
@@ -9,7 +10,7 @@ use kafka_protocol::protocol::{Decodable, StrBytes};
 use picomq_core::record::leader_epoch;
 use picomq_core::topic::Topic;
 use picomq_core::topic::is_kafka_name;
-use picomq_server::{CreateCommand, OwnershipService, partition_log};
+use picomq_server::{CreateCommand, Location, OwnershipService, partition_log};
 use uuid::Uuid;
 
 use picomq_auth::Operation;
@@ -17,22 +18,25 @@ use picomq_auth::Operation;
 use crate::broker::BrokerContext;
 use crate::dispatch::RequestContext;
 use crate::handlers::common::{
-    INVALID_TOPIC_EXCEPTION, NO_ERROR, TOPIC_AUTHORIZATION_FAILED, UNKNOWN_TOPIC_OR_PARTITION,
-    broker_id, brokers, encode_response, service_error_code, topic_name, topic_uuid,
+    INVALID_TOPIC_EXCEPTION, LEADER_NOT_AVAILABLE, NO_ERROR, TOPIC_AUTHORIZATION_FAILED,
+    UNKNOWN_TOPIC_OR_PARTITION, broker_id, brokers, encode_response, service_error_code,
+    topic_name, topic_uuid,
 };
 use crate::handlers::topics::KAFKA_CREATED_CT;
 use crate::handlers::{HandlerError, HandlerOutcome};
 
+const NO_LEADER: i32 = -1;
+
 pub async fn handle(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = bytes::Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = MetadataRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 
-    let brokers = brokers(&ctx.views.load().state, false)
+    let brokers = brokers(&ctx.lookup.local(), false)
         .into_iter()
         .map(|broker| {
             MetadataResponseBroker::default()
@@ -57,7 +61,14 @@ pub async fn handle(
     let mut response_topics = Vec::new();
     match requested {
         None => {
-            for topic in ctx.topics.kafka_topics() {
+            let topics = match ctx.topics.kafka_topics().await {
+                Ok(topics) => topics,
+                Err(error) => {
+                    tracing::warn!(%error, "listing topics for metadata failed");
+                    Vec::new()
+                }
+            };
+            for topic in topics {
                 let readable = req.allowed(
                     ctx.authorizer.as_deref(),
                     Operation::Head,
@@ -136,25 +147,36 @@ async fn build_topic(
 ) -> MetadataResponseTopic {
     let name = topic.name.kafka().unwrap_or_default();
 
-    let mut partitions = Vec::with_capacity(topic.partitions as usize);
-    for index in 0..topic.partitions {
-        let owner = match partition_log(topic, index) {
-            Ok(log) => ctx.ownership.owner_of(&log).await,
-            Err(error) => Err(error),
-        };
-        let owner = match owner {
-            Ok(owner) => owner,
-            Err(error) => return topic_error(name, service_error_code(&error)),
-        };
+    let logs: Result<Vec<_>, _> = (0..topic.partitions)
+        .map(|index| partition_log(topic, index))
+        .collect();
+    let owners = match logs {
+        Ok(logs) => ctx.ownership.owners_of(&logs).await,
+        Err(error) => Err(error),
+    };
+    let owners = match owners {
+        Ok(owners) => owners,
+        Err(error) => return topic_error(name, service_error_code(&error)),
+    };
 
-        let leader = broker_id(owner.owner_node_id.unwrap_or(ctx.node_id));
+    let mut partitions = Vec::with_capacity(owners.len());
+    for (index, owner) in owners.into_iter().enumerate() {
+        let leader = match owner.location {
+            Location::Local => Some(ctx.node_id),
+            Location::Remote { node_id, .. } => Some(node_id),
+            Location::Unavailable => None,
+        };
+        let replicas: Vec<_> = leader.map(broker_id).into_iter().collect();
         let mut partition = MetadataResponsePartition::default()
             .with_partition_index(index as i32)
-            .with_leader_id(leader)
-            .with_replica_nodes(vec![leader])
-            .with_isr_nodes(vec![leader])
+            .with_leader_id(leader.map_or(broker_id(NO_LEADER), broker_id))
+            .with_replica_nodes(replicas.clone())
+            .with_isr_nodes(replicas)
             .with_offline_replicas(Vec::new())
-            .with_error_code(NO_ERROR);
+            .with_error_code(match leader {
+                Some(_) => NO_ERROR,
+                None => LEADER_NOT_AVAILABLE,
+            });
         if api_version >= 7 {
             partition = partition.with_leader_epoch(leader_epoch(owner.epoch));
         }
@@ -184,13 +206,13 @@ fn topic_error(topic: &str, code: i16) -> MetadataResponseTopic {
 pub async fn describe_cluster(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = bytes::Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = DescribeClusterRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 
-    let brokers = brokers(&ctx.views.load().state, request.include_fenced_brokers)
+    let brokers = brokers(&ctx.lookup.local(), request.include_fenced_brokers)
         .into_iter()
         .map(|broker| {
             DescribeClusterBroker::default()

@@ -1,47 +1,35 @@
 //! Node failover, run by the lease holder: fence nodes that stopped
-//! heartbeating, then recover their WALs and move their streams to live
-//! nodes.
+//! heartbeating, then replay their WALs into their shards and free them.
 
 use std::collections::HashMap;
+
+use imbl::OrdMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use picomq_metadata::{MetadataNodeHandle, MetadataState, NodeRow, Proposer, ViewPublisher};
+use picomq_metadata::{FIRST_ASSIGNED_NODE_ID, Lookup, MetadataNodeHandle, NodeRow, Proposer};
 use s3stream::{
-    Client as _, Error as StreamError, FailoverFactory, FailoverRequest, ObjectManagerTrait,
-    S3StreamEngine, StreamManagerTrait, WriteAheadLogTrait,
+    Error as StreamError, FailoverFactory, FailoverRequest, S3StreamEngine, WriteAheadLogTrait,
 };
 use tokio::sync::watch;
 
-use crate::error::ServiceError;
-use crate::leadership;
-use crate::log::stream_id_key;
-use crate::streams::Streams;
+use crate::shards::Shards;
+use crate::task::Stop;
 use crate::wal::Wal;
 
 pub(crate) struct Factory {
-    handle: MetadataNodeHandle,
     wal: Arc<dyn Wal>,
 }
 
 impl Factory {
-    pub(crate) fn new(handle: MetadataNodeHandle, wal: Arc<dyn Wal>) -> Self {
-        Self { handle, wal }
+    pub(crate) fn new(wal: Arc<dyn Wal>) -> Self {
+        Self { wal }
     }
 }
 
 #[async_trait]
 impl FailoverFactory for Factory {
-    fn get_stream_manager(&self, node_id: u32, _epoch: u64) -> Arc<dyn StreamManagerTrait> {
-        let node_id = i32::try_from(node_id).expect("failover requests carry PicoMQ node ids");
-        Arc::new(self.handle.stream_manager_of(node_id))
-    }
-
-    fn get_object_manager(&self, _node_id: u32, _epoch: u64) -> Arc<dyn ObjectManagerTrait> {
-        Arc::new(self.handle.object_manager())
-    }
-
     async fn get_wal(
         &self,
         request: &FailoverRequest,
@@ -51,27 +39,37 @@ impl FailoverFactory for Factory {
 }
 
 pub(crate) struct Failover {
+    pub(crate) wal: Arc<dyn Wal>,
     pub(crate) handle: MetadataNodeHandle,
-    pub(crate) views: Arc<ViewPublisher>,
+    pub(crate) lookup: Arc<Lookup>,
     pub(crate) engine: Arc<S3StreamEngine>,
-    pub(crate) streams: Arc<Streams>,
+    pub(crate) shards: Arc<Shards>,
     pub(crate) heartbeat_interval: Duration,
     pub(crate) node_timeout: Duration,
 }
 
 impl Failover {
-    pub(crate) async fn run(self, mut leadership: watch::Receiver<bool>, tick: Duration) {
-        let local = self.handle.proposer();
+    pub(crate) async fn run(
+        self,
+        mut leadership: watch::Receiver<bool>,
+        tick: Duration,
+        mut stop: Stop,
+    ) {
+        let proposer = self.handle.proposer();
         let mut liveness = Liveness::new(self.heartbeat_interval, self.node_timeout);
 
-        while let Some(leading) = leadership::tick(&mut leadership, tick).await {
-            let view = self.views.load();
-            if !leading || !view.state.is_live(local) {
-                liveness.forget();
+        while stop.wait(tick).await {
+            if leadership.has_changed().is_err() {
+                return;
+            }
+            let leading = *leadership.borrow_and_update();
+            let local = self.lookup.local();
+            if !leading || !local.is_live(proposer) {
+                liveness.clear();
                 continue;
             }
 
-            for row in liveness.dead(&view.state, local) {
+            for row in liveness.dead(local.nodes(), proposer) {
                 tracing::warn!(
                     node_id = row.node_id,
                     epoch = row.epoch,
@@ -86,57 +84,76 @@ impl Failover {
                 }
             }
 
-            let fenced = view
-                .state
+            let local = self.lookup.local();
+            let fenced = local
                 .nodes()
                 .values()
-                .filter(|row| row.fenced && row.node_id != local.node_id);
+                .filter(|row| row.fenced() && row.node_id != proposer.node_id);
             for row in fenced {
                 if !*leadership.borrow() {
                     break;
                 }
-                self.take_over(&view.state, row).await;
+                self.take_over(row).await;
+                self.remove(row).await;
             }
         }
     }
 
-    async fn take_over(&self, state: &MetadataState, row: &NodeRow) {
-        for stream_id in state.placed_on(row.node_id) {
-            let moved = if state.get_kv(&stream_id_key(stream_id)).is_none() {
-                self.streams.destroy(stream_id).await
-            } else if state.pending_transfers().contains_key(&stream_id) {
-                let epoch = state.streams()[&stream_id].epoch;
-                self.handle
-                    .complete_transfer(stream_id, epoch)
-                    .await
-                    .map_err(ServiceError::from)
-            } else {
-                self.handle
-                    .place_stream(stream_id, None)
-                    .await
-                    .map(|_| ())
-                    .map_err(ServiceError::from)
-            };
-
-            if let Err(error) = moved {
-                tracing::warn!(%error, stream_id, "stream of a fenced node not moved");
-            }
+    /// Removes the row of a fenced node that no shard names any more. One
+    /// view shows both, which is what `RemoveNode` relies on.
+    async fn remove(&self, row: &NodeRow) {
+        let local = self.lookup.local();
+        let fenced = local
+            .nodes()
+            .get(&row.node_id)
+            .is_some_and(|stored| stored.fenced() && stored.epoch == row.epoch);
+        let named = local
+            .shards()
+            .values()
+            .any(|shard| shard.node_id == Some(row.node_id));
+        if !fenced || named {
+            return;
         }
 
-        let opened = state
-            .opening_by_node()
-            .range((row.node_id, 0)..=(row.node_id, u64::MAX))
-            .next()
-            .is_some();
-        if opened && let Ok(node_id) = u32::try_from(row.node_id) {
+        if row.node_id >= FIRST_ASSIGNED_NODE_ID
+            && let Ok(node_id) = u32::try_from(row.node_id)
+        {
             let request = FailoverRequest {
                 node_id,
                 node_epoch: row.epoch,
                 wal_config: row.wal.clone(),
             };
+            if let Err(error) = self.wal.remove(&request).await {
+                tracing::warn!(%error, node_id = row.node_id, "fenced node's WAL not removed");
+                return;
+            }
+        }
 
-            if let Err(error) = self.engine.failover(request).await {
-                tracing::warn!(%error, node_id = row.node_id, "wal takeover failed");
+        match self.handle.remove_node(row.node_id, row.epoch).await {
+            Ok(()) => tracing::info!(node_id = row.node_id, "removed a fenced node"),
+            Err(error) => tracing::warn!(%error, node_id = row.node_id, "fenced node not removed"),
+        }
+    }
+
+    async fn take_over(&self, row: &NodeRow) {
+        let Ok(node_id) = u32::try_from(row.node_id) else {
+            return;
+        };
+        let request = FailoverRequest {
+            node_id,
+            node_epoch: row.epoch,
+            wal_config: row.wal.clone(),
+        };
+        let replay = || async {
+            self.engine.failover(request).await?;
+            Ok(())
+        };
+
+        match self.shards.recover(row.node_id, replay).await {
+            Ok(0) => {}
+            Ok(freed) => tracing::info!(node_id = row.node_id, freed, "recovered a fenced node"),
+            Err(error) => {
+                tracing::warn!(%error, node_id = row.node_id, "fenced node not recovered")
             }
         }
     }
@@ -163,28 +180,30 @@ impl Liveness {
         }
     }
 
-    fn forget(&mut self) {
+    fn clear(&mut self) {
         self.since.clear();
     }
 
     /// Nodes that stayed silent for the timeout, as last seen: a fence must
     /// still find them at that epoch and heartbeat count.
-    fn dead<'a>(&mut self, state: &'a MetadataState, local: Proposer) -> Vec<&'a NodeRow> {
-        let Some(clock) = state.nodes().get(&local.node_id).map(|row| row.heartbeats) else {
+    fn dead<'a>(
+        &mut self,
+        nodes: &'a OrdMap<i32, NodeRow>,
+        proposer: Proposer,
+    ) -> Vec<&'a NodeRow> {
+        let Some(clock) = nodes.get(&proposer.node_id).map(|row| row.heartbeats) else {
             return Vec::new();
         };
 
         self.since.retain(|(node_id, epoch, heartbeats), _| {
-            state
-                .nodes()
+            nodes
                 .get(node_id)
                 .is_some_and(|row| (row.epoch, row.heartbeats) == (*epoch, *heartbeats))
         });
 
-        state
-            .nodes()
+        nodes
             .values()
-            .filter(|row| row.node_id != local.node_id && !row.fenced)
+            .filter(|row| row.node_id != proposer.node_id && !row.fenced())
             .filter(|row| {
                 let since = self
                     .since
@@ -198,7 +217,7 @@ impl Liveness {
 
 #[cfg(test)]
 mod tests {
-    use picomq_metadata::{MetadataCommand, apply};
+    use picomq_metadata::{MetadataCommand, MetadataState, apply};
 
     use super::*;
 
@@ -211,12 +230,13 @@ mod tests {
 
     fn register(state: &mut MetadataState, node_id: i32, node_epoch: u64) {
         let command = MetadataCommand::RegisterNode {
-            node_id,
+            node_id: Some(node_id),
             node_epoch,
             http_address: String::new(),
             slots: 1,
             protocol_addresses: Default::default(),
             wal: String::new(),
+            joining: false,
         };
         apply(state, &command).unwrap();
     }
@@ -256,24 +276,27 @@ mod tests {
     fn silent_nodes_are_reported_after_the_leader_heartbeats_through_the_timeout() {
         let mut state = cluster();
         let mut liveness = Liveness::new(INTERVAL, TIMEOUT);
-        assert!(liveness.dead(&state, LEADER).is_empty());
+        assert!(liveness.dead(state.nodes(), LEADER).is_empty());
 
         leader_heartbeats(&mut state, 5);
         heartbeat(&mut state, 3, 30);
-        assert!(liveness.dead(&state, LEADER).is_empty());
+        assert!(liveness.dead(state.nodes(), LEADER).is_empty());
 
         leader_heartbeats(&mut state, 1);
-        assert_eq!(liveness.dead(&state, LEADER), vec![&state.nodes()[&2]]);
+        assert_eq!(
+            liveness.dead(state.nodes(), LEADER),
+            vec![&state.nodes()[&2]]
+        );
     }
 
     #[test]
     fn a_leader_whose_heartbeats_stop_reports_nobody() {
         let state = cluster();
         let mut liveness = Liveness::new(INTERVAL, TIMEOUT);
-        liveness.dead(&state, LEADER);
+        liveness.dead(state.nodes(), LEADER);
 
         for _ in 0..100 {
-            assert!(liveness.dead(&state, LEADER).is_empty());
+            assert!(liveness.dead(state.nodes(), LEADER).is_empty());
         }
     }
 
@@ -292,11 +315,11 @@ mod tests {
         )
         .unwrap();
         let mut liveness = Liveness::new(INTERVAL, TIMEOUT);
-        liveness.dead(&state, LEADER);
+        liveness.dead(state.nodes(), LEADER);
 
         leader_heartbeats(&mut state, 6);
         let dead: Vec<i32> = liveness
-            .dead(&state, LEADER)
+            .dead(state.nodes(), LEADER)
             .into_iter()
             .map(|row| row.node_id)
             .collect();
@@ -308,15 +331,15 @@ mod tests {
     fn a_new_epoch_restarts_the_clock() {
         let mut state = cluster();
         let mut liveness = Liveness::new(INTERVAL, TIMEOUT);
-        liveness.dead(&state, LEADER);
+        liveness.dead(state.nodes(), LEADER);
 
         leader_heartbeats(&mut state, 3);
         register(&mut state, 2, 21);
-        assert!(liveness.dead(&state, LEADER).is_empty());
+        assert!(liveness.dead(state.nodes(), LEADER).is_empty());
 
         leader_heartbeats(&mut state, 3);
         let dead: Vec<i32> = liveness
-            .dead(&state, LEADER)
+            .dead(state.nodes(), LEADER)
             .into_iter()
             .map(|row| row.node_id)
             .collect();

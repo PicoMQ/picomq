@@ -1,6 +1,8 @@
 //! Assemble a `ServerConfig` into a running node: metadata store, storage, engine, listeners.
 
 pub mod config;
+mod join;
+pub mod memory;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,22 +11,28 @@ use std::time::Duration;
 use picomq_auth::{AccessToken, Scope, TokenRecord, TokenStore, Verifier};
 use picomq_http::forward::{Forward, ForwardError};
 use picomq_http::{RunningServer, ServeOptions};
-use picomq_listener::{Listener, Tls};
+use picomq_listener::{Connections, Listener, Tls};
 use picomq_metadata::{
-    CommandSink, DurableConfig, DurableSink, Lease, LeaseConfig, LeaseKeeper, MetadataLifecycle,
-    ObjectCleaner, Store, StoreError,
+    CommandSink, DurableConfig, DurableSink, Lease, LeaseConfig, LeaseKeeper, Store, StoreError,
 };
 use picomq_metrics::{ListenerKind, Metrics};
 use picomq_server::wal::ObjectWal;
-use picomq_server::{KvTokenStore, NodeConfig, PicoNode};
+use picomq_server::{CatalogTokenStore, NodeConfig, PicoNode, Task};
 use picomq_sql::SqlStore;
 use s3stream::{IdUri, ObjectStorageTrait, ObjectStoreAdapter};
 
 pub use config::{AuthMode, KafkaConfig, MetaBackend, ServerConfig};
+pub use memory::{MemoryLimits, WAL_FLUSH_BYTES, WAL_MIN_FLUSH_INTERVAL};
 pub use picomq_listener::TlsConfig;
+pub use picomq_server::wal::{Flush, Setting};
+pub use picomq_server::{NodeState, WritePathMode};
 
-/// (`MetadataLifecycle`).
+/// How long the file of an object a shard dropped is kept, so a node that
+/// learns of the rewrite late can still read it.
+const REMOVED_GRACE: Duration = Duration::from_secs(30);
 const LIFECYCLE_TICK: Duration = Duration::from_secs(1);
+const BALANCE_TICK: Duration = Duration::from_secs(1);
+const TASK_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const PURGE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, thiserror::Error)]
@@ -74,15 +82,15 @@ pub enum RuntimeError {
 /// the HTTP listeners.
 pub struct PicoServer {
     server: RunningServer,
+    join: Option<tokio::task::JoinHandle<()>>,
     kafka_addr: std::net::SocketAddr,
     kafka: tokio::task::JoinHandle<()>,
     lease: LeaseKeeper,
-    lifecycle: tokio::task::JoinHandle<()>,
+    sweep: tokio::task::JoinHandle<()>,
     token_expiry: tokio::task::JoinHandle<()>,
     ttl_sweep: tokio::task::JoinHandle<()>,
-    retention_sweep: tokio::task::JoinHandle<()>,
-    failover: tokio::task::JoinHandle<()>,
-    compaction_check: tokio::task::JoinHandle<()>,
+    failover: Task,
+    balance: Task,
     purge: tokio::task::JoinHandle<()>,
     /// Kept alive for the process lifetime: dropping it aborts the sink's
     /// flusher/tailer tasks, so it must outlive the node.
@@ -96,10 +104,8 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
     let metrics = Metrics::install();
     picomq_kafka::name_operations();
 
-    if config.node_id < 0 {
-        return Err(RuntimeError::NodeId {
-            node_id: config.node_id,
-        });
+    if let Some(node_id) = config.node_id.filter(|node_id| *node_id < 0) {
+        return Err(RuntimeError::NodeId { node_id });
     }
 
     if config.heartbeat_interval.is_zero() || config.node_timeout <= config.heartbeat_interval {
@@ -126,7 +132,11 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
     }
 
     let (store, lease) = open_store(&config.meta_backend).await?;
-    let (sink, views) = DurableSink::open(store, DurableConfig::default()).await?;
+    let durable = DurableConfig {
+        cache_bytes: config.metadata_cache_bytes,
+        ..DurableConfig::default()
+    };
+    let (sink, lookup) = DurableSink::open(store, durable).await?;
     let sink = Arc::new(sink);
 
     let storage_uri = config.storage_uri.clone();
@@ -143,17 +153,30 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
     // carries the real bound port.
     let kafka_tls = config.tls.clone().map(Tls::load).transpose()?;
     let http_tls = kafka_tls.as_ref().map(|tls| tls.alpn(picomq_http::ALPN));
-    let bind = |kind, addr, tls: &Option<Tls>| {
-        Listener::bind(kind, addr, config.backlog, tls.clone())
-            .map_err(|source| RuntimeError::Bind { addr, source })
+    let connections = Connections::new(config.max_connections, config.connection_idle_timeout);
+    let bind = |kind, addr, tls: &Option<Tls>, connections: Option<&Arc<Connections>>| {
+        Listener::bind_limited(
+            kind,
+            addr,
+            config.backlog,
+            tls.clone(),
+            connections.cloned(),
+        )
+        .map_err(|source| RuntimeError::Bind { addr, source })
     };
-    let http_listener = bind(ListenerKind::Stream, config.addr, &http_tls)?;
+    let clients = Some(&connections);
+    let http_listener = bind(ListenerKind::Stream, config.addr, &http_tls, clients)?;
     let http_bound = http_listener.local_addr();
     let admin_listener = config
         .admin_addr
-        .map(|addr| bind(ListenerKind::Admin, addr, &http_tls))
+        .map(|addr| bind(ListenerKind::Admin, addr, &http_tls, None))
         .transpose()?;
-    let kafka_listener = bind(ListenerKind::Kafka, config.kafka.listen, &kafka_tls)?;
+    let kafka_listener = bind(
+        ListenerKind::Kafka,
+        config.kafka.listen,
+        &kafka_tls,
+        clients,
+    )?;
     let kafka_addr = kafka_listener.local_addr();
     let kafka_advertise = config
         .kafka
@@ -162,7 +185,7 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         .unwrap_or_else(|| kafka_addr.to_string());
     let mut protocol_addresses = std::collections::BTreeMap::from([(
         picomq_kafka::PROTOCOL_NAME.to_owned(),
-        kafka_advertise,
+        kafka_advertise.clone(),
     )]);
     if let Some(admin) = &admin_listener {
         protocol_addresses.insert(
@@ -179,15 +202,21 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         cluster_id: config.cluster_id.clone(),
         heartbeat_interval: config.heartbeat_interval,
         node_timeout: config.node_timeout,
+        joining: !config.join_timeout.is_zero(),
         max_groups: config.max_groups,
+        log_memory_bytes: config.log_memory_bytes,
+        request_memory_bytes: config.request_memory_bytes,
+        write_path: config.write_path,
+        shards: config.shards,
         engine,
     };
     let wal_uri = config.wal_uri();
-    let wal = ObjectWal::new(&node_config.cluster_id, &wal_uri, open_bucket(&wal_uri)?);
+    let mut wal = ObjectWal::new(&node_config.cluster_id, &wal_uri, open_bucket(&wal_uri)?);
+    wal.flush = config.wal_flush;
     let node = PicoNode::start(
         node_config,
         sink.clone() as Arc<dyn CommandSink>,
-        views,
+        lookup,
         object_storage.clone(),
         Arc::new(wal),
     )
@@ -200,18 +229,10 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
 
     let lease = LeaseKeeper::spawn(
         lease,
-        format!("node-{}-{}", config.node_id, config.node_epoch),
+        format!("node-{}-{}", node.node_id(), node.metadata().node_epoch()),
         LeaseConfig::default(),
     );
-    let lifecycle = Arc::new(MetadataLifecycle::new(
-        node.metadata().clone(),
-        Arc::new(ObjectCleaner::new(
-            node.metadata().clone(),
-            Some(object_storage),
-        )),
-        LIFECYCLE_TICK,
-    ))
-    .drive(lease.leadership());
+    let sweep = node.spawn_sweep(lease.leadership(), LIFECYCLE_TICK, REMOVED_GRACE);
     let token_expiry = node
         .tokens()
         .spawn_expiry_loop(lease.leadership(), LIFECYCLE_TICK);
@@ -220,18 +241,29 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
         .spawn_ttl_sweep(lease.leadership(), LIFECYCLE_TICK);
     let failover = node.spawn_failover(lease.leadership(), LIFECYCLE_TICK);
     let purge = sink.spawn_purge(lease.leadership(), PURGE_INTERVAL);
-    let retention_sweep = node.topics().spawn_retention_sweep(LIFECYCLE_TICK);
-    let compaction_check = node
-        .service()
-        .streams()
-        .spawn_compaction_check(LIFECYCLE_TICK);
+    let balance = node.spawn_balance(BALANCE_TICK);
 
     let authorizer = match config.auth_mode {
         AuthMode::Required => Some(node.authorizer()),
         AuthMode::Off => None,
     };
-    let kafka = spawn_kafka(&config, &node, authorizer.clone(), kafka_listener);
-
+    let probes = (!config.join_timeout.is_zero()).then(|| join::Probes {
+        http: picomq_http::Probe::new(&node, &config.advertised_url(http_bound)),
+        kafka: Arc::new(picomq_kafka::Probe::new(
+            &node,
+            &kafka_advertise,
+            kafka_tls.is_some(),
+        )),
+    });
+    let kafka_probe = probes.as_ref().map(|probes| probes.kafka.clone());
+    let kafka = spawn_kafka(
+        &config,
+        &node,
+        authorizer.clone(),
+        kafka_listener,
+        kafka_probe,
+    );
+    let joining = node.clone();
     let server = picomq_http::serve(
         node,
         http_listener,
@@ -246,24 +278,29 @@ pub async fn start(config: ServerConfig) -> Result<PicoServer, RuntimeError> {
             shutdown_drain: config.shutdown_drain,
             shutdown_timeout: config.shutdown_timeout,
             forward: Some(forward),
+            connections: Some(connections),
             metrics: Some(metrics),
             leadership: Some(lease.leadership()),
             authorizer,
         },
     )
     .await;
+    let join = match probes {
+        Some(probes) => join::join(joining, probes, config.join_timeout).await,
+        None => None,
+    };
 
     Ok(PicoServer {
         server,
+        join,
         kafka_addr,
         kafka,
         lease,
-        lifecycle,
+        sweep,
         token_expiry,
         ttl_sweep,
-        retention_sweep,
         failover,
-        compaction_check,
+        balance,
         purge,
         sink,
     })
@@ -274,8 +311,13 @@ fn spawn_kafka(
     node: &Arc<PicoNode>,
     authorizer: Option<Arc<picomq_auth::Authorizer>>,
     listener: Listener,
+    probe: Option<Arc<picomq_kafka::Probe>>,
 ) -> tokio::task::JoinHandle<()> {
-    let broker = Arc::new(picomq_kafka::BrokerContext::new(node, authorizer));
+    let broker = picomq_kafka::BrokerContext::new(node, authorizer);
+    let broker = Arc::new(match probe {
+        Some(probe) => broker.with_probe(probe),
+        None => broker,
+    });
     let listener_config = picomq_kafka::ListenerConfig {
         max_request_bytes: config.max_request_size,
         ..Default::default()
@@ -287,7 +329,7 @@ fn spawn_kafka(
 /// Seed the operator's root token. Idempotent: a restart with the same token
 /// is a no-op. A different token under the same id fails startup instead of
 /// silently rotating a live credential.
-async fn bootstrap_token(store: &KvTokenStore, wire: &str) -> Result<(), RuntimeError> {
+async fn bootstrap_token(store: &CatalogTokenStore, wire: &str) -> Result<(), RuntimeError> {
     let token = AccessToken::parse(wire)?;
     let verifier = Verifier::from_secret(&token.secret);
     let record = TokenRecord {
@@ -374,19 +416,21 @@ impl PicoServer {
         self.kafka_addr
     }
 
-    pub fn fenced(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.server.node().fenced()
+    pub fn state(&self) -> tokio::sync::watch::Receiver<NodeState> {
+        self.server.node().state()
     }
 
     pub async fn shutdown(self) {
+        if let Some(join) = &self.join {
+            join.abort();
+        }
         self.kafka.abort();
-        self.lifecycle.abort();
+        self.sweep.abort();
         self.token_expiry.abort();
         self.ttl_sweep.abort();
-        self.retention_sweep.abort();
-        self.failover.abort();
         self.purge.abort();
-        self.compaction_check.abort();
+        self.balance.stop(TASK_STOP_TIMEOUT).await;
+        self.failover.stop(TASK_STOP_TIMEOUT).await;
         self.server.shutdown().await;
         self.lease.shutdown().await;
         drop(self.sink);

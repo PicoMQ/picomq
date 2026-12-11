@@ -3,6 +3,7 @@ use std::time::Instant;
 
 use bytes::Bytes;
 use picomq_auth::{AuthPrincipal, Authorizer, Operation, Scope};
+use picomq_server::Reservation;
 
 use kafka_protocol::messages::ApiKey;
 use kafka_protocol::protocol::decode_request_header_from_buffer;
@@ -19,6 +20,7 @@ pub struct RequestContext {
     pub client_id: Option<String>,
     pub client_host: Arc<str>,
     pub principal: Option<AuthPrincipal>,
+    pub reservation: Arc<Reservation>,
 }
 
 impl RequestContext {
@@ -53,11 +55,12 @@ impl RequestContext {
 }
 
 pub fn request_context(
-    frame: &[u8],
+    frame: &Bytes,
     principal: Option<AuthPrincipal>,
     client_host: &Arc<str>,
+    reservation: &Arc<Reservation>,
 ) -> Result<(RequestContext, Bytes), HandlerError> {
-    let mut body = Bytes::copy_from_slice(frame);
+    let mut body = frame.clone();
     let header = decode_request_header_from_buffer(&mut body)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 
@@ -68,6 +71,7 @@ pub fn request_context(
         client_id: header.client_id.map(|id| id.to_string()),
         client_host: Arc::clone(client_host),
         principal,
+        reservation: Arc::clone(reservation),
     };
     Ok((req, body))
 }
@@ -76,9 +80,10 @@ pub async fn dispatch(
     ctx: &BrokerContext,
     principal: Option<AuthPrincipal>,
     client_host: &Arc<str>,
-    frame: &[u8],
+    frame: &Bytes,
+    reservation: &Arc<Reservation>,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let (req, body) = request_context(frame, principal, client_host)?;
+    let (req, body) = request_context(frame, principal, client_host, reservation)?;
     let api_key = req.api_key;
     let started = Instant::now();
 

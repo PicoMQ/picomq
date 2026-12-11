@@ -14,7 +14,7 @@ use crate::types::OffsetToken;
 pub enum ErrorKind {
     NotFound,
     Conflict,
-    /// The stream is moving to another node. HTTP: 409. Kafka:
+    /// The stream's shard is held by another node, or is changing hands. HTTP: 409. Kafka:
     /// `NOT_LEADER_OR_FOLLOWER`, so clients refresh metadata and retry.
     Transferring,
     Closed,
@@ -123,6 +123,7 @@ impl From<TopicError> for ServiceError {
             | TopicError::ClosePartitioned
             | TopicError::Shrink(_)
             | TopicError::TooManyPartitions
+            | TopicError::PartitionLimit
             | TopicError::Owners
             | TopicError::EmptyBody => ErrorKind::BadRequest,
             TopicError::Closed => ErrorKind::Closed,
@@ -148,10 +149,9 @@ impl From<MetadataError> for ServiceError {
 impl From<s3stream::Error> for ServiceError {
     fn from(e: s3stream::Error) -> Self {
         let kind = match e {
-            s3stream::Error::Fenced { .. } | s3stream::Error::Closed { .. } => {
-                ErrorKind::Transferring
-            }
-            s3stream::Error::NotExist { .. } => ErrorKind::NotFound,
+            s3stream::Error::ShardFenced { .. }
+            | s3stream::Error::NotServed { .. }
+            | s3stream::Error::Closed { .. } => ErrorKind::Transferring,
             s3stream::Error::OffsetOutOfRange { .. } => ErrorKind::BadRequest,
             _ => ErrorKind::Internal,
         };

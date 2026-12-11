@@ -6,10 +6,9 @@ import type { Partition } from '../src/api/topics'
 const partition = (startOffset: number, nextOffset: number): Partition => ({
   index: 0,
   streamId: 1,
+  shard: 0,
   ownerNodeId: 1,
   epoch: 1,
-  state: 'opened',
-  pendingTransfer: null,
   startOffset,
   nextOffset,
   current: true,

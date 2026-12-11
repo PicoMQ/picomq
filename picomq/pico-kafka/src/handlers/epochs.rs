@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use kafka_protocol::messages::OffsetForLeaderEpochRequest;
 use kafka_protocol::messages::offset_for_leader_epoch_request::OffsetForLeaderPartition;
 use kafka_protocol::messages::offset_for_leader_epoch_response::{
@@ -12,7 +13,7 @@ use picomq_core::topic::Topic;
 use crate::broker::BrokerContext;
 use crate::dispatch::RequestContext;
 use crate::handlers::common::{
-    NO_ERROR, encode_response, leader_epochs, leader_partition, leader_watermarks, resolve_topic,
+    NO_ERROR, encode_response, leader_partition, leader_watermarks, resolve_topic,
 };
 use crate::handlers::{HandlerError, HandlerOutcome};
 
@@ -21,9 +22,9 @@ const UNDEFINED: (i32, i64) = (-1, -1);
 pub async fn handle(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = bytes::Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = OffsetForLeaderEpochRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 
@@ -75,60 +76,37 @@ async fn end_offset(
     let watermarks =
         leader_watermarks(ctx, topic, partition, requested.current_leader_epoch).await?;
     Ok(epoch_end(
-        &leader_epochs(ctx, topic, partition)?,
         leader_epoch(watermarks.epoch),
         watermarks.high_watermark,
         requested.leader_epoch,
     ))
 }
 
-fn epoch_end(epochs: &[(i32, u64)], current: i32, high_watermark: u64, wanted: i32) -> (i32, i64) {
-    if wanted < 0 {
+/// Where the records written under an epoch end. A client asks to find out
+/// whether records it read were later cut off the log. Acknowledged records
+/// never are, so every epoch up to the current one is answered with the
+/// log's end, which tells the client to keep its position.
+fn epoch_end(current: i32, high_watermark: u64, wanted: i32) -> (i32, i64) {
+    if wanted < 0 || wanted > current {
         return UNDEFINED;
     }
-    if wanted == current {
-        return (wanted, high_watermark as i64);
-    }
-
-    let Some((_, next_start)) = epochs.iter().find(|(epoch, _)| *epoch > wanted) else {
-        return UNDEFINED;
-    };
-    let floor = epochs
-        .iter()
-        .take_while(|(epoch, _)| *epoch <= wanted)
-        .last()
-        .map_or(wanted, |(epoch, _)| *epoch);
-
-    (floor, *next_start as i64)
+    (wanted, high_watermark as i64)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const EPOCHS: &[(i32, u64)] = &[(2, 10), (5, 30), (6, 30), (9, 40)];
-
     #[test]
-    fn the_current_epoch_ends_at_the_high_watermark() {
-        assert_eq!(epoch_end(EPOCHS, 9, 55, 9), (9, 55));
-    }
-
-    #[test]
-    fn a_past_epoch_ends_where_the_next_one_starts() {
-        assert_eq!(epoch_end(EPOCHS, 9, 55, 2), (2, 30));
-        assert_eq!(epoch_end(EPOCHS, 9, 55, 5), (5, 30));
-        assert_eq!(epoch_end(EPOCHS, 9, 55, 6), (6, 40));
-    }
-
-    #[test]
-    fn an_unrecorded_epoch_takes_the_one_below_it() {
-        assert_eq!(epoch_end(EPOCHS, 9, 55, 7), (6, 40));
-        assert_eq!(epoch_end(EPOCHS, 9, 55, 1), (1, 10));
+    fn an_epoch_up_to_the_current_one_ends_at_the_high_watermark() {
+        assert_eq!(epoch_end(9, 55, 9), (9, 55));
+        assert_eq!(epoch_end(9, 55, 2), (2, 55));
+        assert_eq!(epoch_end(9, 55, 0), (0, 55));
     }
 
     #[test]
     fn undefined_and_future_epochs_have_no_end() {
-        assert_eq!(epoch_end(EPOCHS, 9, 55, -1), UNDEFINED);
-        assert_eq!(epoch_end(EPOCHS, 9, 55, 12), UNDEFINED);
+        assert_eq!(epoch_end(9, 55, -1), UNDEFINED);
+        assert_eq!(epoch_end(9, 55, 12), UNDEFINED);
     }
 }

@@ -13,12 +13,12 @@ picomq-core = { workspace = true, features = ["compression"] }
 picomq-metadata = { workspace = true }
 picomq-common = { workspace = true }
 picomq-auth = { workspace = true }
-picomq-protocol = { workspace = true }
 
 async-trait = { workspace = true }
 bytes = { workspace = true }
-futures = { workspace = true }
+lru = { workspace = true }
 hex = { workspace = true }
+imbl = { workspace = true }
 kafka-protocol = { workspace = true }
 picomq-metrics = { workspace = true }
 serde_json = { workspace = true }
@@ -26,9 +26,9 @@ thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
+crc32c = { workspace = true }
 
 [dev-dependencies]
-crc32c = { workspace = true }
 s3stream-wal = { workspace = true }
 picomq-sql = { workspace = true }
 tempfile = { workspace = true }

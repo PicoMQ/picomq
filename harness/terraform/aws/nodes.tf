@@ -97,6 +97,7 @@ resource "aws_ecs_task_definition" "node" {
         { name = "PICO_META_URL", value = local.meta_url },
         { name = "PICO_STORAGE", value = local.storage },
         { name = "PICO_AUTH", value = "required" },
+        { name = "PICO_WAL_UPLOAD_INTERVAL_MS", value = tostring(var.wal_upload_interval_ms) },
         { name = "AWS_REGION", value = var.region },
       ]
       secrets = [

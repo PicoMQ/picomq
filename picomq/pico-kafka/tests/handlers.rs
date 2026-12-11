@@ -22,12 +22,12 @@ use picomq_auth::{
     Access, AccessToken, Audience, AuthPrincipal, Operation, ReadWrite, ResourceSet, Scope,
     TokenRecord, TokenStore,
 };
-use picomq_kafka::{BrokerContext, HandlerOutcome, KafkaListener, ListenerConfig, dispatch};
+use picomq_kafka::{BrokerContext, HandlerOutcome, KafkaListener, ListenerConfig, Probe, dispatch};
 use picomq_listener::testing::Authority;
-use picomq_listener::{Listener, Tls};
-use picomq_metadata::{CommandSink, LocalSink};
+use picomq_listener::{Connections, Listener, Tls};
+use picomq_metadata::{CommandSink, MemoryStore};
 use picomq_server::wal::ObjectWal;
-use picomq_server::{NodeConfig, PicoNode};
+use picomq_server::{NodeConfig, PicoNode, Reservation};
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -55,6 +55,10 @@ unsafe impl GlobalAlloc for Largest {
 
 #[global_allocator]
 static ALLOCATOR: Largest = Largest;
+
+async fn reserved(broker: &BrokerContext) -> Arc<Reservation> {
+    Arc::new(broker.requests.reserve(0).await)
+}
 
 fn host() -> std::sync::Arc<str> {
     std::sync::Arc::from("127.0.0.1")
@@ -156,22 +160,27 @@ async fn seed(node: &PicoNode, id: &str, scope: Scope) -> AccessToken {
 }
 
 async fn start_node() -> PicoNode {
-    let (sink, views) = LocalSink::new();
+    start_node_with(picomq_server::DEFAULT_REQUEST_MEMORY_BYTES).await
+}
+
+async fn start_node_with(request_memory_bytes: u64) -> PicoNode {
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(2));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(3));
     let config = NodeConfig {
-        node_id: 1,
+        node_id: Some(1),
         node_epoch: 1,
         http_address: "http://127.0.0.1:4001".into(),
         protocol_addresses: std::collections::BTreeMap::from([(
             picomq_kafka::PROTOCOL_NAME.to_owned(),
             "127.0.0.1:19092".to_owned(),
         )]),
+        request_memory_bytes,
         ..Default::default()
     };
     let wal = ObjectWal::new(&config.cluster_id, &config.engine.wal_config, wal_storage);
-    PicoNode::start(config, sink, views, object_storage, Arc::new(wal))
+    PicoNode::start(config, sink, lookup, object_storage, Arc::new(wal))
         .await
         .unwrap()
 }
@@ -181,7 +190,7 @@ fn encode_request<T: Encodable>(
     version: i16,
     correlation_id: i32,
     body: &T,
-) -> Vec<u8> {
+) -> Bytes {
     let mut frame = BytesMut::new();
     let header = RequestHeader::default()
         .with_request_api_key(api_key as i16)
@@ -190,7 +199,7 @@ fn encode_request<T: Encodable>(
         .with_client_id(Some(StrBytes::from_static_str("test")));
     encode_request_header_into_buffer(&mut frame, &header).unwrap();
     body.encode(&mut frame, version).unwrap();
-    frame.to_vec()
+    frame.freeze()
 }
 
 fn kafka_batch(payload: &[u8]) -> Bytes {
@@ -237,7 +246,9 @@ async fn api_versions_handler_lists_supported_apis() {
             .with_client_software_name(StrBytes::from_static_str("picomq"))
             .with_client_software_version(StrBytes::from_static_str("0.1")),
     );
-    let outcome = dispatch(&broker, None, &host(), &req).await.unwrap();
+    let outcome = dispatch(&broker, None, &host(), &req, &reserved(&broker).await)
+        .await
+        .unwrap();
     let mut buf = match resolve(outcome).await {
         HandlerOutcome::Response(frame) => frame.0,
         _ => panic!("expected response"),
@@ -271,7 +282,17 @@ async fn advertised_produce_versions_below_three_are_still_refused() {
         .with_correlation_id(1);
     encode_request_header_into_buffer(&mut req, &header).unwrap();
 
-    assert!(dispatch(&broker, None, &host(), &req).await.is_err());
+    assert!(
+        dispatch(
+            &broker,
+            None,
+            &host(),
+            &req.freeze(),
+            &reserved(&broker).await
+        )
+        .await
+        .is_err()
+    );
 }
 
 #[tokio::test]
@@ -286,7 +307,7 @@ async fn future_api_versions_request_gets_the_supported_range() {
     encode_request_header_into_buffer(&mut req, &header).unwrap();
     ApiVersionsRequest::default().encode(&mut req, 3).unwrap();
 
-    let mut buf = response_body(&broker, &req).await;
+    let mut buf = response_body(&broker, &req.freeze()).await;
     ResponseHeader::decode(&mut buf, 0).unwrap();
     let response = ApiVersionsResponse::decode(&mut buf, 0).unwrap();
 
@@ -303,8 +324,14 @@ async fn resolve(outcome: HandlerOutcome) -> HandlerOutcome {
     }
 }
 
-async fn response_body(broker: &BrokerContext, req: &[u8]) -> Bytes {
-    match resolve(dispatch(broker, None, &host(), req).await.unwrap()).await {
+async fn response_body(broker: &BrokerContext, req: &Bytes) -> Bytes {
+    match resolve(
+        dispatch(broker, None, &host(), req, &reserved(broker).await)
+            .await
+            .unwrap(),
+    )
+    .await
+    {
         HandlerOutcome::Response(frame) => frame.0,
         _ => panic!("expected response"),
     }
@@ -327,7 +354,12 @@ async fn call_as<Request: Encodable, Response: Decodable + HeaderVersion>(
     request: &Request,
 ) -> Response {
     let frame = encode_request(api_key, version, 1, request);
-    let outcome = resolve(dispatch(broker, principal, &host(), &frame).await.unwrap()).await;
+    let outcome = resolve(
+        dispatch(broker, principal, &host(), &frame, &reserved(broker).await)
+            .await
+            .unwrap(),
+    )
+    .await;
     let HandlerOutcome::Response(frame) = outcome else {
         panic!("expected response");
     };
@@ -675,7 +707,444 @@ async fn listener_serves_api_versions() {
     server.abort();
 }
 
-fn handshake_request(version: i16, mechanism: &str, correlation_id: i32) -> Vec<u8> {
+#[tokio::test]
+async fn an_idle_connection_is_closed_when_the_node_needs_its_place_for_another() {
+    let connections = Connections::new(1, Duration::from_secs(600));
+    let listener = Listener::bind_limited(
+        picomq_metrics::ListenerKind::Kafka,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        1024,
+        None,
+        Some(connections.clone()),
+    )
+    .unwrap();
+    let addr = listener.local_addr();
+    let broker = Arc::new(test_broker().await);
+    let server =
+        tokio::spawn(KafkaListener::new(ListenerConfig::default(), broker).serve(listener));
+    let api_versions = |correlation_id| {
+        framed(&encode_request(
+            ApiKey::ApiVersions,
+            3,
+            correlation_id,
+            &ApiVersionsRequest::default()
+                .with_client_software_name(StrBytes::from_static_str("picomq"))
+                .with_client_software_version(StrBytes::from_static_str("0.1")),
+        ))
+    };
+
+    let mut first = TcpStream::connect(addr).await.unwrap();
+    first.write_all(&api_versions(1)).await.unwrap();
+    assert_eq!(correlation_id(&read_response(&mut first).await), 1);
+    assert_eq!(connections.count(), 1);
+
+    let mut second = TcpStream::connect(addr).await.unwrap();
+    second.write_all(&api_versions(2)).await.unwrap();
+    assert_eq!(correlation_id(&read_response(&mut second).await), 2);
+
+    let mut rest = Vec::new();
+    let closed = tokio::time::timeout(Duration::from_secs(5), first.read_to_end(&mut rest))
+        .await
+        .expect("the idle connection was not closed");
+    assert_eq!(closed.unwrap(), 0);
+    assert_eq!(connections.count(), 1);
+
+    server.abort();
+}
+
+async fn produce_payload(broker: &BrokerContext, topic: &str, payload: &[u8]) {
+    let produce = encode_request(
+        ApiKey::Produce,
+        10,
+        1,
+        &ProduceRequest::default().with_acks(1).with_topic_data(vec![
+            TopicProduceData::default()
+                .with_name(tn(topic))
+                .with_partition_data(vec![
+                    PartitionProduceData::default()
+                        .with_index(0)
+                        .with_records(Some(kafka_batch(payload))),
+                ]),
+        ]),
+    );
+
+    response_body(broker, &produce).await;
+}
+
+async fn fetched_offsets(
+    broker: &BrokerContext,
+    topic: &str,
+    max_bytes: i32,
+    partition_max_bytes: i32,
+) -> Vec<i64> {
+    fetched(broker, topic, max_bytes, partition_max_bytes)
+        .await
+        .0
+}
+
+async fn fetched(
+    broker: &BrokerContext,
+    topic: &str,
+    max_bytes: i32,
+    partition_max_bytes: i32,
+) -> (Vec<i64>, i32) {
+    use kafka_protocol::messages::FetchResponse;
+    use kafka_protocol::records::RecordBatchDecoder;
+
+    let fetch = encode_request(
+        ApiKey::Fetch,
+        12,
+        1,
+        &FetchRequest::default()
+            .with_max_wait_ms(0)
+            .with_min_bytes(1)
+            .with_max_bytes(max_bytes)
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(tn(topic))
+                    .with_partitions(vec![
+                        FetchPartition::default()
+                            .with_partition(0)
+                            .with_fetch_offset(0)
+                            .with_partition_max_bytes(partition_max_bytes),
+                    ]),
+            ]),
+    );
+    let mut buf = response_body(broker, &fetch).await;
+    ResponseHeader::decode(&mut buf, 1).unwrap();
+    let fetched = FetchResponse::decode(&mut buf, 12).unwrap();
+    let partition = &fetched.responses[0].partitions[0];
+    assert_eq!(partition.error_code, 0);
+
+    let mut records = partition.records.clone().unwrap();
+    let sets = RecordBatchDecoder::decode_all(&mut records).unwrap();
+    let offsets = sets
+        .iter()
+        .flat_map(|set| set.records.iter().map(|record| record.offset))
+        .collect();
+    (offsets, fetched.throttle_time_ms)
+}
+
+async fn sized_topic(broker: &BrokerContext) {
+    let create = Some(vec![
+        MetadataRequestTopic::default().with_name(Some(tn("sized"))),
+    ]);
+    metadata_topics(broker, 12, create).await;
+    for _ in 0..4 {
+        produce_payload(broker, "sized", &[7u8; 1000]).await;
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_without_room_for_its_response_carries_no_records_and_a_throttle_time() {
+    let broker = test_broker().await;
+    sized_topic(&broker).await;
+    let limit = broker.requests.budget().limit as usize;
+    let taken = broker.requests.reserve(limit - 64).await;
+
+    let refused = fetched(&broker, "sized", 1 << 20, 1 << 20).await;
+
+    assert_eq!(refused, (vec![], 1_000));
+    assert_eq!(broker.requests.budget().used, limit as u64 - 64);
+
+    drop(taken);
+    let served = fetched(&broker, "sized", 1 << 20, 1 << 20).await;
+
+    assert_eq!(served, (vec![0, 1, 2, 3], 0));
+    assert_eq!(broker.requests.budget().used, 0);
+}
+
+async fn fetched_topics(broker: &BrokerContext, topics: &[&str], max_bytes: i32) -> Vec<Vec<i64>> {
+    use kafka_protocol::messages::FetchResponse;
+    use kafka_protocol::records::RecordBatchDecoder;
+
+    let asked = topics.iter().map(|topic| {
+        FetchTopic::default()
+            .with_topic(tn(topic))
+            .with_partitions(vec![
+                FetchPartition::default()
+                    .with_partition(0)
+                    .with_fetch_offset(0)
+                    .with_partition_max_bytes(1 << 20),
+            ])
+    });
+    let fetch = encode_request(
+        ApiKey::Fetch,
+        12,
+        1,
+        &FetchRequest::default()
+            .with_max_wait_ms(0)
+            .with_min_bytes(1)
+            .with_max_bytes(max_bytes)
+            .with_topics(asked.collect()),
+    );
+    let mut buf = response_body(broker, &fetch).await;
+    ResponseHeader::decode(&mut buf, 1).unwrap();
+    let fetched = FetchResponse::decode(&mut buf, 12).unwrap();
+
+    let offsets = fetched.responses.iter().map(|topic| {
+        let partition = &topic.partitions[0];
+        assert_eq!(partition.error_code, 0);
+        assert_eq!(partition.high_watermark, 2);
+        let mut records = partition.records.clone().unwrap();
+        let sets = RecordBatchDecoder::decode_all(&mut records).unwrap();
+        sets.iter()
+            .flat_map(|set| set.records.iter().map(|record| record.offset))
+            .collect()
+    });
+    offsets.collect()
+}
+
+#[tokio::test]
+async fn only_the_first_partition_of_a_fetch_may_go_past_its_size() {
+    let broker = test_broker().await;
+    let topics = ["first", "second", "third"];
+    let create = topics
+        .iter()
+        .map(|topic| MetadataRequestTopic::default().with_name(Some(tn(topic))));
+    metadata_topics(&broker, 12, Some(create.collect())).await;
+    for topic in topics {
+        produce_payload(&broker, topic, &[7u8; 1000]).await;
+        produce_payload(&broker, topic, &[7u8; 1000]).await;
+    }
+    let none: Vec<i64> = Vec::new();
+
+    let small = fetched_topics(&broker, &topics, 10).await;
+    let one_and_a_half = fetched_topics(&broker, &topics, 1_500).await;
+    let two_and_a_half = fetched_topics(&broker, &topics, 5_000).await;
+
+    assert_eq!(small, [vec![0], none.clone(), none.clone()]);
+    assert_eq!(one_and_a_half, [vec![0], none.clone(), none.clone()]);
+    assert_eq!(two_and_a_half, [vec![0, 1], vec![0, 1], none]);
+}
+
+#[tokio::test]
+async fn a_request_whose_body_never_arrives_gives_its_memory_back() {
+    let broker = Arc::new(test_broker().await);
+    let config = ListenerConfig {
+        frame_idle: Duration::from_millis(300),
+        ..ListenerConfig::default()
+    };
+    let (addr, server) = serve_with(broker.clone(), config, None).await;
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(&100_000i32.to_be_bytes()).await.unwrap();
+    client.write_all(&[7u8; 10]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let held = broker.requests.budget().used;
+
+    assert!(closed(&mut client).await);
+
+    assert_eq!(held, 100_000);
+    assert_eq!(broker.requests.budget().used, 0);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_connection_that_has_not_authenticated_takes_no_request_memory() {
+    let (broker, _, _) = secured_broker().await;
+    let broker = Arc::new(broker);
+    let (addr, server) = serve(broker.clone()).await;
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(&100_000i32.to_be_bytes()).await.unwrap();
+    client.write_all(&[7u8; 10]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    assert_eq!(broker.requests.budget().used, 0);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_fetch_takes_half_of_the_request_memory_at_most() {
+    let broker = BrokerContext::new(&start_node_with(5_000).await, None);
+    sized_topic(&broker).await;
+
+    let fetched = fetched_offsets(&broker, "sized", 1 << 20, 1 << 20).await;
+
+    assert_eq!(fetched, [0, 1]);
+}
+
+#[tokio::test]
+async fn a_fetch_returns_whole_batches_up_to_the_partition_limit_and_always_the_first() {
+    let broker = test_broker().await;
+    sized_topic(&broker).await;
+
+    assert_eq!(
+        fetched_offsets(&broker, "sized", 1 << 20, 1 << 20).await,
+        [0, 1, 2, 3]
+    );
+    assert_eq!(
+        fetched_offsets(&broker, "sized", 1 << 20, 2500).await,
+        [0, 1]
+    );
+    assert_eq!(
+        fetched_offsets(&broker, "sized", 2500, 1 << 20).await,
+        [0, 1]
+    );
+    assert_eq!(fetched_offsets(&broker, "sized", 1 << 20, 10).await, [0]);
+}
+
+#[tokio::test]
+async fn requests_sent_ahead_on_one_connection_wait_together_not_in_turns() {
+    let broker = Arc::new(test_broker().await);
+    let create = Some(vec![
+        MetadataRequestTopic::default().with_name(Some(tn("idle"))),
+    ]);
+    metadata_topics(&broker, 12, create).await;
+    let (addr, server) = serve(broker.clone()).await;
+    let waiting = |correlation_id| {
+        encode_request(
+            ApiKey::Fetch,
+            12,
+            correlation_id,
+            &FetchRequest::default()
+                .with_max_wait_ms(1_000)
+                .with_min_bytes(1)
+                .with_topics(vec![
+                    FetchTopic::default()
+                        .with_topic(tn("idle"))
+                        .with_partitions(vec![
+                            FetchPartition::default()
+                                .with_partition(0)
+                                .with_fetch_offset(0),
+                        ]),
+                ]),
+        )
+    };
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let started = std::time::Instant::now();
+    for correlation_id in 0..40 {
+        client
+            .write_all(&framed(&waiting(correlation_id)))
+            .await
+            .unwrap();
+    }
+    for correlation_id in 0..40 {
+        assert_eq!(
+            correlation_id,
+            correlation(&read_response(&mut client).await)
+        );
+    }
+
+    assert!(started.elapsed() < Duration::from_millis(1_800));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_connection_has_only_its_window_of_bytes_in_the_node_at_once() {
+    let broker = Arc::new(test_broker().await);
+    let create = Some(vec![
+        MetadataRequestTopic::default().with_name(Some(tn("idle"))),
+    ]);
+    metadata_topics(&broker, 12, create).await;
+    let waiting = encode_request(
+        ApiKey::Fetch,
+        12,
+        1,
+        &FetchRequest::default()
+            .with_max_wait_ms(300)
+            .with_min_bytes(1)
+            .with_topics(vec![
+                FetchTopic::default()
+                    .with_topic(tn("idle"))
+                    .with_partitions(vec![
+                        FetchPartition::default()
+                            .with_partition(0)
+                            .with_fetch_offset(0),
+                    ]),
+            ]),
+    );
+    let config = ListenerConfig {
+        max_in_flight_bytes: waiting.len(),
+        ..ListenerConfig::default()
+    };
+    let (addr, server) = serve_with(broker.clone(), config, None).await;
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let started = std::time::Instant::now();
+    for _ in 0..3 {
+        client.write_all(&framed(&waiting)).await.unwrap();
+    }
+    for _ in 0..3 {
+        read_response(&mut client).await;
+    }
+
+    assert!(started.elapsed() >= Duration::from_millis(850));
+
+    server.abort();
+}
+
+fn correlation(frame: &Bytes) -> i32 {
+    i32::from_be_bytes(frame[..4].try_into().unwrap())
+}
+
+#[tokio::test]
+async fn a_connection_is_not_read_while_the_request_memory_is_full() {
+    let broker = Arc::new(test_broker().await);
+    let (addr, server) = serve(broker.clone()).await;
+    let req = encode_request(ApiKey::ApiVersions, 3, 42, &ApiVersionsRequest::default());
+    let taken = broker.requests.reserve(usize::MAX).await;
+
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    client.write_all(&framed(&req)).await.unwrap();
+    let mut probe = [0u8; 1];
+    let unanswered = tokio::time::timeout(Duration::from_millis(200), client.read(&mut probe));
+
+    assert!(unanswered.await.is_err());
+
+    drop(taken);
+
+    assert_eq!(correlation_id(&read_response(&mut client).await), 42);
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_produce_that_waited_for_request_memory_tells_the_client_to_slow_down() {
+    use kafka_protocol::messages::ProduceResponse;
+
+    let broker = test_broker().await;
+    let create = Some(vec![
+        MetadataRequestTopic::default().with_name(Some(tn("waited"))),
+    ]);
+    metadata_topics(&broker, 12, create).await;
+    let produce = encode_request(
+        ApiKey::Produce,
+        10,
+        1,
+        &ProduceRequest::default().with_acks(1).with_topic_data(vec![
+            TopicProduceData::default()
+                .with_name(tn("waited"))
+                .with_partition_data(vec![
+                    PartitionProduceData::default()
+                        .with_index(0)
+                        .with_records(Some(kafka_batch(b"value"))),
+                ]),
+        ]),
+    );
+
+    for (waited, throttle_time_ms) in [(0, 0), (300, 300), (5_000, 1_000)] {
+        let mut reservation = broker.requests.reserve(0).await;
+        reservation.waited = Duration::from_millis(waited);
+        let outcome = dispatch(&broker, None, &host(), &produce, &Arc::new(reservation)).await;
+        let HandlerOutcome::Response(frame) = resolve(outcome.unwrap()).await else {
+            panic!("expected response");
+        };
+        let mut buf = frame.0;
+        ResponseHeader::decode(&mut buf, 1).unwrap();
+        let response = ProduceResponse::decode(&mut buf, 10).unwrap();
+
+        assert_eq!(response.responses[0].partition_responses[0].error_code, 0);
+        assert_eq!(response.throttle_time_ms, throttle_time_ms);
+    }
+}
+
+fn handshake_request(version: i16, mechanism: &str, correlation_id: i32) -> Bytes {
     use kafka_protocol::messages::SaslHandshakeRequest;
 
     encode_request(
@@ -690,7 +1159,7 @@ fn plain_token(username: &str, password: &str) -> Vec<u8> {
     format!("\0{username}\0{password}").into_bytes()
 }
 
-fn authenticate_request(username: &str, password: &str, correlation_id: i32) -> Vec<u8> {
+fn authenticate_request(username: &str, password: &str, correlation_id: i32) -> Bytes {
     use kafka_protocol::messages::SaslAuthenticateRequest;
 
     encode_request(
@@ -719,7 +1188,7 @@ fn decode_authenticate(mut frame: Bytes) -> kafka_protocol::messages::SaslAuthen
     SaslAuthenticateResponse::decode(&mut frame, 2).unwrap()
 }
 
-fn metadata_request(correlation_id: i32) -> Vec<u8> {
+fn metadata_request(correlation_id: i32) -> Bytes {
     encode_request(
         ApiKey::Metadata,
         12,
@@ -1875,9 +2344,15 @@ async fn listener_pipeline_survives_acks_zero() {
             ]))
             .with_allow_auto_topic_creation(true),
     );
-    dispatch(&broker, None, &host(), &metadata_req)
-        .await
-        .unwrap();
+    dispatch(
+        &broker,
+        None,
+        &host(),
+        &metadata_req,
+        &reserved(&broker).await,
+    )
+    .await
+    .unwrap();
     let (addr, server) = serve(Arc::new(broker)).await;
 
     let produce_req = encode_request(
@@ -1942,7 +2417,14 @@ async fn find_coordinator_probe_creates_nothing() {
     assert_eq!(found.node_id.0, 1);
 
     let group_log = picomq_server::GroupCoordinator::log("probe");
-    assert!(broker.views.load().state.get_kv(&group_log.key()).is_none());
+    assert!(
+        broker
+            .service
+            .stream_id(&group_log)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     let fetch = encode_request(
         ApiKey::OffsetFetch,
@@ -1961,7 +2443,14 @@ async fn find_coordinator_probe_creates_nothing() {
     let fetched = OffsetFetchResponse::decode(&mut buf, 7).unwrap();
     assert_eq!(fetched.error_code, 0);
     assert_eq!(fetched.topics[0].partitions[0].committed_offset, -1);
-    assert!(broker.views.load().state.get_kv(&group_log.key()).is_none());
+    assert!(
+        broker
+            .service
+            .stream_id(&group_log)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 /// Join, rebalance, fencing, and expiry across two members.
@@ -2104,7 +2593,7 @@ fn join_request(
     metadata: &'static [u8],
     session_timeout_ms: i32,
     correlation_id: i32,
-) -> Vec<u8> {
+) -> Bytes {
     use kafka_protocol::messages::join_group_request::JoinGroupRequestProtocol;
     use kafka_protocol::messages::{GroupId, JoinGroupRequest};
 
@@ -2139,7 +2628,7 @@ fn sync_request(
     generation_id: i32,
     assignments: Vec<kafka_protocol::messages::sync_group_request::SyncGroupRequestAssignment>,
     correlation_id: i32,
-) -> Vec<u8> {
+) -> Bytes {
     use kafka_protocol::messages::{GroupId, SyncGroupRequest};
 
     encode_request(
@@ -2168,7 +2657,7 @@ fn heartbeat_request(
     member_id: StrBytes,
     generation_id: i32,
     correlation_id: i32,
-) -> Vec<u8> {
+) -> Bytes {
     use kafka_protocol::messages::{GroupId, HeartbeatRequest};
 
     encode_request(
@@ -2265,16 +2754,26 @@ async fn a_superseded_sync_gets_no_response() {
     let mut first = {
         let broker = Arc::clone(&broker);
         let req = sync_request("pair", newcomer.clone(), 2, vec![], 12);
-        tokio::spawn(
-            async move { resolve(dispatch(&broker, None, &host(), &req).await.unwrap()).await },
-        )
+        tokio::spawn(async move {
+            resolve(
+                dispatch(&broker, None, &host(), &req, &reserved(&broker).await)
+                    .await
+                    .unwrap(),
+            )
+            .await
+        })
     };
     let mut second = {
         let broker = Arc::clone(&broker);
         let req = sync_request("pair", newcomer.clone(), 2, vec![], 13);
-        tokio::spawn(
-            async move { resolve(dispatch(&broker, None, &host(), &req).await.unwrap()).await },
-        )
+        tokio::spawn(async move {
+            resolve(
+                dispatch(&broker, None, &host(), &req, &reserved(&broker).await)
+                    .await
+                    .unwrap(),
+            )
+            .await
+        })
     };
     let first_to_resolve = async {
         tokio::select! {
@@ -3251,7 +3750,7 @@ async fn topic_configs_describe_and_change_settings() {
 }
 
 #[tokio::test]
-async fn delete_records_checks_offsets_and_times_out_before_upload() {
+async fn delete_records_checks_offsets_and_trims_before_the_upload() {
     use kafka_protocol::messages::delete_records_request::{
         DeleteRecordsPartition, DeleteRecordsTopic,
     };
@@ -3311,7 +3810,7 @@ async fn delete_records_checks_offsets_and_times_out_before_upload() {
     response_body(&broker, &produce).await;
 
     let response = call(&broker, ApiKey::DeleteRecords, 2, &delete("logs", -1)).await;
-    assert_eq!(result(response), (7, -1));
+    assert_eq!(result(response), (0, 1));
 }
 
 #[tokio::test]
@@ -3690,7 +4189,7 @@ async fn create_topics_refuses_the_reserved_namespace() {
     ResponseHeader::decode(&mut buf, 1).unwrap();
     let refused = CreateTopicsResponse::decode(&mut buf, 5).unwrap();
     assert_eq!(refused.topics[0].error_code, 17);
-    assert!(broker.topics.kafka_topics().is_empty());
+    assert!(broker.topics.kafka_topics().await.unwrap().is_empty());
 
     let metadata_req = encode_request(
         ApiKey::Metadata,
@@ -3706,7 +4205,7 @@ async fn create_topics_refuses_the_reserved_namespace() {
     ResponseHeader::decode(&mut buf, 1).unwrap();
     let metadata = MetadataResponse::decode(&mut buf, 12).unwrap();
     assert_eq!(metadata.topics[0].error_code, 17);
-    assert!(broker.topics.kafka_topics().is_empty());
+    assert!(broker.topics.kafka_topics().await.unwrap().is_empty());
 
     let mut buf = response_body(&broker, &create("a_b")).await;
     ResponseHeader::decode(&mut buf, 1).unwrap();
@@ -3823,13 +4322,82 @@ async fn a_request_claiming_more_entries_than_it_carries_fails_without_reserving
         1,
         7,
         &MetadataRequest::default().with_topics(Some(Vec::new())),
-    );
+    )
+    .to_vec();
     let count = frame.len() - 4;
     frame[count..].copy_from_slice(&i32::MAX.to_be_bytes());
+    let frame = Bytes::from(frame);
     LARGEST.with(|largest| largest.set(0));
 
-    assert!(dispatch(&broker, None, &host(), &frame).await.is_err());
+    assert!(
+        dispatch(&broker, None, &host(), &frame, &reserved(&broker).await)
+            .await
+            .is_err()
+    );
 
     let largest = LARGEST.with(Cell::get);
     assert!(largest < 1 << 20, "reserved {largest} bytes for a lie");
+}
+
+async fn serve_probed(tls: Option<Tls>, probe_tls: bool) -> (Arc<Probe>, SocketAddr) {
+    let node = start_node().await;
+    let listener = Listener::bind(
+        picomq_metrics::ListenerKind::Kafka,
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        1024,
+        tls,
+    )
+    .unwrap();
+    let addr = listener.local_addr();
+    let probe = Arc::new(Probe::new(&node, &addr.to_string(), probe_tls));
+    let broker = BrokerContext::new(&node, Some(node.authorizer())).with_probe(probe.clone());
+    tokio::spawn(KafkaListener::new(ListenerConfig::default(), Arc::new(broker)).serve(listener));
+
+    (probe, addr)
+}
+
+#[tokio::test]
+async fn a_probe_answers_when_its_address_reaches_the_node_it_was_made_for() {
+    let (probe, _) = serve_probed(None, false).await;
+
+    assert!(probe.answers().await);
+}
+
+#[tokio::test]
+async fn a_probe_does_not_answer_when_its_address_reaches_another_node() {
+    let (_, other) = serve_probed(None, false).await;
+    let node = start_node().await;
+    let probe = Probe::new(&node, &other.to_string(), false);
+
+    assert!(!probe.answers().await);
+}
+
+#[tokio::test]
+async fn a_probe_does_not_answer_when_nothing_listens_at_its_address() {
+    let node = start_node().await;
+    let probe = Probe::new(&node, "127.0.0.1:9", false);
+
+    assert!(!probe.answers().await);
+}
+
+#[tokio::test]
+async fn a_probe_reaches_a_tls_listener_whichever_way_it_tries_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let authority = Authority::new().unwrap();
+    let config = || {
+        authority
+            .issue(&["localhost"])
+            .unwrap()
+            .write(dir.path())
+            .unwrap()
+    };
+
+    let (probe, _) = serve_probed(Some(Tls::load(config()).unwrap()), true).await;
+    assert!(probe.answers().await);
+
+    let (probe, _) = serve_probed(Some(Tls::load(config()).unwrap()), false).await;
+    assert!(probe.answers().await);
+
+    let (probe, _) = serve_probed(None, true).await;
+    assert!(probe.answers().await);
 }

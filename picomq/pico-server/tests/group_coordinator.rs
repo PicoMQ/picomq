@@ -1,43 +1,42 @@
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use picomq_auth::{Access, Operation, ReadWrite, ResourceSet, Scope};
 use picomq_core::topic::TopicId;
-use picomq_metadata::{CommandSink, LocalSink, ViewPublisher};
+use picomq_metadata::{CommandSink, Lookup, MemoryStore};
 use picomq_server::wal::ObjectWal;
 use picomq_server::{
     CommittedOffset, CreateCommand, GroupCoordinator, GroupError, GroupState, JoinInput,
-    JoinOutcome, JoinProtocol, Joined, MemberFence, MemberRole, Membership, NodeConfig,
-    OffsetCommit, Partition, PicoNode, SyncInput, SyncOutcome,
+    JoinOutcome, JoinProtocol, Joined, Location, MemberFence, MemberRole, Membership, NodeConfig,
+    OffsetCommit, OwnershipService, Partition, PicoNode, SyncInput, SyncOutcome,
 };
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait};
 use tokio::task::JoinHandle;
 
-async fn start_node(
-    node_id: i32,
-    sink: Arc<dyn CommandSink>,
-    views: Arc<ViewPublisher>,
-) -> PicoNode {
+async fn start_node(node_id: i32, sink: Arc<dyn CommandSink>, lookup: Arc<Lookup>) -> PicoNode {
     let object_storage: Arc<dyn ObjectStorageTrait> =
         Arc::new(MemoryObjectStorage::new((node_id * 2) as i16));
     let wal_storage: Arc<dyn ObjectStorageTrait> =
         Arc::new(MemoryObjectStorage::new((node_id * 2 + 1) as i16));
     let config = NodeConfig {
-        node_id,
+        node_id: Some(node_id),
         node_epoch: 1,
         http_address: format!("http://127.0.0.1:{}", 4000 + node_id),
         ..Default::default()
     };
     let wal = ObjectWal::new(&config.cluster_id, &config.engine.wal_config, wal_storage);
-    PicoNode::start(config, sink, views, object_storage, Arc::new(wal))
+    PicoNode::start(config, sink, lookup, object_storage, Arc::new(wal))
         .await
         .unwrap()
 }
 
-fn listed(groups: &GroupCoordinator, scope: Option<&Scope>) -> Vec<String> {
+async fn listed(groups: &GroupCoordinator, scope: Option<&Scope>) -> Vec<String> {
     groups
         .list(scope, "", None, 1_000)
+        .await
+        .unwrap()
         .items
         .into_iter()
         .map(|(id, _)| id)
@@ -198,8 +197,8 @@ async fn refused(groups: &Arc<GroupCoordinator>, scope: &Scope) -> Vec<&'static 
 
 #[tokio::test]
 async fn every_group_call_needs_its_right_on_the_group() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
     groups
         .commit_offsets(None, "billing-eu", None, &[commit(partition(1), 7)])
@@ -258,7 +257,9 @@ async fn every_group_call_needs_its_right_on_the_group() {
 
     for (scope, expected) in [(&consumer, true), (&deleter, true), (&stranger, false)] {
         assert_eq!(
-            listed(&groups, Some(scope)).contains(&"billing-eu".to_owned()),
+            listed(&groups, Some(scope))
+                .await
+                .contains(&"billing-eu".to_owned()),
             expected
         );
         let coordinated = groups.coordinated(Some(scope)).await;
@@ -272,11 +273,61 @@ async fn every_group_call_needs_its_right_on_the_group() {
 }
 
 #[tokio::test]
-async fn find_coordinator_is_the_owner_of_the_group_stream() {
-    let (sink, views) = LocalSink::new();
+async fn every_node_names_the_same_coordinator_for_a_group_that_does_not_exist() {
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let node1 = start_node(1, sink.clone(), views.clone()).await;
-    let node2 = start_node(2, sink.clone(), views.clone()).await;
+    let node1 = start_node(1, sink.clone(), lookup.clone()).await;
+    let node2 = start_node(2, sink.clone(), lookup.clone()).await;
+
+    let mut named = BTreeSet::new();
+    for group in ["orders", "billing", "audit", "search", "mail", "jobs"] {
+        let first = node1.groups().find_coordinator(None, group).await;
+        let second = node2.groups().find_coordinator(None, group).await;
+
+        assert_eq!(first, second, "{group}");
+        named.insert(first.unwrap());
+    }
+    assert_eq!(named, BTreeSet::from([1, 2]));
+
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn a_group_that_does_not_exist_is_located_at_its_coordinator() {
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let sink: Arc<dyn CommandSink> = Arc::new(sink);
+    let node1 = start_node(1, sink.clone(), lookup.clone()).await;
+    let node2 = start_node(2, sink.clone(), lookup.clone()).await;
+    let mut names = (0..).map(|candidate| format!("g{candidate}"));
+    let group = loop {
+        let name = names.next().expect("names do not run out");
+        if node1.groups().find_coordinator(None, &name).await == Ok(2) {
+            break name;
+        }
+    };
+    let log = GroupCoordinator::log(&group);
+
+    let from_first = node1.ownership().owner_of(&log).await.unwrap();
+    let from_second = node2.ownership().owner_of(&log).await.unwrap();
+
+    assert_eq!(from_first.stream_id, None);
+    assert!(matches!(
+        from_first.location,
+        Location::Remote { node_id: 2, .. }
+    ));
+    assert_eq!(from_second.location, Location::Local);
+
+    node1.close().await;
+    node2.close().await;
+}
+
+#[tokio::test]
+async fn find_coordinator_is_the_owner_of_the_group_stream() {
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let sink: Arc<dyn CommandSink> = Arc::new(sink);
+    let node1 = start_node(1, sink.clone(), lookup.clone()).await;
+    let node2 = start_node(2, sink.clone(), lookup.clone()).await;
 
     node1
         .groups()
@@ -297,10 +348,12 @@ async fn find_coordinator_is_the_owner_of_the_group_stream() {
 
 #[tokio::test]
 async fn every_node_lists_every_group() {
-    let (sink, views) = LocalSink::new();
+    let store = Arc::new(MemoryStore::new());
+    let (sink, lookup) = store.sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let node1 = start_node(1, sink.clone(), views.clone()).await;
-    let node2 = start_node(2, sink.clone(), views.clone()).await;
+    let node1 = start_node(1, sink.clone(), lookup.clone()).await;
+    let (sink2, lookup2) = store.sink().await;
+    let node2 = start_node(2, Arc::new(sink2), lookup2).await;
 
     node1
         .groups()
@@ -314,7 +367,7 @@ async fn every_node_lists_every_group() {
         .unwrap();
 
     for node in [&node1, &node2] {
-        assert_eq!(listed(&node.groups(), None), ["a/b", "orders"]);
+        assert_eq!(listed(&node.groups(), None).await, ["a/b", "orders"]);
     }
 
     node1.close().await;
@@ -323,8 +376,8 @@ async fn every_node_lists_every_group() {
 
 #[tokio::test]
 async fn offsets_replay_into_a_fresh_coordinator() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
 
     node.groups()
         .commit_offsets(None, "orders", None, &[commit(partition(1), 42)])
@@ -332,12 +385,12 @@ async fn offsets_replay_into_a_fresh_coordinator() {
         .unwrap();
 
     let restarted = GroupCoordinator::new(
-        node.config().node_id,
+        node.node_id(),
         node.config().max_groups,
         node.service(),
         node.topics(),
         node.ownership(),
-        node.views(),
+        node.metadata().clone(),
     );
     let fetched = restarted
         .fetch_offsets(None, "orders", Some(&[partition(1), partition(2)]))
@@ -362,8 +415,8 @@ async fn offsets_replay_into_a_fresh_coordinator() {
 
 #[tokio::test]
 async fn subscribed_members_receive_a_server_side_assignment() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
     let all = ["/a", "/b", "/c", "/d"];
 
@@ -467,8 +520,8 @@ async fn subscribed_members_receive_a_server_side_assignment() {
 
 #[tokio::test]
 async fn subscriptions_only_receive_their_own_streams() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
 
     let first = groups.join(None, join("g", "", subscribed(&["/x"]))).await;
@@ -486,8 +539,8 @@ async fn subscriptions_only_receive_their_own_streams() {
 
 #[tokio::test]
 async fn client_members_elect_a_leader_and_distribute_opaque_assignments() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
 
     let first = groups
@@ -594,8 +647,8 @@ async fn client_members_elect_a_leader_and_distribute_opaque_assignments() {
 
 #[tokio::test]
 async fn a_group_keeps_one_membership_mode_until_empty() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
 
     let first = groups.join(None, join("g", "", subscribed(&["/x"]))).await;
@@ -627,8 +680,8 @@ async fn a_group_keeps_one_membership_mode_until_empty() {
 
 #[tokio::test]
 async fn snapshots_drop_offsets_of_deleted_topics() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let topics = node.topics();
 
     let kept = topics
@@ -672,8 +725,8 @@ async fn snapshots_drop_offsets_of_deleted_topics() {
 
 #[tokio::test]
 async fn offset_deletes_survive_replay_and_snapshots() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
 
     groups
@@ -692,12 +745,12 @@ async fn offset_deletes_survive_replay_and_snapshots() {
 
     let replayed = || {
         GroupCoordinator::new(
-            node.config().node_id,
+            node.node_id(),
             node.config().max_groups,
             node.service(),
             node.topics(),
             node.ownership(),
-            node.views(),
+            node.metadata().clone(),
         )
     };
     let fetched = replayed()
@@ -725,8 +778,8 @@ async fn offset_deletes_survive_replay_and_snapshots() {
 
 #[tokio::test]
 async fn groups_delete_only_when_empty() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
 
     assert_eq!(
@@ -750,10 +803,10 @@ async fn groups_delete_only_when_empty() {
         .leave(None, "g", &[(member.member_id.clone(), None)])
         .await
         .unwrap();
-    assert_eq!(listed(&groups, None), ["g"]);
+    assert_eq!(listed(&groups, None).await, ["g"]);
     groups.delete(None, "g").await.unwrap();
 
-    assert!(listed(&groups, None).is_empty());
+    assert!(listed(&groups, None).await.is_empty());
     assert_eq!(
         groups.delete(None, "g").await,
         Err(GroupError::GroupNotFound)
@@ -771,15 +824,15 @@ async fn groups_delete_only_when_empty() {
 
 #[tokio::test]
 async fn a_node_holds_at_most_its_configured_groups() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = GroupCoordinator::new(
-        node.config().node_id,
+        node.node_id(),
         2,
         node.service(),
         node.topics(),
         node.ownership(),
-        node.views(),
+        node.metadata().clone(),
     );
 
     for group in ["a", "b"] {
@@ -796,8 +849,8 @@ async fn a_node_holds_at_most_its_configured_groups() {
 
 #[tokio::test]
 async fn unfenced_commits_wait_for_an_empty_group() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
     let member = groups.join(None, join("g", "", subscribed(&["/a"]))).await;
 
@@ -867,8 +920,8 @@ fn spawn_sync(
 
 #[tokio::test]
 async fn a_leave_during_a_rebalance_completes_the_pending_joins() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
     let first = stable_member(&groups, "g").await;
 
@@ -894,8 +947,8 @@ async fn a_leave_during_a_rebalance_completes_the_pending_joins() {
 
 #[tokio::test]
 async fn a_newer_join_supersedes_the_pending_one() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
     let first = stable_member(&groups, "g").await;
 
@@ -939,8 +992,8 @@ async fn a_newer_join_supersedes_the_pending_one() {
 
 #[tokio::test]
 async fn a_newer_sync_supersedes_the_pending_one() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
     let leader = stable_member(&groups, "g").await;
 
@@ -974,20 +1027,33 @@ async fn a_newer_sync_supersedes_the_pending_one() {
     node.close().await;
 }
 
+async fn coordinated_by(node: &PicoNode, coordinator: i32) -> String {
+    for candidate in 0.. {
+        let group = format!("g{candidate}");
+        if node.groups().find_coordinator(None, &group).await == Ok(coordinator) {
+            return group;
+        }
+    }
+    unreachable!()
+}
+
 #[tokio::test]
 async fn a_group_on_a_fenced_node_waits_for_its_log_to_be_recovered() {
-    let (sink, views) = LocalSink::new();
+    let store = Arc::new(MemoryStore::new());
+    let (sink, lookup) = store.sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
-    let node1 = start_node(1, sink.clone(), views.clone()).await;
-    let node2 = start_node(2, sink.clone(), views.clone()).await;
+    let node1 = start_node(1, sink.clone(), lookup.clone()).await;
+    let (sink2, lookup2) = store.sink().await;
+    let node2 = start_node(2, Arc::new(sink2), lookup2).await;
 
+    let group = coordinated_by(&node1, 2).await;
     let created = node2
         .groups()
-        .join(None, join("g", "", client("consumer", "range", "a")))
+        .join(None, join(&group, "", client("consumer", "range", "a")))
         .await;
     assert!(created.result.is_ok());
 
-    let heartbeats = views.load().state.nodes()[&2].heartbeats;
+    let heartbeats = lookup.local().nodes()[&2].heartbeats;
     node1
         .metadata()
         .fence_node(2, node2.metadata().node_epoch(), heartbeats)
@@ -1000,7 +1066,7 @@ async fn a_group_on_a_fenced_node_waits_for_its_log_to_be_recovered() {
             None,
             JoinInput {
                 require_known_member_id: true,
-                ..join("g", "", client("consumer", "range", "b"))
+                ..join(&group, "", client("consumer", "range", "b"))
             },
         )
         .await;
@@ -1015,8 +1081,8 @@ async fn a_group_on_a_fenced_node_waits_for_its_log_to_be_recovered() {
 
 #[tokio::test]
 async fn an_expired_member_departs_and_the_rebalance_completes_without_it() {
-    let (sink, views) = LocalSink::new();
-    let node = start_node(1, Arc::new(sink), views).await;
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
+    let node = start_node(1, Arc::new(sink), lookup).await;
     let groups = node.groups();
 
     let first = groups

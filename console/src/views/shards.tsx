@@ -4,7 +4,7 @@ import { useState } from 'preact/hooks'
 
 import { nodes } from '../api/nodes'
 import { usePages } from '../api/query'
-import { createTransfer, transfers, type Log, type Transfer } from '../api/transfers'
+import { createTransfer, shards, type Shard } from '../api/shards'
 import { Button } from '../components/button'
 import { Input, Select, numberOf } from '../components/control'
 import { Dialog } from '../components/dialog'
@@ -13,31 +13,21 @@ import { List } from '../components/list'
 import type { Column } from '../components/table'
 import { Toolbar } from '../components/toolbar'
 import { View } from '../components/view'
-import { page, topicPage, withQuery } from '../location'
+import * as format from '../format'
 import { nodeLink } from './nodes'
 
-const COLUMNS: Column<Transfer>[] = [
-  { name: 'log', header: 'Log', cell: (transfer) => log(transfer.log) },
-  { name: 'from', header: 'From', width: '10rem', cell: (transfer) => nodeLink(transfer.fromNode) },
-  { name: 'to', header: 'To', width: '10rem', cell: (transfer) => nodeLink(transfer.toNode) },
+const COLUMNS: Column<Shard>[] = [
+  { name: 'shard', header: 'Shard', width: '8rem', kind: 'number', cell: (shard) => shard.shard },
+  { name: 'node', header: 'Node', width: '10rem', cell: (shard) => nodeLink(shard.nodeId, 'free') },
+  { name: 'epoch', header: 'Epoch', kind: 'number', cell: (shard) => format.count(shard.epoch) },
 ]
 
-function log(moved: Log) {
-  if (moved === null) {
-    return 'deleted log'
-  }
-  if ('group' in moved) {
-    return <a href={page('groups', moved.group)}>group {moved.group}</a>
-  }
-  return <a href={withQuery(topicPage(moved.topic), {}, { partition: moved.partition })}>{`${moved.topic} partition ${moved.partition}`}</a>
-}
-
-export default function Transfers() {
-  const pages = usePages(transfers())
+export default function Shards() {
+  const pages = usePages(shards())
   const [moving, setMoving] = useState(false)
 
   return (
-    <View trail={[{ label: 'Transfers' }]}>
+    <View trail={[{ label: 'Shards' }]}>
       <Toolbar
         actions={
           <>
@@ -49,7 +39,7 @@ export default function Transfers() {
           </>
         }
       />
-      <List pages={pages} columns={COLUMNS} rowKey={(transfer) => key(transfer)} noun="transfer" />
+      <List pages={pages} columns={COLUMNS} rowKey={(shard) => String(shard.shard)} noun="shard" />
       <Dialog title="Move partition" open={moving} onClose={() => setMoving(false)}>
         <Move onDone={() => setMoving(false)} />
       </Dialog>
@@ -57,23 +47,16 @@ export default function Transfers() {
   )
 }
 
-function key(transfer: Transfer): string {
-  if (transfer.log === null) {
-    return `deleted:${transfer.fromNode}:${transfer.toNode}`
-  }
-  return 'group' in transfer.log ? `group:${transfer.log.group}` : `${transfer.log.topic}:${transfer.log.partition}`
-}
-
 function Move({ onDone }: { onDone: () => void }) {
   const client = useQueryClient()
-  const targets = usePages(nodes(false))
+  const targets = usePages(nodes('active'))
   const { draft, edit } = useDraft({ topic: '', partition: '', toNode: '' })
 
   const mutation = useMutation({
     mutationFn: () =>
       createTransfer({ topic: draft.topic.trim(), partition: numberOf(draft.partition), toNode: Number(draft.toNode) }),
     onSuccess: () => {
-      void client.invalidateQueries({ queryKey: ['transfers'] })
+      void client.invalidateQueries({ queryKey: ['shards'] })
       onDone()
     },
   })
@@ -93,9 +76,9 @@ function Move({ onDone }: { onDone: () => void }) {
       <Label text="Partition, empty for a single-partition topic">
         <Input type="number" min={0} value={draft.partition} onInput={edit('partition')} />
       </Label>
-      <Label text="To node">
+      <Label text="To node, which takes the whole shard the partition is in">
         <Select value={draft.toNode} required onChange={edit('toNode')}>
-          <option value="">Choose a running node</option>
+          <option value="">Choose an active node</option>
           {targets.items.map((node) => (
             <option key={node.nodeId} value={String(node.nodeId)}>
               node {node.nodeId}

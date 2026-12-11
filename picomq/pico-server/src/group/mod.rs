@@ -12,13 +12,17 @@ use crate::log::Log;
 use crate::page::{self, Page};
 use crate::partition::Partition;
 use crate::topics::Topics;
-use crate::{ErrorKind, MetadataOwnershipService, OffsetToken, OwnershipService, S3StreamService};
+use crate::types::Location;
+use crate::{
+    ErrorKind, MetadataOwnershipService, OffsetToken, OwnershipService, S3StreamService,
+    ServiceError,
+};
 use bytes::Bytes;
 use picomq_auth::{Operation, Scope};
 use picomq_common::name::canonical;
 use picomq_core::record::LogRecord;
 use picomq_core::topic::TopicId;
-use picomq_metadata::ViewPublisher;
+use picomq_metadata::MetadataNodeHandle;
 use tokio::sync::{Mutex, oneshot};
 
 pub type StreamName = Arc<str>;
@@ -209,7 +213,7 @@ pub struct GroupCoordinator {
     service: Arc<S3StreamService>,
     topics: Arc<Topics>,
     ownership: Arc<MetadataOwnershipService>,
-    views: Arc<ViewPublisher>,
+    metadata: MetadataNodeHandle,
     groups: StdMutex<HashMap<String, Arc<Mutex<Group>>>>,
 }
 
@@ -220,7 +224,7 @@ impl GroupCoordinator {
         service: Arc<S3StreamService>,
         topics: Arc<Topics>,
         ownership: Arc<MetadataOwnershipService>,
-        views: Arc<ViewPublisher>,
+        metadata: MetadataNodeHandle,
     ) -> Arc<Self> {
         Arc::new(Self {
             node_id,
@@ -228,7 +232,7 @@ impl GroupCoordinator {
             service,
             topics,
             ownership,
-            views,
+            metadata,
             groups: StdMutex::new(HashMap::new()),
         })
     }
@@ -249,12 +253,12 @@ impl GroupCoordinator {
             .owner_of(&Self::log(group_id))
             .await
             .map_err(|_| GroupError::CoordinatorNotAvailable)?;
-        if owner.local {
-            return Ok(self.node_id);
+
+        match owner.location {
+            Location::Local => Ok(self.node_id),
+            Location::Remote { node_id, .. } => Ok(node_id),
+            Location::Unavailable => Err(GroupError::CoordinatorNotAvailable),
         }
-        owner
-            .owner_node_id
-            .ok_or(GroupError::CoordinatorNotAvailable)
     }
 
     pub async fn join(self: &Arc<Self>, scope: Option<&Scope>, input: JoinInput) -> JoinOutcome {
@@ -669,7 +673,9 @@ impl GroupCoordinator {
             return Err(GroupError::NonEmpty);
         }
 
-        self.service.destroy_log(&Self::log(group_id)).await;
+        if let Err(error) = self.service.destroy_log(&Self::log(group_id)).await {
+            tracing::warn!(%error, group_id, "group log not deleted");
+        }
         self.groups.lock().expect("group map lock").remove(group_id);
 
         Ok(())
@@ -775,22 +781,26 @@ impl GroupCoordinator {
         })
     }
 
-    pub fn list(
+    pub async fn list(
         &self,
         scope: Option<&Scope>,
         prefix: &str,
         after: Option<&str>,
         limit: usize,
-    ) -> Page<String, ()> {
+    ) -> Result<Page<String, ()>, ServiceError> {
         let ids = Log::groups(
-            &self.views.load().state,
+            self.metadata.lookup(),
             prefix,
             after,
             page::fetch_count(limit),
-        );
-        Page::scan(ids.into_iter().map(|id| (id, ())), limit, |id, _| {
-            authorize(scope, Operation::DescribeGroup, id).is_ok()
-        })
+        )
+        .await?;
+
+        Ok(Page::scan(
+            ids.into_iter().map(|id| (id, ())),
+            limit,
+            |id, _| authorize(scope, Operation::DescribeGroup, id).is_ok(),
+        ))
     }
 
     pub async fn listed_groups(
@@ -938,13 +948,14 @@ impl GroupCoordinator {
         let log = Self::log(group_id);
         if create {
             self.service
-                .create_local_log(&log)
+                .create_group(group_id)
                 .await
                 .map_err(|_| GroupError::CoordinatorNotAvailable)?;
         } else if self
             .service
             .stream_id(&log)
-            .map_err(|_| GroupError::NotCoordinator)?
+            .await
+            .map_err(|_| GroupError::CoordinatorNotAvailable)?
             .is_none()
         {
             return Err(GroupError::GroupNotFound);
@@ -954,8 +965,10 @@ impl GroupCoordinator {
             .owner_of(&log)
             .await
             .map_err(|_| GroupError::NotCoordinator)?;
-        if !owner.local || owner.stream_id.is_none() {
-            return Err(GroupError::NotCoordinator);
+        match owner.location {
+            Location::Local if owner.stream_id.is_some() => {}
+            Location::Unavailable => return Err(GroupError::CoordinatorNotAvailable),
+            Location::Local | Location::Remote { .. } => return Err(GroupError::NotCoordinator),
         }
         let epoch = self
             .service

@@ -1,24 +1,19 @@
-use std::collections::HashMap;
-use std::ops::Range;
-use std::sync::{Arc, Mutex};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Duration;
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
 use picomq_common::name::canonical;
 use picomq_common::now_ms;
 use picomq_core::producer::ProducerDecision;
 use picomq_core::record::{LogRecord, StreamRecord};
 use picomq_core::topic::{
-    ClosedBy, Retention, Topic, TopicError, TopicId, TopicName, deadline_of, is_kafka_name,
+    ClosedBy, Topic, TopicError, TopicId, TopicName, TopicState, deadline_of, is_kafka_name,
 };
-use picomq_metadata::{MetadataKvClient, MetadataState, ViewPublisher};
-use tokio::sync::RwLock;
+use picomq_metadata::{CatalogKey, CatalogRow, Expected, Listing, MetadataNodeHandle};
 
-use crate::codec::{
-    expect_end, expect_version, get_bytes, get_opt_i64, get_opt_u64, get_str, get_u8, get_u32,
-    get_u64, put_opt_i64, put_opt_u64, put_str,
-};
 use crate::error::{ErrorKind, ServiceError, at_offset};
+use crate::locks::Locks;
 use crate::log::Log;
 use crate::page::{self, Page};
 use crate::partition::Partition;
@@ -30,104 +25,102 @@ use crate::types::{
 };
 
 const MAX_WRITE_ATTEMPTS: usize = 16;
-const SYNC_TIMEOUT: Duration = Duration::from_secs(5);
-const TOPIC_PREFIX: &str = "topic/";
-const TOPIC_ID_PREFIX: &str = "topic-id/";
-const VERSION: u8 = 3;
+const PAGE: usize = 256;
+
+const LISTING_PAGE: usize = 10_000;
 
 pub struct Topics {
     service: Arc<S3StreamService>,
-    kv: MetadataKvClient,
-    views: Arc<ViewPublisher>,
-    locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    metadata: MetadataNodeHandle,
+    locks: Locks<String>,
 }
 
 impl Topics {
-    pub fn new(
-        service: Arc<S3StreamService>,
-        kv: MetadataKvClient,
-        views: Arc<ViewPublisher>,
-    ) -> Self {
+    pub fn new(service: Arc<S3StreamService>, metadata: MetadataNodeHandle) -> Self {
         Self {
             service,
-            kv,
-            views,
-            locks: Mutex::new(HashMap::new()),
+            metadata,
+            locks: Locks::new(),
         }
     }
 
-    pub async fn create(&self, command: CreateCommand) -> Result<CreateResult, ServiceError> {
+    pub async fn create(
+        self: &Arc<Self>,
+        command: CreateCommand,
+    ) -> Result<CreateResult, ServiceError> {
         command.validate()?;
 
+        let topics = self.clone();
+        tokio::spawn(async move { topics.create_locked(command).await })
+            .await
+            .map_err(|error| {
+                ServiceError::with_message(ErrorKind::Internal, None, false, error.to_string())
+            })?
+    }
+
+    async fn create_locked(
+        self: Arc<Self>,
+        command: CreateCommand,
+    ) -> Result<CreateResult, ServiceError> {
         let requested = requested(&command)?;
         let name = requested.name.clone();
-        let lock = self.lock(name.canonical());
-        let _exclusive = lock.write().await;
+        let _exclusive = self.locks.exclusive(name.canonical().to_owned()).await;
 
-        if let Some((existing, stored)) = self.record(name.canonical())? {
-            if !existing.expired(now_ms()) {
-                return self.existing(existing, &requested);
+        if let Some(existing) = self.metadata.lookup().topic(name.canonical()).await? {
+            if existing.ready() && !existing.expired(now_ms()) {
+                return self.existing(existing, &requested).await;
             }
-            self.remove(&existing, &stored).await;
-        }
-        let id = requested.id;
-        self.kv
-            .put_kv(&id_key(&id), Bytes::from(name.canonical().to_owned()))
-            .await?;
-        let local = (!command.initial_records.is_empty()).then_some(0);
-        if let Err(error) = self
-            .provision(id, 0..command.partitions, &command.owners, local)
-            .await
-        {
-            let _ = self.kv.del_kv(&id_key(&id)).await;
-            return Err(error);
+            if self.being_created(&existing) || !self.remove(&existing).await? {
+                return Err(unavailable(&name));
+            }
         }
 
-        let candidate = Topic {
-            closed: false,
+        let creator = self.metadata.node_id();
+        let staged = !command.initial_records.is_empty();
+        let created = Topic {
+            closed: requested.closed && !staged,
+            state: match staged {
+                true => TopicState::Creating { node_id: creator },
+                false => TopicState::Ready,
+            },
+            shards: self.shards_for(requested.id, 0, &command.owners, staged.then_some(creator))?,
             ..requested.clone()
         };
-
-        let stored = self
-            .kv
-            .put_kv_if_absent(&topic_key(name.canonical()), encode_topic(&candidate))
-            .await;
-        let current = match stored
-            .map_err(ServiceError::from)
-            .and_then(|stored| decode_topic(&stored))
-        {
-            Ok(current) if current.id == id => current,
-            outcome => {
-                self.unprovision(id, 0..command.partitions).await;
-                let _ = self.kv.del_kv(&id_key(&id)).await;
-                return self.existing(outcome?, &requested);
+        let row = CatalogRow::Topic(created.clone());
+        let current = match self.metadata.create_log(row).await? {
+            CatalogRow::Topic(current) if current.id == created.id => current,
+            CatalogRow::Topic(other) if other.ready() => {
+                return self.existing(other, &requested).await;
             }
+            _ => return Err(unavailable(&name)),
+        };
+        let current = match staged {
+            true => {
+                self.finish(current, command.initial_records, requested.closed)
+                    .await?
+            }
+            false => current,
         };
 
-        if !command.initial_records.is_empty() {
-            self.append_initial_records(&current, command.initial_records)
-                .await?;
+        let mut meta = self.meta(current).await?;
+        if meta.offsets.is_none() {
+            meta.offsets = meta.topic.stream(0).map(LogOffsets::empty);
         }
-        let current = if command.closed {
-            self.seal(&current, None).await?
-        } else {
-            current
-        };
-
         Ok(CreateResult {
             created: true,
-            meta: self.meta(current)?,
+            meta,
         })
     }
 
     pub async fn get(&self, name: &str) -> Result<Option<Topic>, ServiceError> {
         let name = TopicName::parse(name)?;
-        let Some((topic, stored)) = self.load(name.canonical()).await? else {
+        let topic = self.metadata.lookup().topic(name.canonical()).await?;
+        let Some(topic) = topic.filter(Topic::ready) else {
             return Ok(None);
         };
 
         if topic.expired(now_ms()) {
-            self.expire(&topic, &stored).await;
+            self.expire(&topic).await;
             return Ok(None);
         }
 
@@ -142,12 +135,13 @@ impl Topics {
     }
 
     pub async fn by_id(&self, id: &TopicId) -> Result<Option<Topic>, ServiceError> {
-        let Some((topic, stored)) = self.find(id).await? else {
+        let topic = self.metadata.lookup().topic_by_id(*id).await?;
+        let Some(topic) = topic.filter(Topic::ready) else {
             return Ok(None);
         };
 
         if topic.expired(now_ms()) {
-            self.expire(&topic, &stored).await;
+            self.expire(&topic).await;
             return Ok(None);
         }
 
@@ -156,16 +150,51 @@ impl Topics {
 
     pub async fn exists(&self, id: &TopicId) -> Result<bool, ServiceError> {
         Ok(self
-            .find(id)
+            .metadata
+            .lookup()
+            .topic_by_id(*id)
             .await?
-            .is_some_and(|(topic, _)| !topic.expired(now_ms())))
+            .is_some_and(|topic| topic.ready() && !topic.expired(now_ms())))
     }
 
-    pub fn kafka_topics(&self) -> Vec<Topic> {
-        let view = self.views.load();
-        live_topics(&view.state, now_ms())
-            .filter(|topic| topic.name.kafka().is_some())
-            .collect()
+    pub async fn kafka_topics(&self) -> Result<Vec<Topic>, ServiceError> {
+        let now = now_ms();
+        let mut topics = Vec::new();
+        let mut cursor = None;
+
+        loop {
+            let page = self.page("", cursor.as_deref(), LISTING_PAGE).await?;
+            let exhausted = page.len() < LISTING_PAGE;
+            cursor = page.last().map(|topic| topic.name.canonical().to_owned());
+
+            topics.extend(page.into_iter().filter(|topic| {
+                topic.ready() && !topic.expired(now) && topic.name.kafka().is_some()
+            }));
+            if exhausted {
+                return Ok(topics);
+            }
+        }
+    }
+
+    async fn page(
+        &self,
+        prefix: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Topic>, ServiceError> {
+        let rows = self
+            .metadata
+            .lookup()
+            .page(Listing::Topics, prefix, after, limit)
+            .await?;
+
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| match row {
+                CatalogRow::Topic(topic) => Some(topic),
+                _ => None,
+            })
+            .collect())
     }
 
     pub async fn live_offsets(
@@ -177,9 +206,10 @@ impl Topics {
         self.service.live_offsets(&log).await
     }
 
-    pub fn offsets(&self, topic: &Topic, partition: u32) -> Result<LogOffsets, ServiceError> {
+    pub async fn offsets(&self, topic: &Topic, partition: u32) -> Result<LogOffsets, ServiceError> {
         let log = partition_log(topic, partition)?;
-        self.service.offsets(&log)
+        let mut offsets = self.service.offsets(&[log]).await?;
+        Ok(offsets.remove(0))
     }
 
     pub async fn watermarks(
@@ -191,9 +221,14 @@ impl Topics {
         self.service.watermarks(&log).await
     }
 
-    pub fn epochs(&self, topic: &Topic, partition: u32) -> Result<Vec<(u64, u64)>, ServiceError> {
+    pub async fn epoch_at(
+        &self,
+        topic: &Topic,
+        partition: u32,
+        offset: u64,
+    ) -> Result<Option<i32>, ServiceError> {
         let log = partition_log(topic, partition)?;
-        self.service.epochs(&log)
+        self.service.epoch_at(&log, offset).await
     }
 
     pub async fn record_at_or_after(
@@ -215,85 +250,77 @@ impl Topics {
         self.service.record_with_max_timestamp(&log).await
     }
 
-    pub fn meta(&self, topic: Topic) -> Result<TopicMeta, ServiceError> {
-        let partitions = partition_logs(&topic)
-            .iter()
-            .map(|log| self.service.offsets(log))
-            .collect::<Result<Vec<_>, _>>()?;
+    pub async fn meta(&self, topic: Topic) -> Result<TopicMeta, ServiceError> {
+        let offsets = match self.service.live_offsets(&partition_log(&topic, 0)?).await {
+            Ok(offsets) => Some(offsets),
+            Err(error) if error.kind == ErrorKind::Transferring => None,
+            Err(error) => return Err(error),
+        };
 
-        Ok(TopicMeta { topic, partitions })
+        Ok(TopicMeta { topic, offsets })
     }
 
-    pub fn list(
+    pub async fn list(
         &self,
         prefix: &str,
         after: Option<&str>,
         limit: usize,
         mut keep: impl FnMut(&Topic) -> bool,
-    ) -> Page<String, Topic> {
+    ) -> Result<Page<String, Topic>, ServiceError> {
         let now = now_ms();
-        let prefix = topic_key(&canonical(prefix));
-        let after = after.map(topic_key);
+        let prefix = canonical(prefix);
 
         let entries = self
-            .views
-            .load()
-            .state
-            .list_kv_page(&prefix, after.as_deref(), page::fetch_count(limit))
+            .page(&prefix, after, page::fetch_count(limit))
+            .await?
             .into_iter()
-            .map(|(key, value)| {
-                let name = key[TOPIC_PREFIX.len()..].to_owned();
-                (name, decode_topic(&value).ok())
-            });
+            .map(|topic| (topic.name.canonical().to_owned(), Some(topic)));
         let page = Page::scan(entries, limit, |_, topic| {
             topic
                 .as_ref()
-                .is_some_and(|topic| !topic.expired(now) && keep(topic))
+                .is_some_and(|topic| topic.ready() && !topic.expired(now) && keep(topic))
         });
 
-        Page {
+        Ok(Page {
             items: page
                 .items
                 .into_iter()
                 .filter_map(|(name, topic)| Some((name, topic?)))
                 .collect(),
             next: page.next,
-        }
+        })
     }
 
     pub async fn update(&self, command: UpdateTopicCommand) -> Result<Topic, ServiceError> {
         command.validate()?;
         let name = TopicName::parse(&command.name)?;
 
-        let lock = self.lock(name.canonical());
-        let _exclusive = lock.write().await;
+        let _exclusive = self.locks.exclusive(name.canonical().to_owned()).await;
         let topic = self.require_live(name.canonical()).await?;
 
-        let added = command
-            .partitions
-            .map(|partitions| topic.added_partitions(partitions, &command.owners))
-            .transpose()?
-            .unwrap_or_default();
-        self.provision(topic.id, added.clone(), &command.owners, None)
-            .await?;
+        self.modify(&topic, |current| {
+            let added = command
+                .partitions
+                .map(|partitions| current.added_partitions(partitions, &command.owners))
+                .transpose()?
+                .unwrap_or_default();
+            let chosen = self.shards_for(current.id, added.start, &command.owners, None)?;
 
-        let updated = self.modify(&topic, |topic| command.apply(topic)).await;
-        if updated.is_err() {
-            self.unprovision(topic.id, added).await;
-        }
-
-        updated
+            let mut next = command.apply(current);
+            next.shards.extend(chosen);
+            Ok(next)
+        })
+        .await
     }
 
     pub async fn delete(&self, name: &str) -> Result<bool, ServiceError> {
         let name = TopicName::parse(name)?;
-        let lock = self.lock(name.canonical());
-        let _exclusive = lock.write().await;
+        let _exclusive = self.locks.exclusive(name.canonical().to_owned()).await;
 
-        let Some((topic, stored)) = self.load(name.canonical()).await? else {
+        let Some(topic) = self.metadata.lookup().topic(name.canonical()).await? else {
             return Ok(false);
         };
-        Ok(self.remove(&topic, &stored).await)
+        self.remove(&topic).await
     }
 
     pub async fn close(&self, name: &str) -> Result<CloseResult, ServiceError> {
@@ -321,11 +348,11 @@ impl Topics {
     ) -> Result<AppendResult, ServiceError> {
         let command = command.normalized();
         let name = TopicName::parse(name)?;
-        let lock = self.lock(name.canonical());
+        let key = name.canonical().to_owned();
         let (_shared, _exclusive) = if command.close_after {
-            (None, Some(lock.write().await))
+            (None, Some(self.locks.exclusive(key).await))
         } else {
-            (Some(lock.read().await), None)
+            (Some(self.locks.shared(key).await), None)
         };
 
         let topic = self.require_live(name.canonical()).await?;
@@ -333,16 +360,19 @@ impl Topics {
             topic.check_close()?;
         }
         let log = partition_log(&topic, partition)?;
-        let append = self.service.begin_append(&log).await?;
+        let mut append = self.service.begin_append(&log).await?;
         let next = append.next_offset();
 
-        let decision = command
-            .producer
-            .as_ref()
-            .map(|producer| append.producer_decision(producer));
+        let decision = match &command.producer {
+            Some(producer) => Some(append.producer_decision(producer).await?),
+            None => None,
+        };
         if let Some(decision) = decision
             && !matches!(decision, ProducerDecision::Accepted { .. })
         {
+            if matches!(decision, ProducerDecision::Duplicate { .. }) {
+                append.durable().await?;
+            }
             let topic = match decision {
                 ProducerDecision::Duplicate { .. } if command.close_after && !topic.closed => {
                     self.seal(&topic, closed_by(&command)).await?
@@ -365,7 +395,9 @@ impl Topics {
             .map_err(|error| at_offset(error, next))?;
 
         let close_only = command.records.is_empty() && command.close_after;
-        append.check_stream_seq(command.stream_seq.as_deref(), decision)?;
+        append
+            .check_stream_seq(command.stream_seq.as_deref(), decision)
+            .await?;
         if !command.close_after {
             self.touch(&topic).await?;
         }
@@ -407,8 +439,7 @@ impl Topics {
         partition: u32,
         payload: Bytes,
     ) -> Result<SubmittedBatchAppend, ServiceError> {
-        let lock = self.lock(topic.name.canonical());
-        let _shared = lock.read().await;
+        let _shared = self.locks.shared(topic.name.canonical().to_owned()).await;
 
         let topic = self.require_live(topic.name.canonical()).await?;
         if topic.closed {
@@ -424,7 +455,7 @@ impl Topics {
         &self,
         submitted: SubmittedBatchAppend,
     ) -> Result<AppendBatchResult, ServiceError> {
-        let written = (!submitted.duplicate).then(|| {
+        let written = (!submitted.duplicate()).then(|| {
             submitted
                 .batches
                 .iter()
@@ -535,29 +566,9 @@ impl Topics {
         topic: &Topic,
         partition: u32,
         offset: u64,
-        timeout: Duration,
     ) -> Result<u64, ServiceError> {
         let log = partition_log(topic, partition)?;
-        let deadline = tokio::time::Instant::now() + timeout;
-
-        loop {
-            let view = self.views.load();
-            let start = self.service.trim(&log, offset).await?;
-            if start >= offset {
-                return Ok(start);
-            }
-
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(ServiceError::with_message(
-                    ErrorKind::Timeout,
-                    None,
-                    false,
-                    format!("records below {offset} were not uploaded in time to delete"),
-                ));
-            }
-            self.views.wait_past(view.version, remaining).await;
-        }
+        self.service.trim(&log, offset).await
     }
 
     pub fn spawn_ttl_sweep(
@@ -575,68 +586,43 @@ impl Topics {
                 }
 
                 let now = now_ms();
-                for (topic, value) in topics.next_page(&mut cursor) {
-                    if topic.expired(now) {
-                        topics.expire(&topic, &value).await;
+                for topic in topics.next_page(&mut cursor).await {
+                    if !topic.ready() || topic.expired(now) {
+                        topics.expire(&topic).await;
                     }
                 }
             }
         })
     }
 
-    pub fn spawn_retention_sweep(self: &Arc<Self>, tick: Duration) -> tokio::task::JoinHandle<()> {
-        let topics = self.clone();
-
-        tokio::spawn(async move {
-            let mut cursor: Option<String> = None;
-            loop {
-                tokio::time::sleep(tick).await;
-
-                let now = now_ms();
-                for (topic, _) in topics.next_page(&mut cursor) {
-                    if topic.retention.is_unlimited() {
-                        continue;
-                    }
-                    for index in 0..topic.partitions {
-                        let Ok(log) = partition_log(&topic, index) else {
-                            continue;
-                        };
-                        if let Err(error) = topics
-                            .service
-                            .apply_retention(&log, topic.retention, now)
-                            .await
-                        {
-                            tracing::debug!(%error, topic = %topic.name, index, "retention trim failed");
-                        }
-                    }
-                }
+    async fn next_page(&self, cursor: &mut Option<String>) -> Vec<Topic> {
+        match self.page("", cursor.as_deref(), PAGE).await {
+            Ok(page) => {
+                *cursor = match page.len() < PAGE {
+                    true => None,
+                    false => page.last().map(|topic| topic.name.canonical().to_owned()),
+                };
+                page
             }
-        })
+            Err(error) => {
+                tracing::debug!(%error, "topic page read failed");
+                Vec::new()
+            }
+        }
     }
 
-    fn next_page(&self, cursor: &mut Option<String>) -> Vec<(Topic, Bytes)> {
-        const PAGE: usize = 256;
-
-        let page = self
-            .views
-            .load()
-            .state
-            .list_kv_page(TOPIC_PREFIX, cursor.as_deref(), PAGE);
-        *cursor = page.last().map(|(key, _)| key.clone());
-
-        page.into_iter()
-            .filter_map(|(_, value)| Some((decode_topic(&value).ok()?, value)))
-            .collect()
-    }
-
-    fn existing(&self, existing: Topic, requested: &Topic) -> Result<CreateResult, ServiceError> {
+    async fn existing(
+        &self,
+        existing: Topic,
+        requested: &Topic,
+    ) -> Result<CreateResult, ServiceError> {
         if !existing.config_matches(requested) {
             return Err(TopicError::Conflict.into());
         }
 
         Ok(CreateResult {
             created: false,
-            meta: self.meta(existing)?,
+            meta: self.meta(existing).await?,
         })
     }
 
@@ -651,36 +637,36 @@ impl Topics {
         Ok(())
     }
 
-    async fn provision(
+    fn shards_for(
         &self,
         id: TopicId,
-        indexes: Range<u32>,
+        first: u32,
         owners: &[i32],
-        local: Option<u32>,
-    ) -> Result<(), ServiceError> {
-        for index in indexes.clone() {
-            let log = Log::Partition(Partition::new(id, index));
-            let owner = owners.get((index - indexes.start) as usize).copied();
-            let created = if local == Some(index) {
-                self.service.create_local_log(&log).await
-            } else {
-                self.service.create_placed_log(&log, owner).await
-            };
+        local: Option<i32>,
+    ) -> Result<BTreeMap<u32, u64>, ServiceError> {
+        let mut seed = [0u8; 8];
+        seed.copy_from_slice(&id.0[..8]);
+        let pick = u64::from_be_bytes(seed);
 
-            if let Err(error) = created {
-                self.unprovision(id, indexes.start..index + 1).await;
-                return Err(error);
+        let mut placed = BTreeMap::new();
+        for (index, owner) in (first..).zip(owners) {
+            let pick = pick.wrapping_add(u64::from(index));
+            placed.insert(index, self.service.shard_for(*owner, pick)?);
+        }
+        if let Some(node) = local {
+            if first == 0 && owners.first().is_some_and(|owner| *owner != node) {
+                return Err(ServiceError::with_message(
+                    ErrorKind::BadRequest,
+                    None,
+                    false,
+                    format!(
+                        "a topic's first records are written by node {node}, which creates it, so partition 0 cannot be given to another node"
+                    ),
+                ));
             }
+            placed.insert(0, self.service.shard_for(node, pick)?);
         }
-
-        Ok(())
-    }
-
-    async fn unprovision(&self, id: TopicId, indexes: Range<u32>) {
-        for index in indexes {
-            let log = Log::Partition(Partition::new(id, index));
-            self.service.destroy_log(&log).await;
-        }
+        Ok(placed)
     }
 
     async fn seal(
@@ -694,7 +680,7 @@ impl Topics {
                 if closed_by.is_some() {
                     topic.closed_by = closed_by.clone();
                 }
-                topic.touched(now_ms())
+                Ok(topic.touched(now_ms()))
             })
             .await?;
 
@@ -710,34 +696,37 @@ impl Topics {
             return Ok(topic.clone());
         }
 
-        self.modify(topic, |topic| topic.touched(now_ms())).await
+        self.modify(topic, |topic| Ok(topic.touched(now_ms())))
+            .await
     }
 
     async fn modify(
         &self,
         topic: &Topic,
-        change: impl Fn(Topic) -> Topic,
+        change: impl Fn(Topic) -> Result<Topic, ServiceError>,
     ) -> Result<Topic, ServiceError> {
         let canonical = topic.name.canonical();
-        let key = topic_key(canonical);
 
         for _ in 0..MAX_WRITE_ATTEMPTS {
-            let Some((current, stored)) = self
-                .load(canonical)
+            let Some(current) = self
+                .metadata
+                .lookup()
+                .topic(canonical)
                 .await?
-                .filter(|(current, _)| current.id == topic.id)
+                .filter(|current| current.id == topic.id && current.ready())
             else {
                 return Err(ServiceError::kind(ErrorKind::NotFound));
             };
 
-            let next = change(current.clone());
+            let next = change(current.clone())?;
             if next == current {
                 return Ok(current);
             }
 
+            let expected = Expected::Row(Box::new(CatalogRow::Topic(current)));
             if self
-                .kv
-                .put_kv_if(&key, &stored, encode_topic(&next))
+                .metadata
+                .put(CatalogRow::Topic(next.clone()), expected)
                 .await?
                 .is_some()
             {
@@ -753,41 +742,86 @@ impl Topics {
         ))
     }
 
-    async fn expire(&self, topic: &Topic, stored: &Bytes) {
-        let lock = self.lock(topic.name.canonical());
-        let _exclusive = lock.write().await;
+    async fn expire(&self, topic: &Topic) {
+        let _exclusive = self
+            .locks
+            .exclusive(topic.name.canonical().to_owned())
+            .await;
 
-        let Ok(Some((current, current_stored))) = self.load(topic.name.canonical()).await else {
+        let Ok(Some(current)) = self.metadata.lookup().topic(topic.name.canonical()).await else {
             return;
         };
-        if current_stored != *stored || !current.expired(now_ms()) {
+        let kept = current.ready() && !current.expired(now_ms());
+        if current != *topic || kept || self.being_created(&current) {
             return;
         }
 
-        self.remove(&current, &current_stored).await;
+        if let Err(error) = self.remove(&current).await {
+            tracing::warn!(%error, topic = %current.name, "topic not removed");
+        }
     }
 
-    async fn remove(&self, topic: &Topic, stored: &Bytes) -> bool {
-        let removed = self
-            .kv
-            .del_kv_if(&topic_key(topic.name.canonical()), stored)
-            .await;
-        if !matches!(removed, Ok(Some(_))) {
-            return false;
+    fn being_created(&self, topic: &Topic) -> bool {
+        match topic.state {
+            TopicState::Creating { node_id } => {
+                let local = self.metadata.lookup().local();
+                let live = local
+                    .nodes()
+                    .get(&node_id)
+                    .is_some_and(|node| !node.fenced());
+                live && node_id != self.metadata.node_id()
+            }
+            TopicState::Ready => false,
+        }
+    }
+
+    async fn finish(
+        &self,
+        creating: Topic,
+        records: Vec<LogRecord>,
+        closed: bool,
+    ) -> Result<Topic, ServiceError> {
+        let ready = Topic {
+            state: TopicState::Ready,
+            closed,
+            ..creating.clone()
+        };
+        let finished = async {
+            self.append_initial_records(&creating, records).await?;
+            let expected = Expected::Row(Box::new(CatalogRow::Topic(creating.clone())));
+            let row = CatalogRow::Topic(ready.clone());
+            match self.metadata.put(row, expected).await? {
+                Some(_) => Ok(ready),
+                None => Err(unavailable(&creating.name)),
+            }
+        }
+        .await;
+
+        if finished.is_err()
+            && let Err(error) = self.remove(&creating).await
+        {
+            tracing::warn!(%error, topic = %creating.name, "unfinished topic not removed, the leader removes it");
+        }
+        finished
+    }
+
+    /// Removes the topic's row, then what this node keeps of its partitions
+    /// in memory. Their records go when their shards are next compacted.
+    /// `false` when the row changed meanwhile, or belongs to a node that is
+    /// still creating the topic.
+    async fn remove(&self, topic: &Topic) -> Result<bool, ServiceError> {
+        let key = CatalogKey::Topic(topic.name.canonical().to_owned());
+        let row = CatalogRow::Topic(topic.clone());
+        if self.metadata.delete(key, Some(row)).await?.is_none() {
+            return Ok(false);
         }
 
-        let _ = self
-            .kv
-            .del_kv_if(
-                &id_key(&topic.id),
-                &Bytes::from(topic.name.canonical().to_owned()),
-            )
-            .await;
-        for log in partition_logs(topic) {
-            self.service.destroy_log(&log).await;
+        for index in 0..topic.partitions {
+            if let (Ok(log), Some(stream_id)) = (partition_log(topic, index), topic.stream(index)) {
+                self.service.evict(&log.key(), stream_id).await;
+            }
         }
-
-        true
+        Ok(true)
     }
 
     async fn require(&self, name: &str) -> Result<Topic, ServiceError> {
@@ -797,83 +831,13 @@ impl Topics {
     }
 
     async fn require_live(&self, canonical: &str) -> Result<Topic, ServiceError> {
-        self.load(canonical)
+        self.metadata
+            .lookup()
+            .topic(canonical)
             .await?
-            .map(|(topic, _)| topic)
-            .filter(|topic| !topic.expired(now_ms()))
+            .filter(|topic| topic.ready() && !topic.expired(now_ms()))
             .ok_or_else(|| ServiceError::kind(ErrorKind::NotFound))
     }
-
-    async fn find(&self, id: &TopicId) -> Result<Option<(Topic, Bytes)>, ServiceError> {
-        self.fresh(|| self.record_by_id(id)).await
-    }
-
-    async fn load(&self, canonical: &str) -> Result<Option<(Topic, Bytes)>, ServiceError> {
-        self.fresh(|| self.record(canonical)).await
-    }
-
-    async fn fresh<T>(
-        &self,
-        read: impl Fn() -> Result<Option<T>, ServiceError>,
-    ) -> Result<Option<T>, ServiceError> {
-        if let Some(found) = read()? {
-            return Ok(Some(found));
-        }
-
-        tokio::time::timeout(SYNC_TIMEOUT, self.kv.sync())
-            .await
-            .map_err(|_| {
-                ServiceError::with_message(
-                    ErrorKind::Timeout,
-                    None,
-                    false,
-                    "metadata did not catch up in time",
-                )
-            })??;
-        read()
-    }
-
-    fn record_by_id(&self, id: &TopicId) -> Result<Option<(Topic, Bytes)>, ServiceError> {
-        let Some(canonical) = self
-            .kv
-            .get_kv(&id_key(id))
-            .and_then(|value| String::from_utf8(value.to_vec()).ok())
-        else {
-            return Ok(None);
-        };
-
-        Ok(self
-            .record(&canonical)?
-            .filter(|(topic, _)| topic.id == *id))
-    }
-
-    fn record(&self, canonical: &str) -> Result<Option<(Topic, Bytes)>, ServiceError> {
-        let Some(stored) = self.kv.get_kv(&topic_key(canonical)) else {
-            return Ok(None);
-        };
-        let topic = decode_topic(&stored)?;
-
-        Ok(Some((topic, stored)))
-    }
-
-    fn lock(&self, canonical: &str) -> Arc<RwLock<()>> {
-        let mut locks = self.locks.lock().unwrap();
-        if let Some(lock) = locks.get(canonical) {
-            return lock.clone();
-        }
-
-        locks.retain(|_, lock| Arc::strong_count(lock) > 1);
-        locks.entry(canonical.to_owned()).or_default().clone()
-    }
-}
-
-pub fn live_topics(state: &MetadataState, now_ms: i64) -> impl Iterator<Item = Topic> + '_ {
-    state
-        .kv()
-        .range(TOPIC_PREFIX.to_owned()..)
-        .take_while(|(key, _)| key.starts_with(TOPIC_PREFIX))
-        .filter_map(|(_, value)| decode_topic(value).ok())
-        .filter(move |topic| !topic.expired(now_ms))
 }
 
 pub fn partition_log(topic: &Topic, index: u32) -> Result<Log, ServiceError> {
@@ -888,14 +852,6 @@ fn partition_logs(topic: &Topic) -> Vec<Log> {
     (0..topic.partitions)
         .map(|index| Log::Partition(Partition::new(topic.id, index)))
         .collect()
-}
-
-fn topic_key(canonical: &str) -> String {
-    format!("{TOPIC_PREFIX}{canonical}")
-}
-
-fn id_key(id: &TopicId) -> String {
-    format!("{TOPIC_ID_PREFIX}{}", id.hex())
 }
 
 fn producer_reject(
@@ -927,6 +883,15 @@ fn producer_reject(
     }
 }
 
+fn unavailable(name: &TopicName) -> ServiceError {
+    ServiceError::with_message(
+        ErrorKind::Unavailable,
+        None,
+        false,
+        format!("topic {name} is being created or deleted, retry"),
+    )
+}
+
 fn requested(command: &CreateCommand) -> Result<Topic, ServiceError> {
     Ok(Topic {
         id: TopicId(*uuid::Uuid::new_v4().as_bytes()),
@@ -939,6 +904,9 @@ fn requested(command: &CreateCommand) -> Result<Topic, ServiceError> {
         closed: command.closed,
         closed_by: None,
         retention: command.retention,
+        state: TopicState::Ready,
+        first_stream: 0,
+        shards: BTreeMap::new(),
     })
 }
 
@@ -968,117 +936,4 @@ fn append_to_closed(
         producer_epoch: command.producer.as_ref().map(|p| p.epoch),
         producer_seq: command.producer.as_ref().map(|p| p.seq),
     })
-}
-
-fn encode_topic(topic: &Topic) -> Bytes {
-    let mut buf = BytesMut::new();
-    buf.put_u8(VERSION);
-    buf.put_slice(&topic.id.0);
-    put_str(&mut buf, topic.name.spelling());
-    buf.put_u32(topic.partitions);
-    put_str(&mut buf, &topic.content_type);
-    put_opt_u64(&mut buf, topic.ttl_seconds);
-    put_opt_i64(&mut buf, topic.expires_at_ms);
-    put_opt_i64(&mut buf, topic.deadline_ms);
-    buf.put_u8(u8::from(topic.closed));
-    buf.put_u8(u8::from(topic.closed_by.is_some()));
-    if let Some(closed_by) = &topic.closed_by {
-        put_str(&mut buf, &closed_by.producer_id);
-        buf.put_u64(closed_by.epoch);
-        buf.put_u64(closed_by.seq);
-    }
-    put_opt_u64(&mut buf, topic.retention.ms);
-    put_opt_u64(&mut buf, topic.retention.bytes);
-    buf.freeze()
-}
-
-fn decode_topic(bytes: &[u8]) -> Result<Topic, ServiceError> {
-    let mut buf = bytes;
-    expect_version(&mut buf, VERSION, "topic")?;
-
-    let id = TopicId(get_bytes(&mut buf)?);
-    let name = TopicName::parse(&get_str(&mut buf)?)?;
-    let partitions = get_u32(&mut buf)?;
-    let content_type = get_str(&mut buf)?;
-    let ttl_seconds = get_opt_u64(&mut buf)?;
-    let expires_at_ms = get_opt_i64(&mut buf)?;
-    let deadline_ms = get_opt_i64(&mut buf)?;
-    let closed = get_u8(&mut buf)? == 1;
-    let closed_by = match get_u8(&mut buf)? {
-        0 => None,
-        _ => Some(ClosedBy {
-            producer_id: get_str(&mut buf)?,
-            epoch: get_u64(&mut buf)?,
-            seq: get_u64(&mut buf)?,
-        }),
-    };
-    let retention = Retention {
-        ms: get_opt_u64(&mut buf)?,
-        bytes: get_opt_u64(&mut buf)?,
-    };
-    expect_end(buf, "topic")?;
-
-    Ok(Topic {
-        id,
-        name,
-        partitions,
-        content_type,
-        ttl_seconds,
-        expires_at_ms,
-        deadline_ms,
-        closed,
-        closed_by,
-        retention,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn topic() -> Topic {
-        Topic {
-            id: TopicId(*b"0123456789abcdef"),
-            name: TopicName::parse("/acct/orders").unwrap(),
-            partitions: 1,
-            content_type: "application/json".into(),
-            ttl_seconds: Some(60),
-            expires_at_ms: None,
-            deadline_ms: Some(12345),
-            closed: true,
-            closed_by: Some(ClosedBy {
-                producer_id: "p1".into(),
-                epoch: 2,
-                seq: 41,
-            }),
-            retention: Retention {
-                ms: Some(86_400_000),
-                bytes: Some(1 << 30),
-            },
-        }
-    }
-
-    #[test]
-    fn roundtrips() {
-        for value in [
-            topic(),
-            Topic {
-                ttl_seconds: None,
-                expires_at_ms: Some(999),
-                closed: false,
-                closed_by: None,
-                ..topic()
-            },
-        ] {
-            assert_eq!(decode_topic(&encode_topic(&value)).unwrap(), value);
-        }
-    }
-
-    #[test]
-    fn rejects_truncation() {
-        let encoded = encode_topic(&topic());
-        for len in 0..encoded.len() {
-            assert!(decode_topic(&encoded[..len]).is_err(), "truncated at {len}");
-        }
-    }
 }

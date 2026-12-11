@@ -30,7 +30,8 @@ export function Partitions({ name, topic }: { name: string; topic: TopicDetail }
       kind: 'number',
       cell: (partition) => <a href={withQuery(topicPage(name), {}, { partition: partition.index })}>{partition.index}</a>,
     },
-    { name: 'owner', header: 'Owner', width: '9rem', cell: (partition) => nodeLink(partition.ownerNodeId, 'unassigned') },
+    { name: 'shard', header: 'Shard', width: '7rem', kind: 'number', cell: (partition) => partition.shard },
+    { name: 'owner', header: 'Owner', width: '9rem', cell: (partition) => nodeLink(partition.ownerNodeId, 'recovering') },
     { name: 'epoch', header: 'Epoch', width: '7rem', kind: 'number', cell: (partition) => partition.epoch },
     { name: 'start', header: 'Start offset', kind: 'number', cell: (partition) => format.count(partition.startOffset) },
     { name: 'next', header: 'Next offset', kind: 'number', cell: (partition) => format.count(partition.nextOffset) },
@@ -41,7 +42,7 @@ export function Partitions({ name, topic }: { name: string; topic: TopicDetail }
       kind: 'number',
       cell: (partition) => (partition.storedBytes === null ? 'unknown' : format.bytes(partition.storedBytes)),
     },
-    { name: 'state', header: 'State', width: '15rem', cell: state },
+    { name: 'state', header: 'State', width: '12rem', cell: state },
     {
       name: 'trim',
       header: '',
@@ -83,13 +84,7 @@ function records(partition: Partition): string {
 }
 
 function state(partition: Partition) {
-  return (
-    <>
-      {partition.state ?? 'not opened'}{' '}
-      {partition.pendingTransfer && <Tag>moving to node {partition.pendingTransfer.toNode}</Tag>}{' '}
-      {!partition.current && <Tag kind="danger">offsets stale</Tag>}
-    </>
-  )
+  return partition.current ? 'served' : <Tag kind="danger">owner not answering</Tag>
 }
 
 function Trim({ name, partition, onDone }: { name: string; partition: Partition; onDone: () => void }) {

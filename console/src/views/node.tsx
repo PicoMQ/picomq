@@ -105,8 +105,7 @@ export default function NodeView() {
       />
       <Details
         items={[
-          { label: 'Open logs', value: format.count(shown.openingCount) },
-          { label: 'Closed logs', value: format.count(shown.placedCount) },
+          { label: 'Shards', value: format.count(shown.shardCount) },
           { label: 'Slots', value: format.count(shown.slots) },
           { label: 'Epoch', value: shown.nodeEpoch },
           { label: 'Address', value: shown.advertisedAddress ?? 'none', wide: true },
