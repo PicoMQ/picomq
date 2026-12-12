@@ -85,7 +85,7 @@ async fn empty_group(console: &Console, group: &str) {
             group,
             None,
             &[OffsetCommit {
-                partition: Partition::new(picomq_server::TopicId([7; 16]), 0),
+                partition: Partition::new(picomq_core::topic::TopicId([7; 16]), 0),
                 value: CommittedOffset {
                     position: 1,
                     leader_epoch: None,
@@ -348,7 +348,7 @@ async fn group_pages_stay_bounded_at_the_scale_target() {
             tasks.join_next().await.unwrap().unwrap();
         }
         let groups = groups.clone();
-        let commits = [commit(picomq_server::TopicId([1; 16]), 0)];
+        let commits = [commit(picomq_core::topic::TopicId([1; 16]), 0)];
         tasks.spawn(async move {
             groups
                 .commit_offsets(None, &format!("scale-{n:06}"), None, &commits)

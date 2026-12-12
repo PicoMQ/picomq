@@ -22,7 +22,7 @@ There is no node-to-node call anywhere in the process. Each node watches the pub
   <rect x="40" y="20" width="140" height="44" class="box"/>
   <text x="110" y="47" text-anchor="middle" class="label">source node</text>
   <rect x="280" y="20" width="140" height="44" class="box"/>
-  <text x="350" y="47" text-anchor="middle" class="label">metadata log</text>
+  <text x="350" y="47" text-anchor="middle" class="label">metadata</text>
   <rect x="520" y="20" width="140" height="44" class="box"/>
   <text x="590" y="47" text-anchor="middle" class="label">target node</text>
   <path d="M110 64 L110 310" class="edge-soft"/>

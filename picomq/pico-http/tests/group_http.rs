@@ -568,6 +568,8 @@ async fn auto_prefix_tenants_get_separate_groups() {
         .node()
         .groups()
         .list(None, "", None, 100)
+        .await
+        .unwrap()
         .items
         .into_iter()
         .map(|(id, _)| id)

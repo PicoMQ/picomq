@@ -5,8 +5,8 @@
 //!
 //! The shape is lease/SQL-native. Raft-shaped endpoints (`/admin/peers`,
 //! `/admin/transfer-leader`, snapshot archives, a `leaderKnown` readiness
-//! term) are intentionally never added: the metadata plane is a SQL-backed
-//! log, and maintenance leadership is a lease, reported as `leaseHolder`.
+//! term) are intentionally never added: the metadata plane is SQL-backed
+//! tables, and maintenance leadership is a lease, reported as `leaseHolder`.
 
 mod cluster;
 mod console;
@@ -28,8 +28,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use picomq_auth::{AuthError, AuthPrincipal, Authorizer, Operation};
+use picomq_core::topic::Topic;
+use picomq_listener::Connections;
 use picomq_metrics::Metrics;
-use picomq_server::{OwnershipService as _, PicoNode, Topic, partition_log};
+use picomq_server::{OwnershipService as _, PicoNode, partition_log};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -52,6 +54,7 @@ pub struct AdminState {
     /// Bearer enforcement on `/admin` routes. `None` leaves them open.
     pub(crate) authorizer: Option<Arc<Authorizer>>,
     pub(crate) forward: Option<Forward>,
+    pub(crate) connections: Option<Arc<Connections>>,
     metrics: Option<Metrics>,
 }
 
@@ -63,12 +66,18 @@ impl AdminState {
             leadership: None,
             authorizer: None,
             forward: None,
+            connections: None,
             metrics: None,
         }
     }
 
     pub fn with_metrics(mut self, metrics: Option<Metrics>) -> Self {
         self.metrics = metrics;
+        self
+    }
+
+    pub fn with_connections(mut self, connections: Option<Arc<Connections>>) -> Self {
+        self.connections = connections;
         self
     }
 
@@ -130,7 +139,7 @@ impl AdminState {
             .owner_of(&log)
             .await
             .map_err(|error| Box::new(service_error(error)))?;
-        Ok(owner.owner_node_id.filter(|_| !owner.local))
+        Ok(owner.node_id())
     }
 }
 
@@ -219,22 +228,20 @@ async fn health() -> Response {
 ///
 /// Registration is the readiness signal: `PicoNode::start` returns only after
 /// its `RegisterNode` command applied and the engine recovered its WAL. A
-/// fenced registration, or one replaced at a later epoch, is not ready.
+/// fenced registration, or one replaced at a later epoch, is not ready. A
+/// joining node is ready: it joins once the load balancer that reads this
+/// routes to it.
 async fn ready(State(state): State<AdminState>) -> Response {
-    let config = state.node.config();
-    let view = state.node.views().load();
+    let local = state.node.lookup().local();
     let row = state.node.registration();
-    let registered = row.is_some();
-    let fenced = row.is_some_and(|row| row.fenced);
     let serving = state.serving.load(Ordering::Relaxed);
-    let ready = serving && registered && !fenced;
+    let ready = serving && row.as_ref().is_some_and(|row| !row.fenced());
     let body = json!({
         "ready": ready,
         "serving": serving,
-        "registered": registered,
-        "fenced": fenced,
-        "appliedIndex": view.applied_index,
-        "nodeId": config.node_id,
+        "membership": row.map(|row| row.membership.as_str()),
+        "version": local.version(),
+        "nodeId": state.node.node_id(),
     });
     let status = if ready {
         StatusCode::OK

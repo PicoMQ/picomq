@@ -1,10 +1,12 @@
+use bytes::Bytes;
 use kafka_protocol::messages::CreatePartitionsRequest;
 use kafka_protocol::messages::create_partitions_request::CreatePartitionsTopic;
 use kafka_protocol::messages::create_partitions_response::{
     CreatePartitionsResponse, CreatePartitionsTopicResult,
 };
 use kafka_protocol::protocol::{Decodable, StrBytes};
-use picomq_server::{MAX_NEW_PARTITIONS, UpdateTopicCommand};
+use picomq_core::topic::MAX_NEW_PARTITIONS;
+use picomq_server::UpdateTopicCommand;
 
 use picomq_auth::Operation;
 
@@ -19,9 +21,9 @@ use crate::handlers::{HandlerError, HandlerOutcome};
 pub async fn create(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
-    let mut body = bytes::Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     let request = CreatePartitionsRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 

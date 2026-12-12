@@ -3,10 +3,11 @@
 //! recover it.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use s3stream::{
-    Error as StreamError, FailoverRequest, ObjectReservationService, ObjectStorageTrait,
+    Error as StreamError, FailoverRequest, IdUri, ObjectReservationService, ObjectStorageTrait,
     ObjectStoreAdapter, ObjectWalConfig, ObjectWalService, OpenMode, ReservationService as _,
     WriteAheadLogTrait,
 };
@@ -20,8 +21,8 @@ pub trait Wal: Send + Sync {
     /// Opens this node's WAL. Writes fail once another node takes it over.
     async fn open(
         &self,
-        node_id: i32,
-        epoch: i64,
+        node_id: u32,
+        epoch: u64,
     ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError>;
 
     /// Opens a fenced node's WAL to recover it, fencing its writer.
@@ -29,6 +30,73 @@ pub trait Wal: Send + Sync {
         &self,
         request: &FailoverRequest,
     ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError>;
+
+    /// Deletes what is left of a node's WAL, and its reservation. Only for
+    /// a node whose id never registers again: a node that came back under
+    /// the same id would lose the reservation it had just taken.
+    async fn remove(&self, request: &FailoverRequest) -> Result<(), StreamError>;
+}
+
+/// Where a WAL setting comes from. The WAL's location may carry it as a
+/// parameter, and a value given there is never replaced without a word.
+///
+/// | setting      | the location has it | the location does not |
+/// |--------------|---------------------|-----------------------|
+/// | `Unset`      | the location's      | the engine's default  |
+/// | `Default(v)` | the location's      | `v`                   |
+/// | `Given(v)`   | refused             | `v`                   |
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Setting<T> {
+    #[default]
+    Unset,
+    Default(T),
+    Given(T),
+}
+
+impl<T> Setting<T> {
+    fn over(self, location: Option<&IdUri>, parameter: &str) -> Result<Option<T>, StreamError> {
+        let in_location = location.is_some_and(|uri| uri.extension_str(parameter).is_some());
+        match (self, in_location) {
+            (Setting::Given(_), true) => Err(StreamError::Unexpected(format!(
+                "the WAL location sets {parameter}, and the same setting is given outside it"
+            ))),
+            (Setting::Given(value), false) | (Setting::Default(value), false) => Ok(Some(value)),
+            (Setting::Default(_), true) | (Setting::Unset, _) => Ok(None),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Flush {
+    pub interval: Setting<Duration>,
+    pub bytes: Setting<u64>,
+    pub min_interval: Setting<Duration>,
+    pub waiting_bytes: Setting<u64>,
+    pub uploads: Setting<usize>,
+}
+
+impl Flush {
+    fn apply(self, location: &str, config: &mut ObjectWalConfig) -> Result<(), StreamError> {
+        let location = IdUri::parse(location).ok();
+        let location = location.as_ref();
+
+        if let Some(interval) = self.interval.over(location, "batchInterval")? {
+            config.batch_interval = interval;
+        }
+        if let Some(bytes) = self.bytes.over(location, "maxBytesInBatch")? {
+            config.max_bytes_in_batch = bytes;
+        }
+        if let Some(min_interval) = self.min_interval.over(location, "minBatchInterval")? {
+            config.min_batch_interval = min_interval;
+        }
+        if let Some(waiting_bytes) = self.waiting_bytes.over(location, "maxUnflushedBytes")? {
+            config.max_unflushed_bytes = waiting_bytes;
+        }
+        if let Some(uploads) = self.uploads.over(location, "maxInflightUploadCount")? {
+            config.max_inflight_upload_count = uploads.max(1);
+        }
+        Ok(())
+    }
 }
 
 /// A WAL in object storage, fenced by a reservation object. A node writes
@@ -38,6 +106,7 @@ pub struct ObjectWal {
     cluster_id: String,
     location: String,
     storage: Arc<dyn ObjectStorageTrait>,
+    pub flush: Flush,
 }
 
 impl ObjectWal {
@@ -46,6 +115,7 @@ impl ObjectWal {
             cluster_id: cluster_id.to_owned(),
             location: location.to_owned(),
             storage,
+            flush: Flush::default(),
         }
     }
 
@@ -89,11 +159,19 @@ impl Wal for ObjectWal {
 
     async fn open(
         &self,
-        node_id: i32,
-        epoch: i64,
+        node_id: u32,
+        epoch: u64,
     ) -> Result<Arc<dyn WriteAheadLogTrait>, StreamError> {
-        let (node_id, epoch) = (node_id as u32, epoch as u64);
         let mut config = self.config(&self.location, node_id, epoch, OpenMode::ReadWrite)?;
+        self.flush.apply(&self.location, &mut config)?;
+        tracing::info!(
+            interval = ?config.batch_interval,
+            bytes = config.max_bytes_in_batch,
+            min_interval = ?config.min_batch_interval,
+            waiting_bytes = config.max_unflushed_bytes,
+            uploads = config.max_inflight_upload_count,
+            "wal flush settings"
+        );
         let reservation = self.reservation(&self.storage, &config);
         reservation.acquire(node_id, epoch, false).await?;
 
@@ -129,6 +207,24 @@ impl Wal for ObjectWal {
         config.reservation_service = Arc::new(reservation);
         Ok(Arc::new(ObjectWalService::new(storage, config)))
     }
+
+    async fn remove(&self, request: &FailoverRequest) -> Result<(), StreamError> {
+        let FailoverRequest {
+            node_id,
+            node_epoch,
+            wal_config,
+        } = request;
+        let storage = self.storage_for(wal_config)?;
+        let config = self.config(wal_config, *node_id, *node_epoch, OpenMode::Recovery)?;
+        let reservation = self.reservation(&storage, &config);
+
+        // Taken first, so a writer that is still alive stops before its
+        // objects go.
+        reservation.acquire(*node_id, *node_epoch, true).await?;
+        ObjectWalService::delete(&*storage, &config).await?;
+        reservation.release(*node_id).await?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -146,6 +242,42 @@ mod tests {
 
     fn record(offset: u64) -> StreamRecordBatch {
         StreamRecordBatch::new(9, 1, offset, 1, Bytes::from_static(b"payload"))
+    }
+
+    #[test]
+    fn a_setting_gives_way_to_the_location_unless_it_is_given() {
+        let location = "0@mem://wal?batchInterval=5&maxBytesInBatch=100";
+        let mut config = ObjectWalConfig::from_uri_or_defaults(location).unwrap();
+
+        let flush = Flush {
+            interval: Setting::Unset,
+            bytes: Setting::Default(4096),
+            min_interval: Setting::Default(Duration::from_millis(50)),
+            waiting_bytes: Setting::Given(1 << 20),
+            uploads: Setting::Unset,
+        };
+        flush.apply(location, &mut config).unwrap();
+
+        assert_eq!(config.batch_interval, Duration::from_millis(5));
+        assert_eq!(config.max_bytes_in_batch, 100);
+        assert_eq!(config.min_batch_interval, Duration::from_millis(50));
+        assert_eq!(config.max_unflushed_bytes, 1 << 20);
+        assert_eq!(config.max_inflight_upload_count, 50);
+    }
+
+    #[test]
+    fn a_setting_given_twice_is_refused() {
+        let location = "0@mem://wal?maxBytesInBatch=100";
+        let mut config = ObjectWalConfig::from_uri_or_defaults(location).unwrap();
+
+        let flush = Flush {
+            bytes: Setting::Given(4096),
+            ..Flush::default()
+        };
+        let refused = flush.apply(location, &mut config).unwrap_err();
+
+        assert!(refused.to_string().contains("maxBytesInBatch"), "{refused}");
+        assert_eq!(config.max_bytes_in_batch, 100);
     }
 
     fn takeover(node_id: u32, node_epoch: u64) -> FailoverRequest {
@@ -167,6 +299,23 @@ mod tests {
 
         let fenced = own.append(record(1)).await.unwrap_err();
         assert!(matches!(fenced, WalError::Fenced { .. }), "{fenced}");
+    }
+
+    #[tokio::test]
+    async fn a_removed_wal_leaves_no_object_and_no_reservation() {
+        let storage = Arc::new(MemoryObjectStorage::new(0));
+        let wal = ObjectWal::new("cluster", LOCATION, storage.clone());
+        let own = wal.open(2, 7).await.unwrap();
+        own.start().await.unwrap();
+        own.append(record(0)).await.unwrap();
+        own.shutdown_gracefully().await;
+        assert!(!storage.list("").await.unwrap().is_empty());
+
+        wal.remove(&takeover(2, 7)).await.unwrap();
+
+        let left = storage.list("").await.unwrap();
+        assert!(left.is_empty(), "{left:?}");
+        wal.remove(&takeover(2, 7)).await.unwrap();
     }
 
     #[tokio::test]

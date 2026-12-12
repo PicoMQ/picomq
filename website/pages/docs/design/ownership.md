@@ -4,7 +4,7 @@ Each internal stream is served by exactly one node at a time. Single ownership i
 
 ## Node identity
 
-A node has a stable id, set in its configuration, and an epoch for each process that runs it. On startup the node registers through the metadata log with its id, a requested epoch taken from the wall clock, its advertised addresses, its slot count, and where its [write-ahead log](/docs/design/wal) lives.
+A node has a stable id, set in its configuration, and an epoch for each process that runs it. On startup the node registers with a metadata command carrying its id, a requested epoch taken from the wall clock, its advertised addresses, its slot count, and where its [write-ahead log](/docs/design/wal) lives.
 
 The log assigns the epoch: the requested one, or one past the stored epoch when that is not higher. Every registration therefore fences the incarnations before it. A replaced process that is still running finds its commands rejected and stops, and two processes claiming one node id resolve to whichever registered last.
 
@@ -16,7 +16,7 @@ A stream needs an owner when its partition is created, or when its owner is gone
 
 Slots are a capacity weight, `1` by default, so a node with `4` slots takes four times the streams of a node with `1`. They can be changed at runtime through the admin API, which shifts where future placements land without moving anything already placed. A placement can also name a node, which Kafka `CreatePartitions` uses for explicit replica assignments.
 
-Because the choice is a pure function of the replicated state, every node computes the same answer. Two nodes racing to place one stream propose two commands, the log orders them, and the second changes nothing.
+The choice is made inside the commit, on the latest state. Two nodes racing to place one stream propose two commands, the database serializes them, and the second changes nothing.
 
 ## Routing
 

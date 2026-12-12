@@ -6,9 +6,9 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use picomq_auth::{AuthError, Operation};
-use picomq_metadata::{MetadataState, StreamRow};
-use picomq_server::{Partition, Topic, TopicId, partition_log};
-use s3stream::StreamState;
+use picomq_core::topic::{Topic, TopicId};
+use picomq_metadata::Local;
+use picomq_server::{Log, Partition, Placement, partition_log};
 use serde_json::{Value, json};
 
 use super::{AdminState, allowed};
@@ -29,6 +29,7 @@ pub(crate) struct Offsets {
     pub(crate) start: u64,
     pub(crate) next: u64,
     pub(crate) at_timestamp: Option<u64>,
+    pub(crate) stored_bytes: u64,
 }
 
 pub(crate) async fn owned_offsets(
@@ -36,7 +37,7 @@ pub(crate) async fn owned_offsets(
     Path(id): Path<i32>,
     request: Request,
 ) -> Response {
-    if id != state.node.config().node_id {
+    if id != state.node.node_id() {
         return state.forward_to(id, request).await;
     }
 
@@ -56,60 +57,74 @@ pub(crate) async fn owned_offsets(
     };
 
     let mut topics: BTreeMap<String, Option<Topic>> = BTreeMap::new();
-    let mut owned = Vec::with_capacity(requests.len());
-    for request in requests {
+    for request in &requests {
         if let Entry::Vacant(slot) = topics.entry(request.topic.clone()) {
             let topic = state.node.topics().get(&request.topic).await;
             slot.insert(topic.ok().flatten());
         }
+    }
+    let mut wanted = Vec::with_capacity(requests.len());
+    for request in &requests {
         let Some(topic) = topics.get(&request.topic).and_then(Option::as_ref) else {
             continue;
         };
         if !allowed(principal.as_ref(), Operation::Head, topic) {
             return auth_error(&AuthError::Denied);
         }
-        let Some(offsets) = local(&state, topic, request.index, request.timestamp).await else {
-            continue;
-        };
-
-        owned.push(json!({
-            "topicId": topic.id.hex(),
-            "index": request.index,
-            "startOffset": offsets.start,
-            "nextOffset": offsets.next,
-            "atOffset": offsets.at_timestamp,
-        }));
+        wanted.push((topic, request.index, request.timestamp));
     }
+
+    let read = local_offsets(&state, &wanted).await;
+    let owned: Vec<Value> = wanted
+        .iter()
+        .zip(read)
+        .filter_map(|((topic, index, _), offsets)| {
+            let offsets = offsets?;
+            Some(json!({
+                "topicId": topic.id.hex(),
+                "index": index,
+                "startOffset": offsets.start,
+                "nextOffset": offsets.next,
+                "atOffset": offsets.at_timestamp,
+                "storedBytes": offsets.stored_bytes,
+            }))
+        })
+        .collect();
 
     (StatusCode::OK, Json(json!({ "partitions": owned }))).into_response()
 }
 
-pub(crate) fn row_of(
+pub(crate) async fn placements(
     state: &AdminState,
-    view: &MetadataState,
-    topic: &Topic,
-    index: u32,
-) -> Option<StreamRow> {
-    let log = partition_log(topic, index).ok()?;
-    let stream_id = state.node.service().stream_id(&log).ok()??;
-    view.streams().get(&stream_id).copied()
+    partitions: &[(&Topic, u32)],
+) -> Vec<Option<Placement>> {
+    let logs: Vec<Option<Log>> = partitions
+        .iter()
+        .map(|(topic, index)| partition_log(topic, *index).ok())
+        .collect();
+    let known: Vec<Log> = logs.iter().flatten().cloned().collect();
+    let mut placements = match state.node.service().placements(&known).await {
+        Ok(placements) => placements.into_iter(),
+        Err(_) => Vec::new().into_iter(),
+    };
+
+    logs.iter()
+        .map(|log| log.as_ref().and_then(|_| placements.next().flatten()))
+        .collect()
 }
 
 pub(crate) async fn current(
     state: &AdminState,
     headers: &HeaderMap,
-    view: &MetadataState,
-    partitions: &[(&Topic, u32, Option<StreamRow>)],
+    partitions: &[(&Topic, u32, Option<Placement>)],
     timestamp: Option<i64>,
 ) -> BTreeMap<Partition, (Option<Offsets>, bool)> {
-    let local_node = state.node.config().node_id;
+    let local_node = state.node.node_id();
 
     let mut remote: BTreeMap<i32, Vec<OffsetsRequest>> = BTreeMap::new();
-    for (topic, index, row) in partitions {
-        let owner = row
-            .and_then(|row| open_elsewhere(&row, local_node))
-            .filter(|owner| !fenced(view, *owner));
-        if let Some(owner) = owner {
+    for (topic, index, placement) in partitions {
+        let owner = placement.and_then(|placement| placement.node_id);
+        if let Some(owner) = owner.filter(|owner| *owner != local_node) {
             remote.entry(owner).or_default().push(OffsetsRequest {
                 topic: topic.name.spelling().to_owned(),
                 index: *index,
@@ -119,24 +134,34 @@ pub(crate) async fn current(
     }
     let owned = from_owners(state, headers, remote).await;
 
-    let mut known = BTreeMap::new();
-    for (topic, index, row) in partitions {
-        let partition = Partition::new(topic.id, *index);
-        let offsets = match owned.get(&partition) {
-            Some(offsets) => (Some(*offsets), true),
-            None => {
-                let elsewhere = row.and_then(|row| open_elsewhere(&row, local_node));
-                let offsets = local(state, topic, *index, timestamp).await;
-                (offsets, elsewhere.is_none())
-            }
-        };
-        known.insert(partition, offsets);
+    let local: Vec<_> = partitions
+        .iter()
+        .filter(|(_, _, placement)| {
+            placement.and_then(|placement| placement.node_id) == Some(local_node)
+        })
+        .map(|(topic, index, _)| (*topic, *index, timestamp))
+        .collect();
+    let read = local_offsets(state, &local).await;
+
+    let mut known: BTreeMap<Partition, (Option<Offsets>, bool)> = partitions
+        .iter()
+        .map(|(topic, index, _)| {
+            let partition = Partition::new(topic.id, *index);
+            let offsets = owned.get(&partition).copied();
+            (partition, (offsets, offsets.is_some()))
+        })
+        .collect();
+    for ((topic, index, _), offsets) in local.iter().zip(read) {
+        known.insert(
+            Partition::new(topic.id, *index),
+            (offsets, offsets.is_some()),
+        );
     }
     known
 }
 
-pub(crate) fn fenced(view: &MetadataState, node: i32) -> bool {
-    view.nodes().get(&node).is_some_and(|row| row.fenced)
+pub(crate) fn fenced(local: &Local, node: i32) -> bool {
+    local.nodes().get(&node).is_some_and(|row| row.fenced())
 }
 
 async fn from_owners(
@@ -167,35 +192,42 @@ async fn from_owners(
         .collect()
 }
 
-async fn local(
+async fn local_offsets(
     state: &AdminState,
-    topic: &Topic,
-    index: u32,
-    timestamp: Option<i64>,
-) -> Option<Offsets> {
-    let topics = state.node.topics();
-    let offsets = topics.offsets(topic, index).ok()?;
-    let next = offsets.next_offset.record_offset();
-
-    let at_timestamp = match timestamp {
-        Some(timestamp) => Some(
-            topics
-                .record_at_or_after(topic, index, timestamp)
-                .await
-                .ok()?
-                .map_or(next, |record| record.offset.record_offset()),
-        ),
-        None => None,
+    partitions: &[(&Topic, u32, Option<i64>)],
+) -> Vec<Option<Offsets>> {
+    let logs: Vec<Log> = partitions
+        .iter()
+        .filter_map(|(topic, index, _)| partition_log(topic, *index).ok())
+        .collect();
+    let stored = match state.node.service().stored_bytes(&logs).await {
+        Ok(stored) if stored.len() == partitions.len() => stored,
+        _ => vec![None; partitions.len()],
     };
-    Some(Offsets {
-        start: offsets.start_offset.record_offset(),
-        next,
-        at_timestamp,
-    })
-}
 
-fn open_elsewhere(row: &StreamRow, local: i32) -> Option<i32> {
-    (row.state == StreamState::Opened && row.node_id != local).then_some(row.node_id)
+    let topics = state.node.topics();
+    let mut read = Vec::with_capacity(partitions.len());
+    for ((topic, index, timestamp), stored) in partitions.iter().zip(stored) {
+        let offsets = async {
+            let offsets = topics.offsets(topic, *index).await.ok()?;
+            let next = offsets.next_offset.record_offset();
+            let at_timestamp = match timestamp {
+                Some(timestamp) => {
+                    let found = topics.record_at_or_after(topic, *index, *timestamp).await;
+                    Some(found.ok()?.map_or(next, |record| record.offset))
+                }
+                None => None,
+            };
+            Some(Offsets {
+                start: offsets.start_offset.record_offset(),
+                next,
+                at_timestamp,
+                stored_bytes: stored?,
+            })
+        };
+        read.push(offsets.await);
+    }
+    read
 }
 
 fn requests(body: &Value) -> Option<Vec<OffsetsRequest>> {
@@ -224,6 +256,7 @@ fn reported(body: &Value) -> Vec<(Partition, Offsets)> {
                 start: entry["startOffset"].as_u64()?,
                 next: entry["nextOffset"].as_u64()?,
                 at_timestamp: entry["atOffset"].as_u64(),
+                stored_bytes: entry["storedBytes"].as_u64()?,
             };
             Some((Partition::new(topic, index), offsets))
         })

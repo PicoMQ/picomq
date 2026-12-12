@@ -22,7 +22,7 @@ export PATH="$HOME/.cargo/bin:$PATH"
 ## Run a node
 
 ```bash
-# single node: SQLite metadata log, local object storage
+# single node: SQLite metadata, local object storage
 pico serve \
     --meta-url sqlite:./data/meta.db \
     --storage=-2@file://./objects

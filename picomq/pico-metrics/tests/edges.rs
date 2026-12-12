@@ -13,7 +13,7 @@ fn inputs_outside_every_range_land_in_the_edge_slots() {
     picomq_metrics::kafka(i16::MAX, true, Duration::ZERO);
     picomq_metrics::name_kafka_operation(i16::MAX, "Unknown");
 
-    let text = metrics.render(0);
+    let text = metrics.render(&picomq_metrics::Gauges::default());
     assert!(
         text.contains(r#"pico_requests_total{protocol="admin",operation="OTHER",status="1xx"} 1"#)
     );

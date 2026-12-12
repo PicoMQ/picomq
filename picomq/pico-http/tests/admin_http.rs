@@ -61,11 +61,10 @@ async fn health_and_ready() {
     assert_eq!(ready.status(), 200);
     let body: serde_json::Value = ready.json().await.unwrap();
     assert_eq!(body["ready"], true);
-    assert_eq!(body["registered"], true);
-    assert_eq!(body["fenced"], false);
+    assert_eq!(body["membership"], "active");
     assert_eq!(body["nodeId"], 1);
     assert!(
-        body["appliedIndex"].as_u64().unwrap() > 0,
+        body["version"].as_u64().unwrap() > 0,
         "registration applied: {body}"
     );
 }
@@ -74,7 +73,7 @@ async fn health_and_ready() {
 async fn a_fenced_node_is_not_ready() {
     let server = common::picomq_server().await;
     let node = server.node.metadata().proposer();
-    let heartbeats = server.node.views().load().state.nodes()[&node.node_id].heartbeats;
+    let heartbeats = server.node.lookup().local().nodes()[&node.node_id].heartbeats;
     server
         .node
         .metadata()
@@ -90,8 +89,7 @@ async fn a_fenced_node_is_not_ready() {
         .unwrap();
     assert_eq!(ready.status(), 503);
     let body: serde_json::Value = ready.json().await.unwrap();
-    assert_eq!(body["registered"], true);
-    assert_eq!(body["fenced"], true);
+    assert_eq!(body["membership"], "fenced");
 
     let nodes: serde_json::Value = client
         .get(format!("{}/admin/nodes", server.admin_url))
@@ -101,7 +99,7 @@ async fn a_fenced_node_is_not_ready() {
         .json()
         .await
         .unwrap();
-    assert_eq!(nodes["items"][0]["fenced"], true);
+    assert_eq!(nodes["items"][0]["membership"], "fenced");
 }
 
 #[tokio::test]
@@ -133,7 +131,10 @@ async fn ready_fails_while_draining() {
     assert_eq!(ready.status(), 503, "draining node is not ready");
     let body: serde_json::Value = ready.json().await.unwrap();
     assert_eq!(body["serving"], false);
-    assert_eq!(body["registered"], true, "still registered while draining");
+    assert_eq!(
+        body["membership"], "active",
+        "still registered while draining"
+    );
 
     // Liveness stays up: the process is healthy, just not accepting new work.
     let health = client
@@ -222,11 +223,11 @@ async fn cluster_nodes_and_stream_detail() {
         .await
         .unwrap();
     assert_eq!(cluster["nodeId"], 1);
-    assert_eq!(cluster["registered"], true);
-    assert_eq!(cluster["streamCount"], 1);
-    assert_eq!(cluster["pendingTransferCount"], 0);
+    assert_eq!(cluster["membership"], "active");
+    assert_eq!(cluster["shardCount"], 256);
+    assert!(cluster["storedBytes"].is_u64());
     assert_eq!(cluster["leaseHolder"], serde_json::Value::Null);
-    assert!(cluster["appliedIndex"].as_u64().unwrap() > 0);
+    assert!(cluster["version"].as_u64().unwrap() > 0);
 
     let nodes: serde_json::Value = client
         .get(format!("{}/admin/nodes", server.admin_url))
@@ -240,7 +241,10 @@ async fn cluster_nodes_and_stream_detail() {
     assert_eq!(list.len(), 1);
     assert_eq!(list[0]["nodeId"], 1);
     assert_eq!(list[0]["local"], true);
-    assert_eq!(list[0]["openingCount"], 1, "stream opened by the append");
+    assert_eq!(
+        list[0]["shardCount"], 1,
+        "the append took the stream's shard"
+    );
     assert!(list[0]["slots"].as_u64().unwrap() > 0);
 
     let node = client
@@ -270,9 +274,9 @@ async fn cluster_nodes_and_stream_detail() {
     let body: serde_json::Value = partition.json().await.unwrap();
     assert_eq!(body["index"], 0);
     assert_eq!(body["ownerNodeId"], 1);
-    assert_eq!(body["state"], "opened");
+    assert!(body["shard"].is_u64());
+    assert_eq!(body["epoch"], 1);
     assert_eq!(body["current"], true);
-    assert_eq!(body["pendingTransfer"], serde_json::Value::Null);
 
     for missing in ["absent/partitions/0", "%2Forders%2Flive/partitions/1"] {
         let response = client

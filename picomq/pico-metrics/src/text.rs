@@ -9,7 +9,24 @@ use crate::instruments::{
     TransferOutcome, audience_slot,
 };
 
-pub(crate) fn render(instruments: &Instruments, logs_owned: u64) -> String {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Gauges {
+    pub shards_served: u64,
+    pub open_streams: u64,
+    pub wal_uploads: u64,
+    pub memory: Vec<MemoryGauge>,
+    pub resident: Option<u64>,
+    pub allocated: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryGauge {
+    pub holder: &'static str,
+    pub used: u64,
+    pub limit: u64,
+}
+
+pub(crate) fn render(instruments: &Instruments, gauges: &Gauges) -> String {
     let mut out = String::new();
 
     family(&mut out, "pico_requests_total", "counter");
@@ -113,8 +130,31 @@ pub(crate) fn render(instruments: &Instruments, logs_owned: u64) -> String {
         family(&mut out, name, "gauge");
         sample(&mut out, name, "", gauge.load(Ordering::Relaxed));
     }
-    family(&mut out, "pico_logs_owned", "gauge");
-    sample(&mut out, "pico_logs_owned", "", logs_owned);
+    family(&mut out, "pico_shards_served", "gauge");
+    sample(&mut out, "pico_shards_served", "", gauges.shards_served);
+    family(&mut out, "pico_open_streams", "gauge");
+    sample(&mut out, "pico_open_streams", "", gauges.open_streams);
+    family(&mut out, "pico_wal_uploads", "gauge");
+    sample(&mut out, "pico_wal_uploads", "", gauges.wal_uploads);
+
+    family(&mut out, "pico_memory_bytes", "gauge");
+    for gauge in &gauges.memory {
+        let labels = format!(r#"holder="{}""#, gauge.holder);
+        sample(&mut out, "pico_memory_bytes", &labels, gauge.used);
+    }
+    family(&mut out, "pico_memory_limit_bytes", "gauge");
+    for gauge in &gauges.memory {
+        let labels = format!(r#"holder="{}""#, gauge.holder);
+        sample(&mut out, "pico_memory_limit_bytes", &labels, gauge.limit);
+    }
+    if let Some(resident) = gauges.resident {
+        family(&mut out, "pico_process_resident_bytes", "gauge");
+        sample(&mut out, "pico_process_resident_bytes", "", resident);
+    }
+    if let Some(allocated) = gauges.allocated {
+        family(&mut out, "pico_process_allocated_bytes", "gauge");
+        sample(&mut out, "pico_process_allocated_bytes", "", allocated);
+    }
 
     out
 }

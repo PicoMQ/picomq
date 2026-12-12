@@ -1,3 +1,4 @@
+import type { Membership } from './nodes'
 import { read } from './query'
 
 export interface Cluster {
@@ -5,31 +6,20 @@ export interface Cluster {
   nodeId: number
   nodeEpoch: number
   advertisedAddress: string
-  registered: boolean
-  fenced: boolean
-  appliedIndex: number
-  streamCount: number
+  membership: Membership | null
+  version: number
+  shardCount: number
   objectCount: number
-  streamSetObjectCount: number
-  streamObjectCount: number
+  storedBytes: number
   preparedObjectCount: number
   gc: {
     backlog: number
     oldestSeq: number | null
     nextSeq: number
   }
-  kvEntryCount: number
-  kvBytes: number
-  pendingTransferCount: number
+  topicCount: number
+  tokenCount: number
   leaseHolder: boolean | null
-  snapshot: {
-    lastAppliedIndex: number
-    lastBytes: number
-    lastDurationMs: number
-    lastAtMs: number
-    taken: number
-    failed: number
-  }
 }
 
 export const cluster = () => read<Cluster>(['cluster'])

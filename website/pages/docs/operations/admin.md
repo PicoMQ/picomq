@@ -35,8 +35,8 @@ Every route works on every node. Most are answered from the node's in-memory met
 | Route | Permission | What it does |
 | --- | --- | --- |
 | `GET /health` | open | Liveness, answers whenever the process is up |
-| `GET /ready` | open | `200` when ready, `503` when not, with `ready`, `serving`, `registered`, `fenced`, `appliedIndex`, and `nodeId` |
-| `GET /admin/cluster` | `cluster_read` | Identity and epoch, `registered` and `fenced`, applied index, stream and object counts, the `gc` backlog, KV size, snapshot stats, lease holder, `pendingTransferCount` |
+| `GET /ready` | open | `200` when ready, `503` when not, with `ready`, `serving`, `registered`, `fenced`, `version`, and `nodeId` |
+| `GET /admin/cluster` | `cluster_read` | Identity and epoch, `registered` and `fenced`, the metadata version, stream, object, topic and token counts, the `gc` backlog, lease holder, `pendingTransferCount` |
 | `GET /admin/overview` | `cluster_read` | The ten largest topics by stored bytes and the ten busiest by write rate, recomputed at most every `60` s when asked, with `computedAtMs`. Rates compare two passes, so `writeRateSinceMs` is `null` until a node's second pass |
 | `GET /admin/transfers` | `cluster_read` | Pending transfers, each `{log, fromNode, toNode}` |
 | `POST /admin/transfers` | `transfer_stream` | Starts a transfer, body `{"topic": name, "partition": n, "toNode": id}`. `202`, completion is asynchronous |
@@ -144,7 +144,7 @@ The token routes, `GET` and `POST /admin/tokens` and `DELETE /admin/tokens/{id}`
 
 ## Interpreting the numbers
 
-- **Applied index.** The cluster's logical clock, the position of the last metadata command this node has applied. It grows with all activity, including background work, so steady growth on an idle-looking cluster is normal. Two nodes briefly showing different values just means one is a moment behind on the log.
+- **Metadata version.** The cluster's logical clock, the version of the latest metadata commit this node has installed. It grows with all activity, including background work, so steady growth on an idle-looking cluster is normal. Two nodes briefly showing different values just means one is a moment behind.
 - **Readiness.** A node is ready once it is serving and registered, and never while it is fenced. A fenced node stops on its own, see [Failover](/docs/design/failover), and its row keeps `fenced: true` until the node restarts and registers again. A row that stays fenced means that node is gone, and its streams have already moved.
 - **GC backlog.** The number of objects marked for deletion that the cleaner has not yet processed. It should hover near zero, and sustained growth means cleanup is not keeping up or the lease holder is unhealthy. `leaseHolder` says whether this node currently runs that maintenance.
 

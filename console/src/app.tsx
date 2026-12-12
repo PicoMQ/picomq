@@ -1,5 +1,5 @@
 import { MutationCache, QueryCache, QueryClient, QueryClientProvider, useQuery } from '@tanstack/preact-query'
-import { ArrowLeftRight, BookOpen, KeyRound, Layers, LayoutDashboard, LogOut, Server, Users } from 'lucide-preact'
+import { Boxes, BookOpen, KeyRound, Layers, LayoutDashboard, LogOut, Server, Users } from 'lucide-preact'
 import { LocationProvider, Route, Router, lazy, useLocation } from 'preact-iso'
 import { useState } from 'preact/hooks'
 
@@ -9,6 +9,7 @@ import { REFRESH_MS } from './api/query'
 import { Button } from './components/button'
 import { Login } from './components/login'
 import { Logo } from './components/logo'
+import { MembershipTag } from './components/membership'
 import { Tag } from './components/tag'
 import { current } from './location'
 
@@ -21,7 +22,7 @@ const SECTIONS = [
   { href: '/topics', label: 'Topics', icon: Layers },
   { href: '/groups', label: 'Groups', icon: Users },
   { href: '/nodes', label: 'Nodes', icon: Server },
-  { href: '/transfers', label: 'Transfers', icon: ArrowLeftRight },
+  { href: '/shards', label: 'Shards', icon: Boxes },
   { href: '/tokens', label: 'Tokens', icon: KeyRound },
 ]
 
@@ -32,7 +33,7 @@ const Groups = lazy(() => import('./views/groups'))
 const GroupView = lazy(() => import('./views/group'))
 const Nodes = lazy(() => import('./views/nodes'))
 const NodeView = lazy(() => import('./views/node'))
-const Transfers = lazy(() => import('./views/transfers'))
+const Shards = lazy(() => import('./views/shards'))
 const Tokens = lazy(() => import('./views/tokens'))
 const Missing = lazy(() => import('./views/missing'))
 
@@ -95,7 +96,7 @@ export function App() {
               <Route path="/groups/:id/:tab" component={GroupView} />
               <Route path="/nodes" component={Nodes} />
               <Route path="/nodes/:id" component={NodeView} />
-              <Route path="/transfers" component={Transfers} />
+              <Route path="/shards" component={Shards} />
               <Route path="/tokens" component={Tokens} />
               <Route default component={Missing} />
             </Router>
@@ -120,7 +121,7 @@ function Header({ onSignOut }: { onSignOut: () => void }) {
           <span class="app-separator">/</span>
           <span class="app-node">node {data.nodeId}</span>
           {data.leaseHolder && <Tag>lease holder</Tag>}
-          {data.fenced && <Tag kind="danger">fenced</Tag>}
+          {data.membership !== 'active' && <MembershipTag membership={data.membership} />}
         </>
       )}
       {token.get() && (

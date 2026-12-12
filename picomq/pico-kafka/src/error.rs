@@ -8,6 +8,8 @@ pub enum KafkaError {
     FrameTooLarge { size: usize, max: usize },
     #[error("invalid frame size: {0}")]
     InvalidFrameSize(i32),
+    #[error("no byte of a frame moved for {0:?}")]
+    Stalled(std::time::Duration),
     #[error("protocol: {0}")]
     Protocol(String),
     #[error("unsupported api key {api_key} version {api_version}")]

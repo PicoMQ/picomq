@@ -20,6 +20,8 @@ use tokio_stream::StreamExt as _;
 use tokio_stream::wrappers::ReceiverStream;
 
 use picomq_auth::{Audience, Authorizer, Resource};
+use picomq_core::record::{LogRecord, StreamRecord};
+use picomq_core::topic::Topic;
 use picomq_protocol::mime::mime_of;
 use picomq_protocol::pico::{
     CT_BATCH_BINARY, CT_BATCH_JSON, CT_EVENT_STREAM, CT_JSON, DEFAULT_CT, E_BAD_REQUEST, E_CLOSED,
@@ -37,8 +39,8 @@ use picomq_protocol::record::{
 };
 use picomq_server::ownership::OwnershipService;
 use picomq_server::{
-    AppendCommand, CreateCommand, ErrorKind, LogOffsets, LogRecord, OffsetToken, ReadResult,
-    ServiceError, StreamRecord, Topic, Topics,
+    AppendCommand, CreateCommand, DEFAULT_REQUEST_MEMORY_BYTES, ErrorKind, LogOffsets, OffsetToken,
+    ReadResult, RequestMemory, Reservation, ServiceError, Topics,
 };
 
 use crate::auth::Permit;
@@ -49,7 +51,8 @@ use crate::http::{
 };
 use crate::paging::Paging;
 use crate::partition;
-use crate::route::{RoutingMode, is_root, route, stream_name};
+use crate::requests::{attach, refused, reserve_response};
+use crate::route::{Routing, RoutingMode, is_root, stream_name};
 
 const CACHE_CATCH_UP: &str = "public, max-age=60, stale-while-revalidate=300";
 
@@ -69,6 +72,7 @@ pub struct PicoFrontend {
     sse_max_duration: Duration,
     max_chunk_size: usize,
     max_request_size: usize,
+    requests: Arc<RequestMemory>,
 }
 
 impl PicoFrontend {
@@ -114,6 +118,7 @@ impl PicoFrontend {
             } else {
                 DEFAULT_MAX_REQUEST_SIZE
             },
+            requests: Arc::new(RequestMemory::new(DEFAULT_REQUEST_MEMORY_BYTES)),
         }
     }
 
@@ -121,6 +126,19 @@ impl PicoFrontend {
     pub fn with_authorizer(mut self, authorizer: Option<Arc<Authorizer>>) -> Self {
         self.authorizer = authorizer;
         self
+    }
+
+    pub fn with_requests(mut self, requests: Arc<RequestMemory>) -> Self {
+        self.requests = requests;
+        self
+    }
+
+    fn routing(&self) -> Routing<'_> {
+        Routing {
+            ownership: self.ownership.as_ref(),
+            topics: &self.topics,
+            mode: self.mode,
+        }
     }
 
     /// (`app.addHttpHandler(..., router::handle)`).
@@ -166,20 +184,22 @@ async fn dispatch(
         Ok(requested) => requested,
         Err(e) => return service_error_response(e),
     };
-    if let Some(response) = route(
-        frontend.ownership.as_ref(),
-        &frontend.topics,
-        frontend.mode,
-        &parts.method,
-        &parts.uri,
-        &name,
-        requested,
-    )
-    .await
+    let routing = frontend.routing();
+    if let Some(response) = routing
+        .route(&parts.method, &parts.uri, &name, requested)
+        .await
     {
         return response;
     }
-    frontend.handle(parts, body, name, requested, permit).await
+
+    let (method, uri) = (parts.method.clone(), parts.uri.clone());
+    let response = frontend
+        .handle(parts, body, name.clone(), requested, permit)
+        .await;
+
+    routing
+        .route_refused(response, &method, &uri, &name, requested)
+        .await
 }
 
 impl PicoFrontend {
@@ -261,7 +281,7 @@ impl PicoFrontend {
             })
             .await?;
         let meta = result.meta;
-        let offsets = meta.partitions.first();
+        let offsets = meta.offsets.as_ref();
 
         let mut response = respond(
             if result.created { 201 } else { 200 },
@@ -390,7 +410,8 @@ impl PicoFrontend {
         match query_param(uri, Q_LIVE)? {
             None => {
                 let out = self.read(name, partition, seq, uri).await?;
-                self.write_read(uri, headers, &scope, seq, out, false)
+                self.read_response(uri, headers, &scope, seq, out, false)
+                    .await
             }
             Some(mode) if mode == LIVE_LONG_POLL => {
                 self.long_poll(uri, headers, name, partition, &scope, seq)
@@ -419,7 +440,8 @@ impl PicoFrontend {
                 permit.is_none_or(|permit| {
                     permit.principal.scope.allows_stream(topic.name.spelling())
                 })
-            });
+            })
+            .await?;
 
         let mut response = paging.reply(page, |_, topic| {
             let spelling = topic.name.spelling();
@@ -472,7 +494,9 @@ impl PicoFrontend {
         let cursor = cursor(query_param(uri, Q_CURSOR)?.as_deref());
         let out = self.read(name, partition, seq, uri).await?;
         if !(out.records.is_empty() && out.up_to_date) || out.closed {
-            let mut response = self.write_read(uri, headers, scope, seq, out, true)?;
+            let mut response = self
+                .read_response(uri, headers, scope, seq, out, true)
+                .await?;
             set_header(&mut response, H_CURSOR, &cursor.to_string());
             return Ok(response);
         }
@@ -484,7 +508,9 @@ impl PicoFrontend {
             .await?
         {
             let out = self.read(name, partition, seq, uri).await?;
-            let mut response = self.write_read(uri, headers, scope, seq, out, true)?;
+            let mut response = self
+                .read_response(uri, headers, scope, seq, out, true)
+                .await?;
             set_header(&mut response, H_CURSOR, &cursor.to_string());
             return Ok(response);
         }
@@ -509,8 +535,9 @@ impl PicoFrontend {
             return Ok(respond(404, None, false));
         }
 
-        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(8);
+        let (tx, rx) = tokio::sync::mpsc::channel::<(Bytes, Reservation)>(8);
         let topics = self.topics.clone();
+        let requests = self.requests.clone();
         let name = name.to_owned();
         let max_chunk_size = self.max_chunk_size;
         let deadline = tokio::time::Instant::now() + self.sse_max_duration;
@@ -525,19 +552,16 @@ impl PicoFrontend {
                 };
 
                 if !read.records.is_empty() {
+                    let reservation = requests.reserve(read.value_bytes()).await;
                     seq = read.next_offset;
                     let closed_at_tail = read.closed && read.up_to_date;
                     let records = to_sequenced(&read.records);
-                    if tx
-                        .send(sse_data_event(&records, seq.record_offset()))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
-                    let control =
-                        sse_control_event(seq.record_offset(), read.up_to_date, closed_at_tail);
-                    if tx.send(control).await.is_err() || closed_at_tail {
+                    let events = [
+                        sse_data_event(&records, seq.record_offset()),
+                        sse_control_event(seq.record_offset(), read.up_to_date, closed_at_tail),
+                    ];
+                    let events = Bytes::from(events.concat());
+                    if tx.send((events, reservation)).await.is_err() || closed_at_tail {
                         return;
                     }
                     announced_caught_up = read.up_to_date;
@@ -545,19 +569,14 @@ impl PicoFrontend {
                 }
 
                 if read.closed {
-                    let _ = tx
-                        .send(sse_control_event(
-                            read.next_offset.record_offset(),
-                            true,
-                            true,
-                        ))
-                        .await;
+                    let control = sse_control_event(read.next_offset.record_offset(), true, true);
+                    let _ = tx.send((control, Reservation::default())).await;
                     return;
                 }
 
                 if !announced_caught_up {
                     let control = sse_control_event(read.next_offset.record_offset(), true, false);
-                    if tx.send(control).await.is_err() {
+                    if tx.send((control, Reservation::default())).await.is_err() {
                         return;
                     }
                     announced_caught_up = true;
@@ -580,8 +599,28 @@ impl PicoFrontend {
             CT_EVENT_STREAM,
         );
         set_header(&mut response, header::CACHE_CONTROL.as_str(), "no-cache");
-        *response.body_mut() =
-            Body::from_stream(ReceiverStream::new(rx).map(Ok::<_, std::convert::Infallible>));
+        *response.body_mut() = Body::from_stream(
+            ReceiverStream::new(rx)
+                .map(|(event, _reservation)| Ok::<_, std::convert::Infallible>(event)),
+        );
+        Ok(response)
+    }
+
+    async fn read_response(
+        &self,
+        uri: &Uri,
+        headers: &HeaderMap,
+        scope: &str,
+        start: OffsetToken,
+        out: ReadResult,
+        live: bool,
+    ) -> Result<Response, ServiceError> {
+        let Some(reservation) = reserve_response(&self.requests, out.value_bytes()).await else {
+            return Ok(refused());
+        };
+
+        let mut response = self.write_read(uri, headers, scope, start, out, live)?;
+        attach(&mut response, reservation);
         Ok(response)
     }
 
@@ -713,7 +752,8 @@ fn options() -> Response {
 }
 
 pub(crate) fn service_error_response(e: ServiceError) -> Response {
-    match e.kind {
+    let kind = e.kind;
+    let mut response = match e.kind {
         ErrorKind::NotFound => error(404, E_NOT_FOUND, "no such stream", None),
         ErrorKind::BadRequest | ErrorKind::InvalidName | ErrorKind::CorruptBatch => {
             error(400, E_BAD_REQUEST, &e.message, None)
@@ -748,7 +788,10 @@ pub(crate) fn service_error_response(e: ServiceError) -> Response {
         ErrorKind::Transferring | ErrorKind::Unavailable => {
             error(503, E_UNAVAILABLE, &e.message, None)
         }
-    }
+    };
+    response.extensions_mut().insert(kind);
+
+    response
 }
 
 /// A batch body carries full records; any other body is one record whose
@@ -831,7 +874,7 @@ fn to_sequenced(records: &[StreamRecord]) -> Vec<SequencedRecord> {
     records
         .iter()
         .map(|record| SequencedRecord {
-            seq: record.offset.record_offset(),
+            seq: record.offset,
             record: PicoRecord {
                 timestamp: record.record.timestamp_ms,
                 key: record.record.key.clone(),

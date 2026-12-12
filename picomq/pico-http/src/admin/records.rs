@@ -9,10 +9,9 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use picomq_auth::Operation;
-use picomq_server::{
-    AppendCommand, Log, LogRecord, OffsetToken, Page, ServiceError, StreamRecord, Topic,
-    partition_log,
-};
+use picomq_core::record::{LogRecord, StreamRecord};
+use picomq_core::topic::Topic;
+use picomq_server::{AppendCommand, Log, OffsetToken, Page, ServiceError, partition_log};
 use serde_json::{Value, json};
 
 use super::{AdminState, authorized_topic};
@@ -211,7 +210,7 @@ async fn start_of(
                 .map_err(|_| bad("timestamp must be milliseconds since the epoch"))?;
             let topics = state.node.topics();
             match topics.record_at_or_after(topic, index, timestamp).await {
-                Ok(Some(record)) => Ok(record.offset.record_offset()),
+                Ok(Some(record)) => Ok(record.offset),
                 Ok(None) => topics
                     .watermarks(topic, index)
                     .await
@@ -257,7 +256,7 @@ async fn scan(
         exhausted = read.up_to_date || count == 0;
 
         for (position, record) in read.records.into_iter().enumerate() {
-            let offset = record.offset.record_offset();
+            let offset = record.offset;
             scanned += 1;
             bytes += record.record.size_hint();
             last = Some(offset);
@@ -296,7 +295,7 @@ async fn read_one(
     Ok(read
         .records
         .into_iter()
-        .find(|record| record.offset.record_offset() == offset))
+        .find(|record| record.offset == offset))
 }
 
 fn wait_of(uri: &Uri) -> Result<Duration, String> {
@@ -407,7 +406,7 @@ fn record_json(record: &StreamRecord, limit: usize) -> Value {
         .collect();
 
     json!({
-        "offset": record.offset.record_offset(),
+        "offset": record.offset,
         "timestamp": stored.timestamp_ms,
         "key": key,
         "headers": headers,

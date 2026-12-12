@@ -12,6 +12,7 @@ use picomq_server::{ErrorKind, ServiceError, Topics};
 use serde_json::{Value, json};
 
 use crate::RoutingMode;
+use crate::route::Routing;
 
 /// The stream config routes beside a protocol listener. They authenticate
 /// like that listener's stream routes.
@@ -45,6 +46,14 @@ pub fn router(
 }
 
 impl CommonState {
+    pub(crate) fn routing(&self) -> Routing<'_> {
+        Routing {
+            ownership: self.ownership.as_ref(),
+            topics: &self.topics,
+            mode: self.mode,
+        }
+    }
+
     /// Authorizes `op` on a stream, resolving the caller's name prefix.
     /// Returns the stored name. Auth off passes the name through.
     pub(crate) async fn admit_stream(

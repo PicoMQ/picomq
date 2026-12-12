@@ -129,6 +129,31 @@ async fn pico_gate_enforces_bearer_and_scope() {
 /// A path that does not decode to text is refused only after the caller is
 /// authenticated, so the gate reveals nothing to a stranger.
 #[tokio::test]
+async fn a_caller_without_a_credential_is_refused_before_memory_is_reserved_for_its_body() {
+    let (server, token, node) =
+        gated_server(HttpProtocol::Pico, full_stream_scope("", false)).await;
+    let http = reqwest::Client::new();
+    let url = format!("http://{}/gated/orders", server.local_addr());
+    let limit = node.requests().budget().limit as usize;
+    let all = node.requests().reserve(limit).await;
+
+    let anonymous = http.post(&url).body("one").send().await.unwrap();
+    let known = http
+        .post(&url)
+        .bearer_auth(&token)
+        .body("one")
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(anonymous.status(), 401);
+    assert_eq!(known.status(), 503);
+
+    drop(all);
+    server.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_malformed_path_is_refused_after_authentication() {
     let (server, wire, _node) =
         gated_server(HttpProtocol::Pico, full_stream_scope("/it/", false)).await;

@@ -32,7 +32,7 @@ fn wal(dir: &Path, name: &str) -> String {
     format!("2@file://{}?batchInterval=5", dir.join(name).display())
 }
 
-fn config(dir: &Path, protocol: HttpProtocol, node_epoch: i64) -> ServerConfig {
+fn config(dir: &Path, protocol: HttpProtocol, node_epoch: u64) -> ServerConfig {
     ServerConfig {
         node_epoch,
         addr: loopback(),
@@ -60,13 +60,13 @@ struct Node {
 }
 
 impl Node {
-    async fn start(dir: &Path, protocol: HttpProtocol, epoch: i64) -> Self {
+    async fn start(dir: &Path, protocol: HttpProtocol, epoch: u64) -> Self {
         Self::serve(config(dir, protocol, epoch)).await
     }
 
     async fn member(dir: &Path, node_id: i32) -> Self {
         Self::serve(ServerConfig {
-            node_id,
+            node_id: Some(node_id),
             wal_uri: Some(wal(dir, &format!("wal-{node_id}"))),
             ..config(dir, HttpProtocol::Pico, 1)
         })
@@ -1047,13 +1047,6 @@ async fn kafka_clients_follow_partition_leaders_across_nodes() {
     drop(consumer);
     let node = first.server.node();
     let topic = node.topics().get("/spread").await.unwrap().unwrap();
-    let streams: Vec<u64> = (0..topic.partitions)
-        .map(|index| {
-            let log = picomq_server::partition_log(&topic, index).unwrap();
-            node.service().stream_id(&log).unwrap().unwrap()
-        })
-        .collect();
-
     let deleted = first
         .http
         .delete(first.url("/spread"))
@@ -1062,17 +1055,12 @@ async fn kafka_clients_follow_partition_leaders_across_nodes() {
         .unwrap();
     assert_eq!(deleted.status(), 204);
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while streams
-        .iter()
-        .any(|stream_id| node.views().load().state.streams().contains_key(stream_id))
-    {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "streams of the deleted topic remain"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let lookup = node.metadata().lookup().clone();
+    let remaining = lookup.topic_by_stream(topic.first_stream).await.unwrap();
+    assert!(
+        remaining.is_none(),
+        "the deleted topic still has its streams"
+    );
 
     first.shutdown().await;
     second.shutdown().await;

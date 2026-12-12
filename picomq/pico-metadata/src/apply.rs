@@ -2,26 +2,26 @@
 //!
 //! Every command but `RegisterNode` is checked against its proposer first: a
 //! node that is unregistered, fenced, or behind its current epoch changes
-//! nothing. Fencing, idempotency and cascade rules all live in this one pure function.
+//! nothing. Fencing and idempotency rules all live in this one pure function.
 //! It is deterministic and synchronous. No clock (`now_ms` rides in the
 //! command), no I/O, no locks. So the same state and command always produce
 //! the same next state and result.
 
-use s3stream::{
-    CommitStreamSetObjectRequest, CompactOperations, CompactStreamObjectRequest, NOOP_OBJECT_ID,
-    S3ObjectMetadata, S3ObjectType, StreamObject, StreamOffsetRange, StreamState,
+use picomq_core::topic::{Topic, TopicState, first_stream};
+use s3stream::{Change, Object, ShardChange};
+
+use crate::catalog::{CatalogKey, CatalogRow, Expected, GroupRow};
+use crate::command::{MetadataCommand, MetadataResult, Proposer, ShardAssignment};
+use crate::error::MetadataError;
+use crate::keys::streams;
+use crate::state::{
+    Destroyed, FIRST_ASSIGNED_NODE_ID, Membership, MetadataState, NodeRow, ObjectRow, ProducersRow,
+    ShardRow,
 };
 
-use crate::command::{MetadataCommand, MetadataResult, Proposer};
-use crate::error::MetadataError;
-use crate::state::{
-    MetadataState, NodeRow, PendingTransfer, StreamObjectRow, StreamRow, StreamSetObjectRow,
-};
+const MAX_ALLOCATE_PRODUCER_IDS: u32 = 4096;
 
 /// Apply one command. On `Ok` the state advanced, on `Err` it is untouched.
-///
-/// (single-command path, batching is a
-/// sink-level concern, not a state-machine concern).
 pub fn apply(
     state: &mut MetadataState,
     command: &MetadataCommand,
@@ -48,6 +48,7 @@ fn apply_inner(
             slots,
             protocol_addresses,
             wal,
+            joining,
         } => register_node(
             state,
             *node_id,
@@ -56,108 +57,135 @@ fn apply_inner(
             *slots,
             protocol_addresses,
             wal,
+            *joining,
         ),
         MetadataCommand::SetNodeSlots { node_id, slots, .. } => {
             set_node_slots(state, *node_id, *slots)
         }
         MetadataCommand::Heartbeat { proposer } => heartbeat(state, proposer.node_id),
+        MetadataCommand::JoinNode { proposer } => join_node(state, proposer.node_id),
+        MetadataCommand::RemoveNode {
+            node_id,
+            node_epoch,
+            ..
+        } => remove_node(state, *node_id, *node_epoch),
         MetadataCommand::FenceNode {
             proposer,
             node_id,
             node_epoch,
             heartbeats,
         } => fence_node(state, *proposer, *node_id, *node_epoch, *heartbeats),
-        MetadataCommand::PlaceStream {
-            stream_id, node_id, ..
-        } => place_stream(state, *stream_id, *node_id),
-        MetadataCommand::CreateStream { .. } => create_stream(state),
-        MetadataCommand::CreateStreams { count, .. } => create_streams(state, *count),
-        MetadataCommand::OpenStream {
+        MetadataCommand::SetShards { count, .. } => set_shards(state, *count),
+        MetadataCommand::AssignShards {
             proposer,
-            stream_id,
-            epoch,
-        } => open_stream(state, proposer.node_id, *stream_id, *epoch),
-        MetadataCommand::TrimStream {
-            proposer,
-            stream_id,
-            epoch,
-            new_start_offset,
-        } => trim_stream(
-            state,
-            proposer.node_id,
-            *stream_id,
-            *epoch,
-            *new_start_offset,
-        ),
-        MetadataCommand::CloseStream {
-            proposer,
-            stream_id,
-            epoch,
-        } => close_stream(state, proposer.node_id, *stream_id, *epoch),
-        MetadataCommand::DeleteStream {
-            proposer,
-            stream_id,
-            epoch,
-        } => delete_stream(state, proposer.node_id, *stream_id, *epoch),
-        MetadataCommand::PrepareObject {
+            assignments,
+        } => Ok(assign_shards(state, *proposer, assignments)),
+        MetadataCommand::PrepareObjects {
             count,
             ttl_ms,
             now_ms,
             ..
-        } => prepare_object(state, *count, *ttl_ms, *now_ms),
-        MetadataCommand::CommitStreamSetObject {
+        } => prepare_objects(state, *count, *ttl_ms, *now_ms),
+        MetadataCommand::CommitShards {
             proposer,
-            request,
+            changes,
             now_ms,
-        } => commit_stream_set_object(state, proposer.node_id, request, *now_ms),
-        MetadataCommand::CompactStreamObject {
-            request, now_ms, ..
-        } => compact_stream_object(state, request, *now_ms),
-        MetadataCommand::ExpirePreparedObjects { now_ms, .. } => {
-            expire_prepared_objects(state, *now_ms)
-        }
-        MetadataCommand::CleanDestroyedObjects { object_ids, .. } => {
-            clean_destroyed_objects(state, object_ids)
-        }
-        MetadataCommand::PutKv { key, value, .. } => put_kv(state, key, value),
-        MetadataCommand::PutKvIfAbsent { key, value, .. } => put_kv_if_absent(state, key, value),
-        MetadataCommand::DeleteKv { key, .. } => delete_kv(state, key),
-        MetadataCommand::DeleteKvIfMatches { key, expected, .. } => {
-            delete_kv_if_matches(state, key, expected)
-        }
-        MetadataCommand::PutKvIfMatches {
+        } => Ok(commit_shards(state, *proposer, changes, *now_ms)),
+        MetadataCommand::DeleteObjects { object_ids, .. } => delete_objects(state, object_ids),
+        MetadataCommand::PutCatalog {
+            proposer,
+            row,
+            expected,
+        } => put_catalog(state, *proposer, row, expected),
+        MetadataCommand::DeleteCatalog {
+            proposer,
             key,
             expected,
-            value,
-            ..
-        } => put_kv_if_matches(state, key, expected, value),
-        MetadataCommand::TransferStream {
+        } => delete_catalog(state, *proposer, key, expected.as_ref()),
+        MetadataCommand::PutProducers {
+            proposer,
+            shard_id,
+            epoch,
             stream_id,
-            from_node,
-            to_node,
-            ..
-        } => transfer_stream(state, *stream_id, *from_node, *to_node),
-        MetadataCommand::CompleteTransfer {
-            stream_id, epoch, ..
-        } => complete_transfer(state, *stream_id, *epoch),
+            row,
+        } => put_producers(state, *proposer, *shard_id, *epoch, *stream_id, row),
+        MetadataCommand::CreateLog { row, .. } => create_log(state, row),
         MetadataCommand::AllocateProducerIds { count, .. } => allocate_producer_ids(state, *count),
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeEvent {
+    Register { joining: bool },
+    Join,
+    Fence,
+    Remove,
+}
+
+/// A node's membership after an event, `None` for no row. `Err` is an event
+/// the state refuses.
+///
+/// | membership | `Register`            | `Join`   | `Fence`  | `Remove` |
+/// |------------|-----------------------|----------|----------|----------|
+/// | no row     | `Joining` or `Active` | refused  | refused  | refused  |
+/// | `Joining`  | `Joining` or `Active` | `Active` | `Fenced` | refused  |
+/// | `Active`   | `Joining` or `Active` | `Active` | `Fenced` | refused  |
+/// | `Fenced`   | `Joining` or `Active` | refused  | refused  | no row   |
+///
+/// A registration always starts a new epoch, whatever came before it.
+fn next_membership(
+    membership: Option<Membership>,
+    event: NodeEvent,
+) -> Result<Option<Membership>, ()> {
+    use Membership::{Active, Fenced, Joining};
+
+    match (membership, event) {
+        (_, NodeEvent::Register { joining: true }) => Ok(Some(Joining)),
+        (_, NodeEvent::Register { joining: false }) => Ok(Some(Active)),
+        (Some(Joining | Active), NodeEvent::Join) => Ok(Some(Active)),
+        (Some(Joining | Active), NodeEvent::Fence) => Ok(Some(Fenced)),
+        (Some(Fenced), NodeEvent::Remove) => Ok(None),
+        (None | Some(Fenced), NodeEvent::Join | NodeEvent::Fence)
+        | (None | Some(Joining | Active), NodeEvent::Remove) => Err(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn register_node(
     state: &mut MetadataState,
-    node_id: i32,
-    node_epoch: i64,
+    node_id: Option<i32>,
+    node_epoch: u64,
     http_address: &str,
     slots: u32,
     protocol_addresses: &std::collections::BTreeMap<String, String>,
     wal: &str,
+    joining: bool,
 ) -> Result<MetadataResult, MetadataError> {
-    let stored = state.nodes.get(&node_id).cloned();
-    let epoch = match &stored {
-        Some(node) => node_epoch.max(node.epoch + 1),
-        None => node_epoch,
+    let node_id = match node_id {
+        Some(node_id) if node_id >= FIRST_ASSIGNED_NODE_ID => {
+            return Err(MetadataError::Unexpected {
+                message: format!(
+                    "node id {node_id} is in the range the cluster assigns, from {FIRST_ASSIGNED_NODE_ID}"
+                ),
+            });
+        }
+        Some(node_id) => node_id,
+        None => {
+            let node_id = state.counters.next_node_id.max(FIRST_ASSIGNED_NODE_ID);
+            state.counters.next_node_id = node_id.saturating_add(1);
+            node_id
+        }
     };
+
+    let stored = state.nodes.get(&node_id).cloned();
+    let epoch = node_epoch.max(state.counters.node_epoch + 1);
+    state.counters.node_epoch = epoch;
+
+    let membership = stored.as_ref().map(|node| node.membership);
+    let membership = next_membership(membership, NodeEvent::Register { joining })
+        .ok()
+        .flatten()
+        .expect("a registration is never refused");
 
     let stored = stored.as_ref();
     state.nodes.insert(
@@ -165,23 +193,59 @@ fn register_node(
         NodeRow {
             node_id,
             epoch,
-            http_address: kept(
+            http_address: or_stored(
                 http_address.to_owned(),
                 http_address.is_empty(),
                 stored.map(|node| &node.http_address),
             ),
             slots,
-            protocol_addresses: kept(
+            protocol_addresses: or_stored(
                 protocol_addresses.clone(),
                 protocol_addresses.is_empty(),
                 stored.map(|node| &node.protocol_addresses),
             ),
-            wal: kept(wal.to_owned(), wal.is_empty(), stored.map(|node| &node.wal)),
+            wal: or_stored(wal.to_owned(), wal.is_empty(), stored.map(|node| &node.wal)),
             heartbeats: stored.map_or(0, |node| node.heartbeats),
-            fenced: false,
+            membership,
         },
     );
-    Ok(MetadataResult::Id(epoch as u64))
+    Ok(MetadataResult::Node { node_id, epoch })
+}
+
+fn join_node(state: &mut MetadataState, node_id: i32) -> Result<MetadataResult, MetadataError> {
+    let membership = state.nodes.get(&node_id).map(|node| node.membership);
+    let Ok(Some(next)) = next_membership(membership, NodeEvent::Join) else {
+        return Err(MetadataError::NodeEpochMismatch {
+            node_id,
+            message: format!("node {node_id} cannot join as {membership:?}"),
+        });
+    };
+
+    if let Some(node) = state.nodes.get_mut(&node_id) {
+        node.membership = next;
+    }
+    Ok(MetadataResult::Unit)
+}
+
+// A fenced node takes no shard. So when the proposer saw no shard naming
+// the node in the view that showed it fenced, none names it now, and the
+// shards need not be read here.
+fn remove_node(
+    state: &mut MetadataState,
+    node_id: i32,
+    node_epoch: u64,
+) -> Result<MetadataResult, MetadataError> {
+    let stored = state.nodes.get(&node_id);
+    let at_epoch = stored.filter(|node| node.epoch == node_epoch);
+    let membership = at_epoch.map(|node| node.membership);
+    if next_membership(membership, NodeEvent::Remove) != Ok(None) {
+        return Err(MetadataError::Redundant {
+            message: format!("node {node_id} is no longer fenced at epoch {node_epoch}"),
+        });
+    }
+
+    state.nodes.remove(&node_id);
+    Ok(MetadataResult::Unit)
 }
 
 fn set_node_slots(
@@ -214,7 +278,7 @@ fn fence_node(
     state: &mut MetadataState,
     proposer: Proposer,
     node_id: i32,
-    node_epoch: i64,
+    node_epoch: u64,
     heartbeats: u64,
 ) -> Result<MetadataResult, MetadataError> {
     let leaving = proposer == Proposer::new(node_id, node_epoch);
@@ -224,7 +288,7 @@ fn fence_node(
             message: format!("node {node_id} is not registered"),
         }),
         Some(node)
-            if node.fenced
+            if next_membership(Some(node.membership), NodeEvent::Fence).is_err()
                 || node.epoch != node_epoch
                 || (!leaving && node.heartbeats != heartbeats) =>
         {
@@ -235,13 +299,13 @@ fn fence_node(
             })
         }
         Some(node) => {
-            node.fenced = true;
+            node.membership = Membership::Fenced;
             Ok(MetadataResult::Unit)
         }
     }
 }
 
-fn kept<T: Clone>(given: T, unset: bool, stored: Option<&T>) -> T {
+fn or_stored<T: Clone>(given: T, unset: bool, stored: Option<&T>) -> T {
     match stored {
         Some(stored) if unset => stored.clone(),
         _ => given,
@@ -265,7 +329,7 @@ fn check_proposer(state: &MetadataState, proposer: Proposer) -> Result<(), Metad
                 node.epoch
             ),
         }),
-        Some(node) if node.fenced => Err(MetadataError::NodeEpochMismatch {
+        Some(node) if node.fenced() => Err(MetadataError::NodeEpochMismatch {
             node_id,
             message: format!("node {node_id} epoch {node_epoch} is fenced"),
         }),
@@ -273,430 +337,38 @@ fn check_proposer(state: &MetadataState, proposer: Proposer) -> Result<(), Metad
     }
 }
 
-/// Only a stream's owner changes its lifecycle, unless that owner is fenced,
-/// which is how failover recovers a dead node's streams.
-fn check_owner(
-    state: &MetadataState,
-    stream: &StreamRow,
-    node_id: i32,
-) -> Result<(), MetadataError> {
-    let owner_live = state
-        .nodes
-        .get(&stream.node_id)
-        .is_some_and(|node| !node.fenced);
-    if stream.node_id == node_id || !owner_live {
-        return Ok(());
-    }
-
-    Err(MetadataError::StreamFenced {
-        stream_id: stream.stream_id,
-        epoch: stream.epoch,
-        message: format!(
-            "stream {} is owned by node {}, not node {node_id}",
-            stream.stream_id, stream.node_id
-        ),
-    })
-}
-
-fn create_stream(state: &mut MetadataState) -> Result<MetadataResult, MetadataError> {
-    let stream_id = state.next_stream_id;
-    state.next_stream_id += 1;
-    state.put_stream(StreamRow {
-        stream_id,
-        epoch: -1,
-        start_offset: 0,
-        end_offset: 0,
-        state: StreamState::Closed,
-        node_id: -1,
-        stored_bytes: 0,
-    });
-    Ok(MetadataResult::Id(stream_id))
-}
-
-/// Bounds one log row.
-const MAX_CREATE_STREAMS: u32 = 4096;
-
-/// Batched create. Ids are consecutive starting at the returned first id.
-fn create_streams(state: &mut MetadataState, count: u32) -> Result<MetadataResult, MetadataError> {
-    if count == 0 {
-        return Err(MetadataError::Unexpected {
-            message: "create count must be positive".into(),
-        });
-    }
-    if count > MAX_CREATE_STREAMS {
-        return Err(MetadataError::Unexpected {
-            message: format!("create count {count} exceeds {MAX_CREATE_STREAMS}"),
-        });
-    }
-    let first = state.next_stream_id;
-    for stream_id in first..first + count as u64 {
-        state.put_stream(StreamRow {
-            stream_id,
-            epoch: -1,
-            start_offset: 0,
-            end_offset: 0,
-            state: StreamState::Closed,
-            node_id: -1,
-            stored_bytes: 0,
-        });
-    }
-    state.next_stream_id = first + count as u64;
-    Ok(MetadataResult::Id(first))
-}
-
-/// A stream that is OPENED, or CLOSED on a live node, keeps its node.
-/// Otherwise it goes to the requested node, or to the least loaded one.
-fn place_stream(
+fn create_log(
     state: &mut MetadataState,
-    stream_id: u64,
-    requested: Option<i32>,
+    row: &CatalogRow,
 ) -> Result<MetadataResult, MetadataError> {
-    let stream = require_stream(state, stream_id)?;
-
-    let owner_live = state
-        .nodes
-        .get(&stream.node_id)
-        .is_some_and(|node| !node.fenced);
-    if stream.state == StreamState::Opened || owner_live {
-        return Ok(MetadataResult::Id(stream.node_id as u64));
+    if let Some(stored) = state.catalog(&row.key()) {
+        return Ok(MetadataResult::Row(Some(Box::new(stored))));
     }
 
-    let winner = match requested {
-        Some(node_id) => state
-            .nodes
-            .get(&node_id)
-            .is_some_and(|node| node.slots >= 1 && !node.fenced)
-            .then_some(node_id),
-        None => least_loaded(state),
-    };
-    let Some(winner) = winner else {
-        return Err(MetadataError::NoLiveNode {
-            message: format!("no live node with slots can take stream {stream_id}"),
-        });
-    };
-
-    state.put_stream(StreamRow {
-        node_id: winner,
-        ..stream
-    });
-    Ok(MetadataResult::Id(winner as u64))
-}
-
-/// The live registered node with the lowest `(opening + placed) / slots`
-/// score (×1000 for integer arithmetic), tie-breaking on lowest `node_id`.
-fn least_loaded(state: &MetadataState) -> Option<i32> {
-    let mut winner: Option<(i32, u64)> = None;
-    for (node_id, node) in state.nodes.iter() {
-        if node.slots < 1 || node.fenced {
-            continue;
-        }
-        let streams = state.streams_by_node.get(node_id).copied().unwrap_or(0);
-        let score = streams * 1000 / node.slots as u64;
-        match winner {
-            None => winner = Some((*node_id, score)),
-            Some((best_id, best_score))
-                if score < best_score || (score == best_score && *node_id < best_id) =>
-            {
-                winner = Some((*node_id, score));
-            }
-            _ => {}
-        }
-    }
-    winner.map(|(node_id, _)| node_id)
-}
-
-fn require_stream(state: &MetadataState, stream_id: u64) -> Result<StreamRow, MetadataError> {
-    state
-        .streams
-        .get(&stream_id)
-        .copied()
-        .ok_or(MetadataError::StreamNotExist { stream_id })
-}
-
-fn open_stream(
-    state: &mut MetadataState,
-    node_id: i32,
-    stream_id: u64,
-    epoch: i64,
-) -> Result<MetadataResult, MetadataError> {
-    let stream = require_stream(state, stream_id)?;
-
-    if stream.epoch > epoch {
-        return Err(MetadataError::StreamFenced {
-            stream_id,
-            epoch,
-            message: format!(
-                "stream {stream_id} epoch {} fences request epoch {epoch}",
-                stream.epoch
-            ),
-        });
-    }
-    if stream.epoch == epoch {
-        if stream.state == StreamState::Opened && stream.node_id == node_id {
-            return Ok(MetadataResult::Stream(stream.to_stream_metadata()));
-        }
-        return Err(MetadataError::StreamFenced {
-            stream_id,
-            epoch,
-            message: format!("stream {stream_id} epoch {epoch} already used"),
-        });
-    }
-    if stream.state == StreamState::Opened {
-        return Err(MetadataError::StreamNotClosed { stream_id });
-    }
-
-    let opened = StreamRow {
-        epoch,
-        state: StreamState::Opened,
-        node_id,
-        ..stream
-    };
-    state.put_stream(opened);
-    state.epochs.insert((stream_id, epoch), stream.end_offset);
-    Ok(MetadataResult::Stream(opened.to_stream_metadata()))
-}
-
-fn trim_stream(
-    state: &mut MetadataState,
-    node_id: i32,
-    stream_id: u64,
-    epoch: i64,
-    new_start_offset: u64,
-) -> Result<MetadataResult, MetadataError> {
-    let stream = require_stream(state, stream_id)?;
-    if stream.epoch != epoch {
-        return Err(MetadataError::ExpiredEpoch {
-            stream_id,
-            epoch,
-            message: format!(
-                "stream {stream_id} epoch {epoch} is not equal to current epoch {}",
-                stream.epoch
-            ),
-        });
-    }
-    check_owner(state, &stream, node_id)?;
-    if new_start_offset < stream.start_offset {
-        return Err(MetadataError::Unexpected {
-            message: format!(
-                "stream {stream_id} new start offset {new_start_offset} is less than current start offset {}",
-                stream.start_offset
-            ),
-        });
-    }
-    if new_start_offset > stream.end_offset {
-        return Err(MetadataError::Unexpected {
-            message: format!(
-                "stream {stream_id} new start offset {new_start_offset} is greater than current end offset {}",
-                stream.end_offset
-            ),
-        });
-    }
-    state.put_stream(StreamRow {
-        start_offset: new_start_offset,
-        ..stream
-    });
-
-    let covered: Vec<i64> = state
-        .stream_epochs(stream_id)
-        .into_iter()
-        .take_while(|(_, start)| *start <= new_start_offset)
-        .map(|(epoch, _)| epoch)
-        .collect();
-    if let Some((_, older)) = covered.split_last() {
-        for epoch in older {
-            state.epochs.remove(&(stream_id, *epoch));
-        }
-    }
-
-    let dead: Vec<_> = state
-        .stream_objects
-        .range((stream_id, 0, 0)..=(stream_id, u64::MAX, u64::MAX))
-        .filter(|(_, row)| row.object.offset_ranges[0].end_offset <= new_start_offset)
-        .map(|(key, _)| *key)
-        .collect();
-    for key in dead {
-        state.remove_stream_object(key.2);
-        mark_destroyed(state, key.2, CompactOperations::Delete);
-    }
-    Ok(MetadataResult::Unit)
-}
-
-/// CLOSED at the same epoch is
-/// idempotent success. Otherwise requires OPENED + exact epoch (maintains
-/// `opening_by_node`).
-fn close_stream(
-    state: &mut MetadataState,
-    node_id: i32,
-    stream_id: u64,
-    epoch: i64,
-) -> Result<MetadataResult, MetadataError> {
-    let stream = require_stream(state, stream_id)?;
-
-    if stream.state == StreamState::Closed && stream.epoch == epoch {
-        return Ok(MetadataResult::Unit);
-    }
-    check_owner(state, &stream, node_id)?;
-    if stream.state != StreamState::Opened {
-        return Err(MetadataError::Unexpected {
-            message: format!("stream {stream_id} is not opened"),
-        });
-    }
-    if stream.epoch != epoch {
-        return Err(MetadataError::ExpiredEpoch {
-            stream_id,
-            epoch,
-            message: format!(
-                "stream {stream_id} epoch {epoch} is not equal to current epoch {}",
-                stream.epoch
-            ),
-        });
-    }
-
-    state.put_stream(StreamRow {
-        state: StreamState::Closed,
-        ..stream
-    });
-    Ok(MetadataResult::Unit)
-}
-
-/// Record a pending ownership move. The stream must be OPENED on `from_node`
-/// and the target must be a live node with capacity. Re-requesting the
-/// same move is idempotent.
-fn transfer_stream(
-    state: &mut MetadataState,
-    stream_id: u64,
-    from_node: i32,
-    to_node: i32,
-) -> Result<MetadataResult, MetadataError> {
-    let stream = require_stream(state, stream_id)?;
-
-    if let Some(pending) = state.pending_transfers.get(&stream_id) {
-        if pending.from_node == from_node && pending.to_node == to_node {
-            return Ok(MetadataResult::Unit);
-        }
-        return Err(MetadataError::Unexpected {
-            message: format!(
-                "stream {stream_id} already transferring from {} to {}",
-                pending.from_node, pending.to_node
-            ),
-        });
-    }
-    if from_node == to_node {
-        return Err(MetadataError::Unexpected {
-            message: format!("stream {stream_id} transfer target equals source {from_node}"),
-        });
-    }
-    match state.nodes.get(&to_node) {
-        Some(node) if node.slots >= 1 && !node.fenced => {}
-        _ => {
-            return Err(MetadataError::NodeEpochMismatch {
-                node_id: to_node,
-                message: format!("transfer target {to_node} is not a live node with slots"),
+    let first = first_stream(state.counters.next_log).ok_or_else(|| MetadataError::Unexpected {
+        message: "stream ids ran out".into(),
+    })?;
+    let created = match row {
+        CatalogRow::Topic(topic) => CatalogRow::Topic(Topic {
+            first_stream: first,
+            ..topic.clone()
+        }),
+        CatalogRow::Group(group) => CatalogRow::Group(GroupRow {
+            stream_id: first,
+            ..group.clone()
+        }),
+        other => {
+            return Err(MetadataError::Unexpected {
+                message: format!("{:?} is not a log", other.key()),
             });
         }
-    }
-    if stream.state != StreamState::Opened || stream.node_id != from_node {
-        return Err(MetadataError::Unexpected {
-            message: format!(
-                "stream {stream_id} is not opened on node {from_node}, state {:?} node {}",
-                stream.state, stream.node_id
-            ),
-        });
-    }
-
-    state
-        .pending_transfers
-        .insert(stream_id, PendingTransfer { from_node, to_node });
-    Ok(MetadataResult::Unit)
-}
-
-/// Finish a pending move once the source closed the stream at `epoch`.
-/// Re-points the row at the target so routing lands there before the next
-/// open. A missing pending entry is a redundant completion.
-fn complete_transfer(
-    state: &mut MetadataState,
-    stream_id: u64,
-    epoch: i64,
-) -> Result<MetadataResult, MetadataError> {
-    let Some(pending) = state.pending_transfers.get(&stream_id).copied() else {
-        return Err(MetadataError::Redundant {
-            message: format!("no pending transfer for stream {stream_id}"),
-        });
     };
-    let stream = require_stream(state, stream_id)?;
-    if stream.state != StreamState::Closed {
-        return Err(MetadataError::StreamNotClosed { stream_id });
-    }
-    if stream.epoch != epoch {
-        return Err(MetadataError::ExpiredEpoch {
-            stream_id,
-            epoch,
-            message: format!(
-                "stream {stream_id} epoch {epoch} is not equal to current epoch {}",
-                stream.epoch
-            ),
-        });
-    }
 
-    state.put_stream(StreamRow {
-        node_id: pending.to_node,
-        ..stream
-    });
-    state.pending_transfers.remove(&stream_id);
-    Ok(MetadataResult::Unit)
+    state.counters.next_log += 1;
+    state.put_catalog(created.clone());
+    Ok(MetadataResult::Row(Some(Box::new(created))))
 }
 
-/// Delete a stream. A missing stream is idempotent success. The stream must
-/// be CLOSED at the exact epoch. Every stream object of the stream is dropped
-/// from the indexes and marked destroyed (`Delete`), all in the same atomic
-/// apply.
-fn delete_stream(
-    state: &mut MetadataState,
-    node_id: i32,
-    stream_id: u64,
-    epoch: i64,
-) -> Result<MetadataResult, MetadataError> {
-    let Some(stream) = state.streams.get(&stream_id).copied() else {
-        return Ok(MetadataResult::Unit); // idempotent
-    };
-    check_owner(state, &stream, node_id)?;
-    if stream.state != StreamState::Closed {
-        return Err(MetadataError::StreamNotClosed { stream_id });
-    }
-    if stream.epoch != epoch {
-        return Err(MetadataError::ExpiredEpoch {
-            stream_id,
-            epoch,
-            message: format!(
-                "stream {stream_id} epoch {epoch} is not equal to current epoch {}",
-                stream.epoch
-            ),
-        });
-    }
-
-    state.remove_stream(stream_id);
-    state.pending_transfers.remove(&stream_id);
-    for (epoch, _) in state.stream_epochs(stream_id) {
-        state.epochs.remove(&(stream_id, epoch));
-    }
-
-    let keys: Vec<_> = state
-        .stream_objects
-        .range((stream_id, 0, 0)..=(stream_id, u64::MAX, u64::MAX))
-        .map(|(key, _)| *key)
-        .collect();
-    for key in keys {
-        state.remove_stream_object(key.2);
-        mark_destroyed(state, key.2, CompactOperations::Delete);
-    }
-    Ok(MetadataResult::Unit)
-}
-
-/// Bounds one log row.
-const MAX_ALLOCATE_PRODUCER_IDS: u32 = 4096;
-
-/// Lease `count` consecutive producer ids. Ids are consecutive starting at
-/// the returned first id and are never reclaimed.
 fn allocate_producer_ids(
     state: &mut MetadataState,
     count: u32,
@@ -711,15 +383,184 @@ fn allocate_producer_ids(
             message: format!("producer id count {count} exceeds {MAX_ALLOCATE_PRODUCER_IDS}"),
         });
     }
-    let first = state.next_producer_id;
-    state.next_producer_id += count as u64;
+    let first = state.counters.next_producer_id;
+    state.counters.next_producer_id += u64::from(count);
     Ok(MetadataResult::Id(first))
 }
 
-fn prepare_object(
+fn set_shards(state: &mut MetadataState, count: u64) -> Result<MetadataResult, MetadataError> {
+    if count == 0 {
+        return Err(MetadataError::Unexpected {
+            message: "a cluster has at least one shard".into(),
+        });
+    }
+    if state.counters.shards == 0 {
+        state.counters.shards = count;
+    }
+    Ok(MetadataResult::Count(state.counters.shards))
+}
+
+fn live(state: &MetadataState, node_id: i32) -> bool {
+    state.nodes.get(&node_id).is_some_and(|node| !node.fenced())
+}
+
+fn active(state: &MetadataState, node_id: i32) -> bool {
+    let node = state.nodes.get(&node_id);
+
+    node.is_some_and(|node| node.membership == Membership::Active)
+}
+
+fn assign_shards(
     state: &mut MetadataState,
-    count: u32,
-    ttl_ms: i64,
+    proposer: Proposer,
+    assignments: &[ShardAssignment],
+) -> MetadataResult {
+    let epochs = assignments.iter().map(|assignment| {
+        assign_shard(
+            state,
+            proposer,
+            assignment.shard_id,
+            assignment.node_id,
+            assignment.expected_epoch,
+        )
+    });
+    MetadataResult::Epochs(epochs.collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Holder {
+    Free,
+    Proposer,
+    Live(i32),
+    Fenced(i32),
+}
+
+impl Holder {
+    fn of(state: &MetadataState, holder: Option<i32>, proposer: Proposer) -> Self {
+        match holder {
+            None => Holder::Free,
+            Some(holder) if holder == proposer.node_id => Holder::Proposer,
+            Some(holder) if live(state, holder) => Holder::Live(holder),
+            Some(holder) => Holder::Fenced(holder),
+        }
+    }
+}
+
+/// What a node asks to do with a shard. Each one raises the shard's epoch.
+///
+/// | holder     | `Take`   | `Fence` | `Free`  | `Transfer`        |
+/// |------------|----------|---------|---------|-------------------|
+/// | `Free`     | proposer | refused | refused | refused           |
+/// | `Proposer` | refused  | kept    | free    | to an active node |
+/// | `Live`     | fenced   | fenced  | fenced  | fenced          |
+/// | `Fenced`   | refused  | kept    | free    | refused         |
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Assign {
+    Take,
+    Fence,
+    Free,
+    Transfer(i32),
+}
+
+impl Assign {
+    fn of(holder: Option<i32>, next: Option<i32>, proposer: Proposer) -> Self {
+        match next {
+            next if next == holder && holder.is_some() => Assign::Fence,
+            None => Assign::Free,
+            Some(next) if next == proposer.node_id => Assign::Take,
+            Some(next) => Assign::Transfer(next),
+        }
+    }
+}
+
+/// Changes who holds a shard, which raises its epoch.
+///
+/// The holder is the node whose WAL has the shard's records that no object
+/// has yet. A free shard is taken by the node that asks. A live holder
+/// keeps its shard, frees it, or transfers it to another live node. A fenced
+/// holder's shard stays in its name while its WAL is replayed: the node
+/// replaying it raises the epoch to write to the shard, then frees it.
+fn assign_shard(
+    state: &mut MetadataState,
+    proposer: Proposer,
+    shard_id: u64,
+    node_id: Option<i32>,
+    expected_epoch: u64,
+) -> Result<u64, MetadataError> {
+    let stored = state.shards.get(&shard_id).copied().unwrap_or(ShardRow {
+        shard_id,
+        node_id: None,
+        epoch: 0,
+    });
+    let fenced = |message: String| MetadataError::ShardFenced {
+        shard_id,
+        epoch: stored.epoch,
+        message,
+    };
+    let refused = |message: String| MetadataError::Unexpected { message };
+
+    if stored.epoch != expected_epoch {
+        return Err(fenced(format!(
+            "shard {shard_id} is at epoch {}, not {expected_epoch}",
+            stored.epoch
+        )));
+    }
+    let holder = Holder::of(state, stored.node_id, proposer);
+    let assign = Assign::of(stored.node_id, node_id, proposer);
+    match (holder, assign) {
+        (Holder::Free, Assign::Take) if active(state, proposer.node_id) => {}
+        (Holder::Free, Assign::Take) => {
+            return Err(refused(format!(
+                "shard {shard_id} cannot go to node {}, which has not joined",
+                proposer.node_id
+            )));
+        }
+        (Holder::Free, Assign::Fence | Assign::Free | Assign::Transfer(_)) => {
+            return Err(refused(format!(
+                "free shard {shard_id} is taken by a node for itself"
+            )));
+        }
+
+        (Holder::Proposer, Assign::Fence | Assign::Free) => {}
+        (Holder::Proposer, Assign::Transfer(next)) if active(state, next) => {}
+        (Holder::Proposer, Assign::Transfer(next)) => {
+            return Err(refused(format!(
+                "shard {shard_id} cannot go to node {next}, which is not an active node"
+            )));
+        }
+
+        (Holder::Live(holder), _) => {
+            return Err(fenced(format!("shard {shard_id} is held by node {holder}")));
+        }
+
+        (Holder::Fenced(_), Assign::Fence | Assign::Free) => {}
+        (Holder::Fenced(holder), Assign::Take | Assign::Transfer(_)) => {
+            return Err(refused(format!(
+                "shard {shard_id} stays with fenced node {holder} until its WAL is replayed"
+            )));
+        }
+
+        (Holder::Proposer, Assign::Take) => {
+            return Err(refused(format!("shard {shard_id} is already this node's")));
+        }
+    }
+
+    let epoch = stored.epoch + 1;
+    state.shards.insert(
+        shard_id,
+        ShardRow {
+            shard_id,
+            node_id,
+            epoch,
+        },
+    );
+    Ok(epoch)
+}
+
+fn prepare_objects(
+    state: &mut MetadataState,
+    count: u64,
+    ttl_ms: u64,
     now_ms: i64,
 ) -> Result<MetadataResult, MetadataError> {
     if count == 0 {
@@ -727,460 +568,317 @@ fn prepare_object(
             message: "prepare count must be positive".into(),
         });
     }
-    let first = state.next_object_id;
-    state.next_object_id += count as u64;
-    let deadline = now_ms + ttl_ms.max(0);
-    for id in first..first + count as u64 {
-        state.put_prepared(id, deadline);
+    let first = state.counters.next_object_id;
+    state.counters.next_object_id += count;
+    let deadline = now_ms.saturating_add(i64::try_from(ttl_ms).unwrap_or(i64::MAX));
+    for object_id in first..first + count {
+        state.put_prepared(object_id, deadline);
     }
     Ok(MetadataResult::Id(first))
 }
 
-fn advance_end_offset(
+fn commit_shards(
     state: &mut MetadataState,
-    stream_id: u64,
-    start_offset: u64,
-    end_offset: u64,
-    compact: bool,
-) -> Result<(), MetadataError> {
-    let stream = require_stream(state, stream_id)?;
-    if compact {
-        if stream.end_offset < end_offset {
-            return Err(MetadataError::Unexpected {
-                message: format!(
-                    "stream {stream_id} end offset {} is lesser than request {end_offset}",
-                    stream.end_offset
-                ),
-            });
+    proposer: Proposer,
+    changes: &[ShardChange],
+    now_ms: i64,
+) -> MetadataResult {
+    let mut answers = Vec::with_capacity(changes.len());
+    for shard in changes {
+        let before = state.clone();
+        let applied = commit_shard(
+            state,
+            proposer,
+            shard.shard_id,
+            shard.epoch,
+            &shard.change,
+            now_ms,
+        );
+        if applied.is_err() {
+            *state = before;
         }
-        if stream.start_offset > start_offset {
-            return Err(MetadataError::Unexpected {
-                message: format!(
-                    "stream {stream_id} start offset {} is greater than request {start_offset}",
-                    stream.start_offset
-                ),
-            });
-        }
-        return Ok(());
+        answers.push(applied.map(|_| ()));
     }
-    if stream.end_offset != start_offset {
-        return Err(MetadataError::Unexpected {
-            message: format!(
-                "stream {stream_id} end offset {} is not equal to start offset of request {start_offset}",
-                stream.end_offset
-            ),
-        });
-    }
-    state.put_stream(StreamRow {
-        end_offset,
-        ..stream
-    });
-    Ok(())
+    MetadataResult::Shards(answers)
 }
 
-/// LinkedHashMap
-/// semantics: re-marking an existing id updates its operation but keeps its
-/// original FIFO position.
-fn mark_destroyed(state: &mut MetadataState, object_id: u64, op: CompactOperations) {
-    let seq = match state.destroyed_by_id.get(&object_id).copied() {
-        Some(seq) => seq,
-        None => {
-            let seq = state.next_destroyed_seq;
-            state.next_destroyed_seq += 1;
-            seq
-        }
+/// Whether the proposer writes the shard at `epoch`: the epoch is the
+/// shard's current one, and the proposer is the shard's holder, or a live
+/// node while the holder is fenced, which is the node replaying the
+/// holder's WAL.
+fn check_shard(
+    state: &MetadataState,
+    proposer: Proposer,
+    shard_id: u64,
+    epoch: u64,
+) -> Result<(), MetadataError> {
+    let stored = state.shards.get(&shard_id).copied();
+    let writes = stored.is_some_and(|row| {
+        let holder = row.node_id;
+        row.epoch == epoch
+            && epoch != 0
+            && holder.is_some_and(|holder| holder == proposer.node_id || !live(state, holder))
+    });
+    if writes {
+        return Ok(());
+    }
+
+    Err(MetadataError::ShardFenced {
+        shard_id,
+        epoch,
+        message: format!(
+            "node {} writes shard {shard_id} at epoch {epoch}, and it is {stored:?}",
+            proposer.node_id
+        ),
+    })
+}
+
+fn commit_shard(
+    state: &mut MetadataState,
+    proposer: Proposer,
+    shard_id: u64,
+    epoch: u64,
+    change: &Change,
+    now_ms: i64,
+) -> Result<MetadataResult, MetadataError> {
+    check_shard(state, proposer, shard_id, epoch)?;
+
+    let present = |object_id: &u64| state.objects.contains_key(&(shard_id, *object_id));
+    let landed = |object: &Object| {
+        let row = ObjectRow::new(shard_id, object);
+        state.objects.get(&(shard_id, object.object_id)) == Some(&row)
     };
-    state.put_destroyed(seq, object_id, op);
-}
+    // A change is a repeat only when its earlier attempt can be seen: every
+    // object it adds is there as given, and every object it removes is gone
+    // and waits to be deleted.
+    let removed =
+        |object_id: &u64| !present(object_id) && state.destroyed_by_id.contains_key(object_id);
+    let swaps = !change.added.is_empty() || !change.removed.is_empty();
+    let repeated = swaps && change.added.iter().all(landed) && change.removed.iter().all(removed);
 
-fn mark_destroy_objects(
-    state: &mut MetadataState,
-    ids: &[u64],
-    ops: &[CompactOperations],
-) -> Result<(), MetadataError> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    if ops.is_empty() {
-        for &id in ids {
-            mark_destroyed(state, id, CompactOperations::Delete);
+    if !repeated {
+        for object_id in &change.removed {
+            if state.objects.remove(&(shard_id, *object_id)).is_none() {
+                return Err(MetadataError::Unexpected {
+                    message: format!("shard {shard_id} has no object {object_id}"),
+                });
+            }
+            let seq = state.counters.next_destroyed_seq;
+            state.counters.next_destroyed_seq += 1;
+            state.put_destroyed(
+                seq,
+                Destroyed {
+                    object_id: *object_id,
+                    at_ms: now_ms,
+                },
+            );
         }
-        return Ok(());
-    }
-    if ops.len() != ids.len() {
-        return Err(MetadataError::Unexpected {
-            message: format!(
-                "mark destroy ids size {} does not match operations size {}",
-                ids.len(),
-                ops.len()
-            ),
-        });
-    }
-    for (&id, &op) in ids.iter().zip(ops.iter()) {
-        mark_destroyed(state, id, op);
-    }
-    Ok(())
-}
-
-/// Whether `object_id` is a committed stream object of `stream_id`.
-///
-/// O(log n) via
-/// `stream_object_ids` instead of scanning the stream's list.
-fn stream_object_committed(state: &MetadataState, stream_id: u64, object_id: u64) -> bool {
-    matches!(state.stream_object_ids.get(&object_id), Some(key) if key.0 == stream_id)
-}
-
-/// Reject a commit that would register `object_id` under two identities.
-///
-/// A buggy proposer could register one object id under two streams (or as
-/// both stream and stream-set object), corrupting cleanup accounting. That is
-/// an explicit `Unexpected`. `new_key = Some(..)` allows an identical
-/// re-insert (idempotent overwrite of the same row).
-fn check_object_id_free(
-    state: &MetadataState,
-    object_id: u64,
-    new_key: Option<crate::state::StreamOffsetKey>,
-) -> Result<(), MetadataError> {
-    if state.stream_set_objects.contains_key(&object_id) {
-        return Err(MetadataError::Unexpected {
-            message: format!("object {object_id} is already a committed stream-set object"),
-        });
-    }
-    if let Some(existing) = state.stream_object_ids.get(&object_id)
-        && new_key != Some(*existing)
-    {
-        return Err(MetadataError::Unexpected {
-            message: format!(
-                "object {object_id} is already committed as stream object {existing:?}"
-            ),
-        });
-    }
-    Ok(())
-}
-
-fn redundant_commit_check(
-    state: &MetadataState,
-    request: &CommitStreamSetObjectRequest,
-) -> Result<(), MetadataError> {
-    if request.object_id != NOOP_OBJECT_ID {
-        if state.stream_set_objects.contains_key(&request.object_id) {
-            return Err(MetadataError::Redundant {
-                message: format!("object {} already committed", request.object_id),
-            });
+        for object in &change.added {
+            // An id whose deadline passed is swept, and its file with it.
+            // The commit is what decides: an object is added only while its
+            // id is prepared and in time, so a commit can never land on a
+            // file the sweep has deleted or is about to.
+            let in_time = state
+                .prepared
+                .get(&object.object_id)
+                .is_some_and(|deadline_ms| now_ms < *deadline_ms);
+            if !in_time {
+                return Err(MetadataError::Unexpected {
+                    message: format!("object {} is not prepared", object.object_id),
+                });
+            }
+            let row = ObjectRow::new(shard_id, object);
+            if state
+                .objects
+                .insert((shard_id, object.object_id), row)
+                .is_some()
+            {
+                return Err(MetadataError::Unexpected {
+                    message: format!("shard {shard_id} already has object {}", object.object_id),
+                });
+            }
+            state.remove_prepared(object.object_id);
         }
-        return Ok(());
-    }
-    if request.stream_objects.is_empty() {
-        return Ok(());
-    }
-    let all_committed = request
-        .stream_objects
-        .iter()
-        .all(|so| stream_object_committed(state, so.stream_id, so.object_id));
-    if all_committed {
-        return Err(MetadataError::Redundant {
-            message: "all stream objects in commit already committed".into(),
-        });
-    }
-    Ok(())
-}
-
-fn commit_stream_set_object(
-    state: &mut MetadataState,
-    node_id: i32,
-    request: &CommitStreamSetObjectRequest,
-    now_ms: i64,
-) -> Result<MetadataResult, MetadataError> {
-    redundant_commit_check(state, request)?;
-
-    let compact = !request.compacted_object_ids.is_empty();
-    let sources = request
-        .compacted_object_ids
-        .iter()
-        .map(|id| {
-            state
-                .stream_set_objects
-                .get(id)
-                .ok_or_else(|| MetadataError::Unexpected {
-                    message: format!("compacted stream-set object {id} not found"),
-                })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let data_time_ms = sources
-        .iter()
-        .map(|owned| owned.object.data_timestamp_ms)
-        .fold(now_ms, i64::min);
-    let last_write_ms = sources
-        .iter()
-        .map(|owned| owned.last_write_ms)
-        .max()
-        .unwrap_or(now_ms);
-    for &id in &request.compacted_object_ids {
-        state.remove_stream_set_object(id);
-        mark_destroyed(state, id, CompactOperations::Delete);
     }
 
-    if request.object_id != NOOP_OBJECT_ID {
-        check_object_id_free(state, request.object_id, None)?;
-        state.remove_prepared(request.object_id);
-        for range in &request.stream_ranges {
-            advance_end_offset(
-                state,
-                range.stream_id,
-                range.start_offset,
-                range.end_offset,
-                compact,
-            )?;
+    for trim in &change.trimmed {
+        let key = (shard_id, trim.stream_id);
+        let offset = state
+            .trims
+            .get(&key)
+            .map_or(trim.offset, |current| (*current).max(trim.offset));
+        state.trims.insert(key, offset);
+    }
+    for trim in &change.finished_trims {
+        let key = (shard_id, trim.stream_id);
+        if state.trims.get(&key) == Some(&trim.offset) {
+            state.trims.remove(&key);
         }
-        let object = S3ObjectMetadata {
-            object_id: request.object_id,
-            object_type: S3ObjectType::StreamSet,
-            offset_ranges: request
-                .stream_ranges
-                .iter()
-                .map(|r| StreamOffsetRange {
-                    stream_id: r.stream_id,
-                    start_offset: r.start_offset,
-                    end_offset: r.end_offset,
-                })
-                .collect(),
-            object_size: request.object_size,
-            attributes: s3stream::ObjectAttributes(request.attributes),
-            committed_timestamp_ms: now_ms,
-            data_timestamp_ms: data_time_ms,
-        };
-        state.put_stream_set_object(StreamSetObjectRow {
-            node_id,
-            object,
-            range_sizes: request.stream_ranges.iter().map(|r| r.size).collect(),
-            last_write_ms,
-        });
-    }
-
-    for stream_object in &request.stream_objects {
-        check_object_id_free(
-            state,
-            stream_object.object_id,
-            Some((
-                stream_object.stream_id,
-                stream_object.start_offset,
-                stream_object.object_id,
-            )),
-        )?;
-        state.remove_prepared(stream_object.object_id);
-        advance_end_offset(
-            state,
-            stream_object.stream_id,
-            stream_object.start_offset,
-            stream_object.end_offset,
-            compact,
-        )?;
-        insert_stream_object(state, stream_object, data_time_ms, now_ms, last_write_ms);
     }
     Ok(MetadataResult::Unit)
 }
 
-fn compact_stream_object(
+fn put_producers(
     state: &mut MetadataState,
-    request: &CompactStreamObjectRequest,
-    now_ms: i64,
+    proposer: Proposer,
+    shard_id: u64,
+    epoch: u64,
+    stream_id: u64,
+    row: &ProducersRow,
 ) -> Result<MetadataResult, MetadataError> {
-    let stream_id = request.stream_id;
+    check_shard(state, proposer, shard_id, epoch)?;
 
-    if request.object_id != NOOP_OBJECT_ID
-        && stream_object_committed(state, stream_id, request.object_id)
-    {
-        return Err(MetadataError::Redundant {
-            message: format!(
-                "compact object {} already committed for stream {stream_id}",
-                request.object_id
-            ),
-        });
-    }
-
-    let stream = require_stream(state, stream_id)?;
-    if stream.epoch != request.stream_epoch as i64 {
-        return Err(MetadataError::ExpiredEpoch {
-            stream_id,
-            epoch: request.stream_epoch as i64,
-            message: format!(
-                "stream {stream_id} epoch {} is not equal to request {}",
-                stream.epoch, request.stream_epoch
-            ),
-        });
-    }
-    if stream.end_offset < request.end_offset {
-        return Err(MetadataError::Unexpected {
-            message: format!(
-                "stream {stream_id} end offset {} is lesser than request {}",
-                stream.end_offset, request.end_offset
-            ),
-        });
-    }
-    if stream.start_offset > request.start_offset {
-        return Err(MetadataError::Unexpected {
-            message: format!(
-                "stream {stream_id} start offset {} is greater than request {}",
-                stream.start_offset, request.start_offset
-            ),
-        });
-    }
-
-    if request.object_id != NOOP_OBJECT_ID {
-        check_object_id_free(
-            state,
-            request.object_id,
-            Some((stream_id, request.start_offset, request.object_id)),
-        )?;
-    }
-    state.remove_prepared(request.object_id);
-    if request.object_id != NOOP_OBJECT_ID {
-        let last_write_ms = request
-            .source_object_ids
-            .iter()
-            .filter_map(|id| state.stream_object_ids.get(id))
-            .filter_map(|key| state.stream_objects.get(key))
-            .map(|row| row.last_write_ms)
-            .max()
-            .unwrap_or(now_ms);
-        let object = StreamObject {
-            object_id: request.object_id,
-            object_size: request.object_size,
-            stream_id,
-            start_offset: request.start_offset,
-            end_offset: request.end_offset,
-            attributes: request.attributes,
-        };
-        insert_stream_object(state, &object, now_ms, now_ms, last_write_ms);
-    }
-    for &source_id in &request.source_object_ids {
-        if state
-            .stream_object_ids
-            .get(&source_id)
-            .is_some_and(|key| key.0 == stream_id)
-        {
-            state.remove_stream_object(source_id);
-        }
-    }
-    mark_destroy_objects(state, &request.source_object_ids, &request.operations)?;
+    state.producers.insert(stream_id, row.clone());
     Ok(MetadataResult::Unit)
 }
 
-fn insert_stream_object(
-    state: &mut MetadataState,
-    stream_object: &StreamObject,
-    data_time_ms: i64,
-    now_ms: i64,
-    last_write_ms: i64,
-) {
-    state.put_stream_object(StreamObjectRow {
-        object: S3ObjectMetadata {
-            object_id: stream_object.object_id,
-            object_type: S3ObjectType::Stream,
-            offset_ranges: vec![StreamOffsetRange {
-                stream_id: stream_object.stream_id,
-                start_offset: stream_object.start_offset,
-                end_offset: stream_object.end_offset,
-            }],
-            object_size: stream_object.object_size,
-            attributes: s3stream::ObjectAttributes(stream_object.attributes),
-            committed_timestamp_ms: now_ms,
-            data_timestamp_ms: data_time_ms,
-        },
-        last_write_ms,
-    });
-}
-
-fn expire_prepared_objects(
-    state: &mut MetadataState,
-    now_ms: i64,
-) -> Result<MetadataResult, MetadataError> {
-    let expired: Vec<(i64, u64)> = state
-        .prepared_by_deadline
-        .range(..=(now_ms, u64::MAX))
-        .map(|(key, _)| *key)
-        .collect();
-    for (_, object_id) in &expired {
-        state.remove_prepared(*object_id);
-    }
-    Ok(MetadataResult::Count(expired.len() as u64))
-}
-
-fn clean_destroyed_objects(
+fn delete_objects(
     state: &mut MetadataState,
     object_ids: &[u64],
 ) -> Result<MetadataResult, MetadataError> {
-    for id in object_ids {
-        state.remove_destroyed(*id);
+    for object_id in object_ids {
+        state.remove_destroyed(*object_id);
+        state.remove_prepared(*object_id);
     }
     Ok(MetadataResult::Unit)
 }
 
-fn put_kv(
-    state: &mut MetadataState,
-    key: &str,
-    value: &bytes::Bytes,
-) -> Result<MetadataResult, MetadataError> {
-    state.put_kv(key, value.clone());
-    Ok(MetadataResult::Value(Some(value.clone())))
-}
+fn check_topic(
+    state: &MetadataState,
+    proposer: Proposer,
+    current: &Topic,
+    next: Option<&Topic>,
+) -> Result<(), MetadataError> {
+    let refused = |message: String| MetadataError::Unexpected { message };
+    let creator = match current.state {
+        TopicState::Creating { node_id } => Some(node_id),
+        TopicState::Ready => None,
+    };
 
-fn put_kv_if_absent(
-    state: &mut MetadataState,
-    key: &str,
-    value: &bytes::Bytes,
-) -> Result<MetadataResult, MetadataError> {
-    if let Some(existing) = state.kv.get(key) {
-        return Ok(MetadataResult::Value(Some(existing.clone())));
+    let Some(next) = next else {
+        return match creator {
+            Some(node_id) if node_id != proposer.node_id && live(state, node_id) => {
+                Err(MetadataError::Redundant {
+                    message: format!("topic {} is being created by node {node_id}", current.name),
+                })
+            }
+            _ => Ok(()),
+        };
+    };
+
+    if next.id != current.id {
+        return Err(refused(format!(
+            "topic {} is replaced only by deleting it",
+            current.name
+        )));
     }
-    state.put_kv(key, value.clone());
-    Ok(MetadataResult::Value(Some(value.clone())))
-}
-
-fn delete_kv(state: &mut MetadataState, key: &str) -> Result<MetadataResult, MetadataError> {
-    Ok(MetadataResult::Value(state.remove_kv(key)))
-}
-
-fn put_kv_if_matches(
-    state: &mut MetadataState,
-    key: &str,
-    expected: &bytes::Bytes,
-    value: &bytes::Bytes,
-) -> Result<MetadataResult, MetadataError> {
-    match state.kv.get(key) {
-        Some(current) if current == expected => put_kv(state, key, value),
-        _ => Err(MetadataError::Redundant {
-            message: format!("kv key {key} missing or value mismatch"),
-        }),
+    if next.first_stream != current.first_stream {
+        return Err(refused(format!(
+            "topic {} cannot change its streams",
+            current.name
+        )));
+    }
+    if next.partitions < current.partitions {
+        return Err(refused(format!(
+            "topic {} cannot lose partitions",
+            current.name
+        )));
+    }
+    let moved = (0..current.partitions)
+        .find(|partition| next.shards.get(partition) != current.shards.get(partition));
+    if let Some(partition) = moved {
+        return Err(refused(format!(
+            "partition {partition} of topic {} cannot change its shard",
+            current.name
+        )));
+    }
+    match (creator, next.state) {
+        (None, TopicState::Ready) => Ok(()),
+        (Some(node_id), TopicState::Ready) if node_id == proposer.node_id => Ok(()),
+        (Some(node_id), _) => Err(refused(format!(
+            "topic {} is being created by node {node_id}",
+            current.name
+        ))),
+        (None, TopicState::Creating { .. }) => Err(refused(format!(
+            "topic {} is already created",
+            current.name
+        ))),
     }
 }
 
-fn delete_kv_if_matches(
+fn put_catalog(
     state: &mut MetadataState,
-    key: &str,
-    expected: &bytes::Bytes,
+    proposer: Proposer,
+    row: &CatalogRow,
+    expected: &Expected,
 ) -> Result<MetadataResult, MetadataError> {
-    match state.kv.get(key) {
-        Some(current) if current == expected => Ok(MetadataResult::Value(state.remove_kv(key))),
-        _ => Err(MetadataError::Redundant {
-            message: format!("kv key {key} missing or value mismatch"),
-        }),
+    let key = row.key();
+    let stored = state.catalog(&key);
+
+    match (expected, stored) {
+        (Expected::Absent, Some(stored)) => return Ok(MetadataResult::Row(Some(Box::new(stored)))),
+        (Expected::Row(expected), stored) if stored.as_ref() != Some(expected.as_ref()) => {
+            return Err(MetadataError::Redundant {
+                message: format!("catalog row {key:?} missing or changed"),
+            });
+        }
+        (_, Some(CatalogRow::Topic(current))) => {
+            if let CatalogRow::Topic(next) = row {
+                check_topic(state, proposer, &current, Some(next))?;
+            }
+        }
+        _ => {}
     }
+
+    state.put_catalog(row.clone());
+    Ok(MetadataResult::Row(Some(Box::new(row.clone()))))
+}
+
+fn delete_catalog(
+    state: &mut MetadataState,
+    proposer: Proposer,
+    key: &CatalogKey,
+    expected: Option<&CatalogRow>,
+) -> Result<MetadataResult, MetadataError> {
+    let stored = state.catalog(key);
+    if let Some(expected) = expected
+        && stored.as_ref() != Some(expected)
+    {
+        return Err(MetadataError::Redundant {
+            message: format!("catalog row {key:?} missing or changed"),
+        });
+    }
+    if let Some(CatalogRow::Topic(current)) = &stored {
+        check_topic(state, proposer, current, None)?;
+
+        let (first, end) = streams(current);
+        let kept: Vec<u64> = state
+            .producers
+            .range(first..end)
+            .map(|(id, _)| *id)
+            .collect();
+        for stream_id in kept {
+            state.producers.remove(&stream_id);
+        }
+    }
+
+    Ok(MetadataResult::Row(state.remove_catalog(key).map(Box::new)))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use bytes::Bytes;
-    use imbl::OrdMap;
-    use s3stream::ObjectStreamRange;
+    use s3stream::{ObjectAttributes, Trim};
 
-    use crate::state::ObjectSpan;
+    use super::*;
+    use picomq_core::topic::{Retention, TopicId, TopicName, TopicState};
+
+    use crate::catalog::{GroupRow, TokenRow};
 
     const NODE_1: i32 = 1;
     const NODE_2: i32 = 2;
-    const EPOCH_1: i64 = 10;
-    const EPOCH_2: i64 = 20;
+    const EPOCH_1: u64 = 10;
+    const EPOCH_2: u64 = 20;
+    const EPOCH_3: u64 = 30;
 
     fn setup() -> MetadataState {
         let mut state = MetadataState::new();
@@ -1189,20 +887,21 @@ mod tests {
         state
     }
 
-    fn register(state: &mut MetadataState, node_id: i32, node_epoch: i64) {
+    fn register(state: &mut MetadataState, node_id: i32, node_epoch: u64) {
         register_with_slots(state, node_id, node_epoch, 1);
     }
 
-    fn register_with_slots(state: &mut MetadataState, node_id: i32, node_epoch: i64, slots: u32) {
+    fn register_with_slots(state: &mut MetadataState, node_id: i32, node_epoch: u64, slots: u32) {
         apply(
             state,
             &MetadataCommand::RegisterNode {
                 wal: String::new(),
-                node_id,
+                node_id: Some(node_id),
                 node_epoch,
                 http_address: String::new(),
                 slots,
                 protocol_addresses: Default::default(),
+                joining: false,
             },
         )
         .unwrap();
@@ -1214,94 +913,9 @@ mod tests {
         let node = state
             .nodes
             .values()
-            .find(|node| !node.fenced)
+            .find(|node| !node.fenced())
             .expect("a live node");
         Proposer::new(node.node_id, node.epoch)
-    }
-
-    fn place(state: &mut MetadataState, stream_id: u64) -> i32 {
-        let proposer = live(state);
-        match apply(
-            state,
-            &MetadataCommand::PlaceStream {
-                proposer,
-                stream_id,
-                node_id: None,
-            },
-        )
-        .unwrap()
-        {
-            MetadataResult::Id(node_id) => node_id as i32,
-            other => panic!("unexpected result {other:?}"),
-        }
-    }
-
-    fn create(state: &mut MetadataState, node_id: i32, node_epoch: i64) -> u64 {
-        match apply(
-            state,
-            &MetadataCommand::CreateStream {
-                proposer: Proposer::new(node_id, node_epoch),
-            },
-        )
-        .unwrap()
-        {
-            MetadataResult::Id(id) => id,
-            other => panic!("unexpected result {other:?}"),
-        }
-    }
-
-    fn open(
-        state: &mut MetadataState,
-        node_id: i32,
-        node_epoch: i64,
-        stream_id: u64,
-        epoch: i64,
-    ) -> Result<MetadataResult, MetadataError> {
-        apply(
-            state,
-            &MetadataCommand::OpenStream {
-                proposer: Proposer::new(node_id, node_epoch),
-
-                stream_id,
-                epoch,
-            },
-        )
-    }
-
-    fn close(
-        state: &mut MetadataState,
-        node_id: i32,
-        node_epoch: i64,
-        stream_id: u64,
-        epoch: i64,
-    ) -> Result<MetadataResult, MetadataError> {
-        apply(
-            state,
-            &MetadataCommand::CloseStream {
-                proposer: Proposer::new(node_id, node_epoch),
-
-                stream_id,
-                epoch,
-            },
-        )
-    }
-
-    fn prepare(state: &mut MetadataState, count: u32, ttl_ms: i64, now_ms: i64) -> u64 {
-        match apply(
-            state,
-            &MetadataCommand::PrepareObject {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                count,
-                ttl_ms,
-                now_ms,
-            },
-        )
-        .unwrap()
-        {
-            MetadataResult::Id(id) => id,
-            other => panic!("unexpected result {other:?}"),
-        }
     }
 
     #[test]
@@ -1309,7 +923,7 @@ mod tests {
         let mut state = setup();
         let err = apply(
             &mut state,
-            &MetadataCommand::CreateStream {
+            &MetadataCommand::Heartbeat {
                 proposer: Proposer::new(3, 1),
             },
         )
@@ -1317,7 +931,7 @@ mod tests {
         assert_eq!(err.code(), 5);
         let err = apply(
             &mut state,
-            &MetadataCommand::CreateStream {
+            &MetadataCommand::Heartbeat {
                 proposer: Proposer::new(NODE_1, EPOCH_1 + 1),
             },
         )
@@ -1328,10 +942,10 @@ mod tests {
     #[test]
     fn stale_node_epoch_fenced_after_re_registration() {
         let mut state = setup();
-        register(&mut state, NODE_1, EPOCH_1 + 5);
+        register(&mut state, NODE_1, EPOCH_3);
         let err = apply(
             &mut state,
-            &MetadataCommand::CreateStream {
+            &MetadataCommand::Heartbeat {
                 proposer: Proposer::new(NODE_1, EPOCH_1),
             },
         )
@@ -1342,23 +956,27 @@ mod tests {
             &mut state,
             &MetadataCommand::RegisterNode {
                 wal: String::new(),
-                node_id: NODE_1,
+                node_id: Some(NODE_1),
                 node_epoch: EPOCH_1,
                 http_address: String::new(),
                 slots: 1,
                 protocol_addresses: Default::default(),
+                joining: false,
             },
         )
         .unwrap();
         assert_eq!(
             reregistered,
-            MetadataResult::Id((EPOCH_1 + 6) as u64),
-            "an older requested epoch gets one past the stored epoch"
+            MetadataResult::Node {
+                node_id: NODE_1,
+                epoch: EPOCH_3 + 1
+            },
+            "an older requested epoch gets one past the last epoch any node was given"
         );
         let err = apply(
             &mut state,
-            &MetadataCommand::CreateStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1 + 5),
+            &MetadataCommand::Heartbeat {
+                proposer: Proposer::new(NODE_1, EPOCH_3),
             },
         )
         .unwrap_err();
@@ -1378,11 +996,12 @@ mod tests {
             &mut state,
             &MetadataCommand::RegisterNode {
                 wal: String::new(),
-                node_id: NODE_1,
+                node_id: Some(NODE_1),
                 node_epoch: EPOCH_1,
                 http_address: "http://n1:9090".into(),
                 slots: 1,
                 protocol_addresses: addrs(&[("kafka", "n1:9092")]),
+                joining: false,
             },
         )
         .unwrap();
@@ -1402,11 +1021,12 @@ mod tests {
             &mut state,
             &MetadataCommand::RegisterNode {
                 wal: String::new(),
-                node_id: NODE_1,
+                node_id: Some(NODE_1),
                 node_epoch: EPOCH_1 + 1,
                 http_address: String::new(),
                 slots: 2,
                 protocol_addresses: Default::default(),
+                joining: false,
             },
         )
         .unwrap();
@@ -1422,11 +1042,12 @@ mod tests {
             &mut state,
             &MetadataCommand::RegisterNode {
                 wal: String::new(),
-                node_id: NODE_1,
+                node_id: Some(NODE_1),
                 node_epoch: EPOCH_1 + 2,
                 http_address: String::new(),
                 slots: 2,
                 protocol_addresses: addrs(&[("kafka", "n1:19092")]),
+                joining: false,
             },
         )
         .unwrap();
@@ -1457,7 +1078,7 @@ mod tests {
         };
         assert_eq!(allocate(&mut state, 3).unwrap(), MetadataResult::Id(0));
         assert_eq!(allocate(&mut state, 1).unwrap(), MetadataResult::Id(3));
-        assert_eq!(state.next_producer_id, 4);
+        assert_eq!(state.counters.next_producer_id, 4);
 
         assert_eq!(allocate(&mut state, 0).unwrap_err().code(), 99);
         assert_eq!(
@@ -1476,1316 +1097,242 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code(), 5);
-        assert_eq!(state.next_producer_id, 4);
+        assert_eq!(state.counters.next_producer_id, 4);
     }
 
-    #[test]
-    fn open_stream_lifecycle_and_fencing() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-
-        let opened = open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        let MetadataResult::Stream(meta) = opened else {
-            panic!("expected stream")
-        };
-        assert_eq!(meta.state, StreamState::Opened);
-
-        // Idempotent re-open at the same (epoch, node).
-        let retried = open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        let MetadataResult::Stream(meta) = retried else {
-            panic!("expected stream")
-        };
-        assert_eq!(meta.state, StreamState::Opened);
-
-        // Same epoch from another node → fenced.
-        assert_eq!(
-            open(&mut state, NODE_2, EPOCH_2, stream_id, 1)
-                .unwrap_err()
-                .code(),
-            3
-        );
-        // Older epoch → fenced.
-        assert_eq!(
-            open(&mut state, NODE_2, EPOCH_2, stream_id, 0)
-                .unwrap_err()
-                .code(),
-            3
-        );
-        // Newer epoch but still opened → not closed.
-        assert_eq!(
-            open(&mut state, NODE_2, EPOCH_2, stream_id, 2)
-                .unwrap_err()
-                .code(),
-            2
-        );
-
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        let reopened = open(&mut state, NODE_2, EPOCH_2, stream_id, 2).unwrap();
-        let MetadataResult::Stream(meta) = reopened else {
-            panic!("expected stream")
-        };
-        assert_eq!(meta.node_id, NODE_2);
+    fn group(name: &str, stream_id: u64) -> CatalogRow {
+        CatalogRow::Group(GroupRow {
+            name: name.into(),
+            stream_id,
+            shard_id: 0,
+        })
     }
 
-    #[test]
-    fn close_stream_is_idempotent() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        assert_eq!(
-            state.streams.get(&stream_id).unwrap().state,
-            StreamState::Closed
-        );
-        assert!(state.opening_by_node.get(&(NODE_1, stream_id)).is_none());
+    fn topic(name: &str) -> CatalogRow {
+        CatalogRow::Topic(Topic {
+            id: TopicId([7; 16]),
+            name: TopicName::parse(name).unwrap(),
+            partitions: 3,
+            content_type: "text/plain".into(),
+            ttl_seconds: None,
+            expires_at_ms: None,
+            deadline_ms: None,
+            closed: false,
+            closed_by: None,
+            retention: Retention::default(),
+            state: TopicState::Ready,
+            first_stream: 0,
+            shards: Default::default(),
+        })
     }
 
-    #[test]
-    fn delete_stream_idempotent_and_marks_objects_destroyed() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        let object_id = prepare(&mut state, 1, 60_000, 0);
-        apply(
-            &mut state,
-            &MetadataCommand::CompactStreamObject {
+    fn create(state: &mut MetadataState, row: CatalogRow) -> Result<CatalogRow, MetadataError> {
+        let created = apply(
+            state,
+            &MetadataCommand::CreateLog {
                 proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                request: CompactStreamObjectRequest {
-                    object_id,
-                    object_size: 10,
-                    stream_id,
-                    stream_epoch: 1,
-                    start_offset: 0,
-                    end_offset: 0,
-                    source_object_ids: vec![],
-                    operations: vec![],
-                    attributes: 0,
-                },
-                now_ms: 1,
+                row,
             },
-        )
-        .unwrap();
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        apply(
-            &mut state,
-            &MetadataCommand::DeleteStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                stream_id,
-                epoch: 1,
-            },
-        )
-        .unwrap();
-        // Idempotent second delete.
-        apply(
-            &mut state,
-            &MetadataCommand::DeleteStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                stream_id,
-                epoch: 1,
-            },
-        )
-        .unwrap();
-        let destroyed: Vec<_> = state.mark_destroyed.values().cloned().collect();
-        assert_eq!(destroyed, vec![(object_id, CompactOperations::Delete)]);
-        assert!(state.stream_objects.is_empty());
-        assert!(state.stream_object_ids.is_empty());
+        )?;
+        match created {
+            MetadataResult::Row(Some(row)) => Ok(*row),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
-    fn commit(state: &mut MetadataState, stream_id: u64, epoch: u64, start: u64, end: u64) {
-        commit_at(state, stream_id, epoch, start, end, 1);
-    }
-
-    fn commit_at(
-        state: &mut MetadataState,
-        stream_id: u64,
-        epoch: u64,
-        start: u64,
-        end: u64,
-        now_ms: i64,
-    ) -> u64 {
-        let object_id = prepare(state, 1, 60_000, 0);
+    fn put(state: &mut MetadataState, row: CatalogRow, expected: Expected) -> MetadataResult {
         apply(
             state,
-            &MetadataCommand::CommitStreamSetObject {
+            &MetadataCommand::PutCatalog {
                 proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                request: CommitStreamSetObjectRequest {
-                    object_id,
-                    object_size: 64,
-                    attributes: 0,
-                    stream_ranges: vec![ObjectStreamRange {
-                        stream_id,
-                        epoch,
-                        start_offset: start,
-                        end_offset: end,
-                        size: 64,
-                    }],
-                    stream_objects: vec![],
-                    compacted_object_ids: vec![],
-                },
-                now_ms,
+                row,
+                expected,
             },
         )
-        .unwrap();
-        object_id
+        .unwrap()
     }
 
-    fn commit_split(
+    fn delete(
         state: &mut MetadataState,
-        stream_id: u64,
-        ranges: &[(u64, u64)],
-        now_ms: i64,
-    ) -> Vec<u64> {
-        let first = prepare(state, ranges.len() as u32, 60_000, 0);
-        let stream_objects: Vec<StreamObject> = ranges
-            .iter()
-            .zip(first..)
-            .map(|(&(start_offset, end_offset), object_id)| StreamObject {
-                object_id,
-                object_size: 32,
-                stream_id,
-                start_offset,
-                end_offset,
-                attributes: 0,
-            })
-            .collect();
-        apply(
-            state,
-            &MetadataCommand::CommitStreamSetObject {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                request: CommitStreamSetObjectRequest {
-                    object_id: NOOP_OBJECT_ID,
-                    object_size: 0,
-                    attributes: 0,
-                    stream_ranges: vec![],
-                    stream_objects: stream_objects.clone(),
-                    compacted_object_ids: vec![],
-                },
-                now_ms,
-            },
-        )
-        .unwrap();
-        stream_objects.iter().map(|o| o.object_id).collect()
-    }
-
-    fn trim(
-        state: &mut MetadataState,
-        node_id: i32,
-        node_epoch: i64,
-        stream_id: u64,
-        epoch: i64,
-        new_start_offset: u64,
+        key: CatalogKey,
+        expected: Option<CatalogRow>,
     ) -> Result<MetadataResult, MetadataError> {
         apply(
             state,
-            &MetadataCommand::TrimStream {
-                proposer: Proposer::new(node_id, node_epoch),
-                stream_id,
-                epoch,
-                new_start_offset,
+            &MetadataCommand::DeleteCatalog {
+                proposer: Proposer::new(NODE_1, EPOCH_1),
+                key,
+                expected,
+            },
+        )
+    }
+
+    fn creating(state: &mut MetadataState, name: &str) -> Topic {
+        let CatalogRow::Topic(row) = topic(name) else {
+            unreachable!()
+        };
+        let row = Topic {
+            state: TopicState::Creating { node_id: NODE_2 },
+            ..row
+        };
+        let created = apply(
+            state,
+            &MetadataCommand::CreateLog {
+                proposer: Proposer::new(NODE_2, EPOCH_2),
+                row: CatalogRow::Topic(row),
+            },
+        )
+        .unwrap();
+        match created {
+            MetadataResult::Row(Some(row)) => match *row {
+                CatalogRow::Topic(topic) => topic,
+                other => panic!("unexpected {other:?}"),
+            },
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    fn put_as(
+        state: &mut MetadataState,
+        proposer: Proposer,
+        topic: &Topic,
+    ) -> Result<MetadataResult, MetadataError> {
+        apply(
+            state,
+            &MetadataCommand::PutCatalog {
+                proposer,
+                row: CatalogRow::Topic(topic.clone()),
+                expected: Expected::Any,
             },
         )
     }
 
     #[test]
-    fn the_owner_trims_a_closed_stream_at_its_epoch() {
+    fn a_topic_row_changes_only_as_its_table_allows() {
         let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        commit(&mut state, stream_id, 1, 0, 8);
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-
-        assert!(trim(&mut state, NODE_2, EPOCH_2, stream_id, 1, 4).is_err());
-        assert!(trim(&mut state, NODE_1, EPOCH_1, stream_id, 0, 4).is_err());
-        trim(&mut state, NODE_1, EPOCH_1, stream_id, 1, 4).unwrap();
-
-        let row = state.streams[&stream_id];
-        assert_eq!((row.start_offset, row.state), (4, StreamState::Closed));
-    }
-
-    #[test]
-    fn a_trim_destroys_stream_objects_wholly_below_the_start() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        let objects = commit_split(&mut state, stream_id, &[(0, 4), (4, 8)], 5);
-
-        trim(&mut state, NODE_1, EPOCH_1, stream_id, 1, 6).unwrap();
-
-        let destroyed: Vec<_> = state.mark_destroyed.values().cloned().collect();
-        assert_eq!(destroyed, vec![(objects[0], CompactOperations::Delete)]);
-        assert_eq!(
-            state.stream_object_ids.keys().copied().collect::<Vec<_>>(),
-            [objects[1]]
-        );
-        assert_indexes_consistent(&state);
-    }
-
-    #[test]
-    fn stored_bytes_follow_every_object_change() {
-        let mut state = setup();
-        let a = create(&mut state, NODE_1, EPOCH_1);
-        let b = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, a, 1).unwrap();
-        open(&mut state, NODE_1, EPOCH_1, b, 1).unwrap();
-        let stored = |state: &MetadataState| {
-            (
-                state.streams[&a].stored_bytes,
-                state.streams[&b].stored_bytes,
-                state.stored_bytes,
-            )
-        };
-        let shared = |object_id, compacted, sizes: (u64, u64), object_size| {
-            MetadataCommand::CommitStreamSetObject {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                request: CommitStreamSetObjectRequest {
-                    object_id,
-                    object_size,
-                    attributes: 0,
-                    stream_ranges: vec![
-                        ObjectStreamRange {
-                            stream_id: a,
-                            epoch: 1,
-                            start_offset: 0,
-                            end_offset: 4,
-                            size: sizes.0,
-                        },
-                        ObjectStreamRange {
-                            stream_id: b,
-                            epoch: 1,
-                            start_offset: 0,
-                            end_offset: 4,
-                            size: sizes.1,
-                        },
-                    ],
-                    stream_objects: vec![],
-                    compacted_object_ids: compacted,
-                },
-                now_ms: 1,
-            }
+        let creating = creating(&mut state, "/staged");
+        let key = CatalogKey::Topic(creating.name.canonical().to_owned());
+        let other = Proposer::new(NODE_1, EPOCH_1);
+        let creator = Proposer::new(NODE_2, EPOCH_2);
+        let ready = Topic {
+            state: TopicState::Ready,
+            ..creating.clone()
         };
 
-        let first = prepare(&mut state, 1, 60_000, 0);
-        apply(&mut state, &shared(first, vec![], (10, 20), 40)).unwrap();
-        assert_eq!(stored(&state), (10, 20, 40));
+        assert!(put_as(&mut state, other, &ready).is_err());
+        assert!(matches!(
+            delete(&mut state, key.clone(), None),
+            Err(MetadataError::Redundant { .. })
+        ));
+        put_as(&mut state, creator, &ready).unwrap();
 
-        commit_split(&mut state, a, &[(4, 8)], 1);
-        assert_eq!(stored(&state), (42, 20, 72));
-
-        let merged = prepare(&mut state, 1, 60_000, 0);
-        apply(&mut state, &shared(merged, vec![first], (9, 18), 30)).unwrap();
-        assert_eq!(stored(&state), (41, 18, 62));
-
-        let stale = StreamRow {
-            stored_bytes: 0,
-            ..state.streams[&a]
+        let again = Topic {
+            state: TopicState::Creating { node_id: NODE_1 },
+            ..ready.clone()
         };
-        state.put_stream(stale);
-        assert_eq!(stored(&state), (41, 18, 62));
-
-        close(&mut state, NODE_1, EPOCH_1, a, 1).unwrap();
-        trim(&mut state, NODE_1, EPOCH_1, a, 1, 8).unwrap();
-        assert_eq!(stored(&state), (9, 18, 30));
-
-        apply(
-            &mut state,
-            &MetadataCommand::DeleteStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                stream_id: a,
-                epoch: 1,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            (state.streams[&b].stored_bytes, state.stored_bytes),
-            (18, 30)
-        );
-        assert_indexes_consistent(&state);
-    }
-
-    #[test]
-    fn compaction_keeps_the_latest_write_of_its_sources() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        let older = commit_at(&mut state, stream_id, 1, 0, 4, 10);
-        let newer = commit_at(&mut state, stream_id, 1, 4, 8, 20);
-
-        let merged = prepare(&mut state, 1, 60_000, 0);
-        apply(
-            &mut state,
-            &MetadataCommand::CommitStreamSetObject {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                request: CommitStreamSetObjectRequest {
-                    object_id: merged,
-                    object_size: 128,
-                    attributes: 0,
-                    stream_ranges: vec![ObjectStreamRange {
-                        stream_id,
-                        epoch: 1,
-                        start_offset: 0,
-                        end_offset: 8,
-                        size: 128,
-                    }],
-                    stream_objects: vec![],
-                    compacted_object_ids: vec![older, newer],
-                },
-                now_ms: 99,
-            },
-        )
-        .unwrap();
-        let row = &state.stream_set_objects[&merged];
-        assert_eq!(
-            (row.last_write_ms, row.range_sizes.clone()),
-            (20, vec![128])
-        );
-
-        let sources = commit_split(&mut state, stream_id, &[(8, 12), (12, 16)], 30);
-        let compacted = prepare(&mut state, 1, 60_000, 0);
-        apply(
-            &mut state,
-            &MetadataCommand::CompactStreamObject {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                request: CompactStreamObjectRequest {
-                    object_id: compacted,
-                    object_size: 64,
-                    stream_id,
-                    stream_epoch: 1,
-                    start_offset: 8,
-                    end_offset: 16,
-                    source_object_ids: sources,
-                    operations: vec![],
-                    attributes: 0,
-                },
-                now_ms: 99,
-            },
-        )
-        .unwrap();
-        let key = state.stream_object_ids[&compacted];
-        assert_eq!(state.stream_objects[&key].last_write_ms, 30);
-    }
-
-    #[test]
-    fn object_spans_list_live_objects_in_offset_order() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        commit_at(&mut state, stream_id, 1, 0, 4, 10);
-        commit_split(&mut state, stream_id, &[(4, 8)], 20);
-
-        let span = |start_offset, end_offset, bytes, last_write_ms| ObjectSpan {
-            start_offset,
-            end_offset,
-            bytes,
-            last_write_ms,
+        assert!(put_as(&mut state, other, &again).is_err());
+        let fewer = Topic {
+            partitions: ready.partitions - 1,
+            ..ready.clone()
         };
+        assert!(put_as(&mut state, other, &fewer).is_err());
+        let mut moved = ready.clone();
+        moved.shards.insert(0, 9);
+        assert!(put_as(&mut state, other, &moved).is_err());
+        let mut renumbered = ready.clone();
+        renumbered.first_stream += 1;
+        assert!(put_as(&mut state, other, &renumbered).is_err());
+
+        let mut grown = ready.clone();
+        grown.partitions += 2;
+        grown.shards.insert(ready.partitions, 9);
+        put_as(&mut state, other, &grown).unwrap();
+        let mut regrown = grown.clone();
+        regrown.shards.insert(ready.partitions, 4);
+        assert!(put_as(&mut state, other, &regrown).is_err());
+
+        delete(&mut state, key, None).unwrap();
+    }
+
+    #[test]
+    fn a_topic_whose_creator_is_gone_is_removed_by_any_node() {
+        let mut state = setup();
+        let creating = creating(&mut state, "/abandoned");
+        let key = CatalogKey::Topic(creating.name.canonical().to_owned());
+        assert!(delete(&mut state, key.clone(), None).is_err());
+
+        fence(&mut state, NODE_2, EPOCH_2).unwrap();
+
+        delete(&mut state, key, None).unwrap();
+        assert!(state.topic(creating.name.canonical()).is_none());
+    }
+
+    #[test]
+    fn catalog_put_keeps_an_existing_row_when_absent_is_expected() {
+        let mut state = setup();
+
+        let stored = put(&mut state, group("g", 1), Expected::Any);
+        let kept = put(&mut state, group("g", 2), Expected::Absent);
+        let added = put(&mut state, group("h", 2), Expected::Absent);
+
+        assert_eq!(stored, MetadataResult::Row(Some(Box::new(group("g", 1)))));
+        assert_eq!(kept, MetadataResult::Row(Some(Box::new(group("g", 1)))));
+        assert_eq!(added, MetadataResult::Row(Some(Box::new(group("h", 2)))));
+        assert_eq!(state.group("g").map(|row| row.stream_id), Some(1));
         assert_eq!(
-            state.object_spans(stream_id),
-            [span(0, 4, 64, 10), span(4, 8, 32, 20)]
-        );
-
-        trim(&mut state, NODE_1, EPOCH_1, stream_id, 1, 4).unwrap();
-        assert_eq!(state.object_spans(stream_id), [span(4, 8, 32, 20)]);
-    }
-
-    #[test]
-    fn epochs_record_where_each_open_starts() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        commit(&mut state, stream_id, 1, 0, 8);
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 3).unwrap();
-        commit(&mut state, stream_id, 3, 8, 12);
-        assert_eq!(state.stream_epochs(stream_id), [(1, 0), (3, 8)]);
-
-        let trim = |state: &mut MetadataState, offset| {
-            apply(
-                state,
-                &MetadataCommand::TrimStream {
-                    proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                    stream_id,
-                    epoch: 3,
-                    new_start_offset: offset,
-                },
-            )
-            .unwrap();
-        };
-        trim(&mut state, 7);
-        assert_eq!(state.stream_epochs(stream_id), [(1, 0), (3, 8)]);
-        trim(&mut state, 8);
-        assert_eq!(state.stream_epochs(stream_id), [(3, 8)]);
-
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 3).unwrap();
-        apply(
-            &mut state,
-            &MetadataCommand::DeleteStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                stream_id,
-                epoch: 3,
-            },
-        )
-        .unwrap();
-        assert!(state.stream_epochs(stream_id).is_empty());
-    }
-
-    #[test]
-    fn opening_by_node_index_filters_by_node() {
-        let mut state = setup();
-        let stream1 = create(&mut state, NODE_1, EPOCH_1);
-        let stream2 = create(&mut state, NODE_2, EPOCH_2);
-        open(&mut state, NODE_1, EPOCH_1, stream1, 1).unwrap();
-        open(&mut state, NODE_2, EPOCH_2, stream2, 1).unwrap();
-
-        let node1: Vec<u64> = state
-            .opening_by_node
-            .range((NODE_1, 0)..=(NODE_1, u64::MAX))
-            .map(|(k, _)| k.1)
-            .collect();
-        assert_eq!(node1, vec![stream1]);
-        let node2: Vec<u64> = state
-            .opening_by_node
-            .range((NODE_2, 0)..=(NODE_2, u64::MAX))
-            .map(|(k, _)| k.1)
-            .collect();
-        assert_eq!(node2, vec![stream2]);
-    }
-
-    #[test]
-    fn commit_advances_end_offset_and_is_redundant_on_retry() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        let object_id = prepare(&mut state, 1, 60_000, 0);
-        let request = CommitStreamSetObjectRequest {
-            object_id,
-            object_size: 64,
-            attributes: 0,
-            stream_ranges: vec![ObjectStreamRange {
-                stream_id,
-                epoch: 1,
-                start_offset: 0,
-                end_offset: 8,
-                size: 64,
-            }],
-            stream_objects: vec![],
-            compacted_object_ids: vec![],
-        };
-        apply(
-            &mut state,
-            &MetadataCommand::CommitStreamSetObject {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                request: request.clone(),
-                now_ms: 1,
-            },
-        )
-        .unwrap();
-        assert_eq!(state.streams.get(&stream_id).unwrap().end_offset, 8);
-        assert!(state.prepared.is_empty(), "commit consumes the lease");
-
-        let err = apply(
-            &mut state,
-            &MetadataCommand::CommitStreamSetObject {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                request,
-                now_ms: 2,
-            },
-        )
-        .unwrap_err();
-        assert!(err.is_redundant());
-        assert_eq!(state.streams.get(&stream_id).unwrap().end_offset, 8);
-        assert_eq!(
-            state.stream_set_objects.len() + state.stream_objects.len(),
-            1
-        );
-        assert_eq!(
-            state
-                .sso_ranges
-                .get(&(stream_id, 0, object_id))
-                .map(|(end, _)| *end),
-            Some(8)
-        );
-        assert!(state.sso_by_node.contains_key(&(NODE_1, object_id)));
-    }
-
-    #[test]
-    fn compact_retry_is_redundant() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        let object_id = prepare(&mut state, 1, 60_000, 0);
-        let request = CompactStreamObjectRequest {
-            object_id,
-            object_size: 10,
-            stream_id,
-            stream_epoch: 1,
-            start_offset: 0,
-            end_offset: 0,
-            source_object_ids: vec![],
-            operations: vec![],
-            attributes: 0,
-        };
-        apply(
-            &mut state,
-            &MetadataCommand::CompactStreamObject {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                request: request.clone(),
-                now_ms: 1,
-            },
-        )
-        .unwrap();
-        let err = apply(
-            &mut state,
-            &MetadataCommand::CompactStreamObject {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                request,
-                now_ms: 2,
-            },
-        )
-        .unwrap_err();
-        assert!(err.is_redundant());
-        assert_eq!(state.stream_objects.len(), 1);
-    }
-
-    #[test]
-    fn mark_destroy_rejects_mismatched_sizes_atomically() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        let object_id = prepare(&mut state, 1, 60_000, 0);
-        let before = state.clone();
-        let err = apply(
-            &mut state,
-            &MetadataCommand::CompactStreamObject {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                request: CompactStreamObjectRequest {
-                    object_id,
-                    object_size: 10,
-                    stream_id,
-                    stream_epoch: 1,
-                    start_offset: 0,
-                    end_offset: 0,
-                    source_object_ids: vec![1, 2],
-                    operations: vec![CompactOperations::Delete],
-                    attributes: 0,
-                },
-                now_ms: 1,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), 99);
-        assert_eq!(state, before, "failed apply must not mutate state");
-    }
-
-    /// FIFO
-    /// order and clean via the destroyed indexes (peek query lands in M3).
-    #[test]
-    fn clean_destroyed_objects_preserves_fifo() {
-        let mut state = setup();
-        // Reach mark_destroy via a compact with sources (all Delete default).
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        mark_destroy_objects(
-            &mut state,
-            &[1, 2, 3],
-            &[
-                CompactOperations::KeepData,
-                CompactOperations::Delete,
-                CompactOperations::DeepDelete,
-            ],
-        )
-        .unwrap();
-        assert_eq!(state.mark_destroyed.len(), 3);
-        apply(
-            &mut state,
-            &MetadataCommand::CleanDestroyedObjects {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                object_ids: vec![1, 2],
-            },
-        )
-        .unwrap();
-        let remaining: Vec<_> = state.mark_destroyed.values().cloned().collect();
-        assert_eq!(remaining, vec![(3, CompactOperations::DeepDelete)]);
-    }
-
-    #[test]
-    fn expire_prepared_objects_removes_only_expired() {
-        let mut state = setup();
-        prepare(&mut state, 2, 100, 0);
-        prepare(&mut state, 1, 10_000, 0);
-        let result = apply(
-            &mut state,
-            &MetadataCommand::ExpirePreparedObjects {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                now_ms: 200,
-            },
-        )
-        .unwrap();
-        assert_eq!(result, MetadataResult::Count(2));
-        assert_eq!(state.prepared.len(), 1);
-        assert_eq!(state.prepared_by_deadline.len(), 1);
-    }
-
-    #[test]
-    fn kv_put_get_delete_and_put_if_absent() {
-        let mut state = setup();
-        let hello = Bytes::from_static(b"hello");
-        let world = Bytes::from_static(b"world");
-
-        let result = apply(
-            &mut state,
-            &MetadataCommand::PutKv {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                key: "k".into(),
-                value: hello.clone(),
-            },
-        )
-        .unwrap();
-        assert_eq!(result, MetadataResult::Value(Some(hello.clone())));
-        assert_eq!(state.kv.get("k"), Some(&hello));
-
-        let result = apply(
-            &mut state,
-            &MetadataCommand::PutKvIfAbsent {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                key: "k".into(),
-                value: world.clone(),
-            },
-        )
-        .unwrap();
-        assert_eq!(result, MetadataResult::Value(Some(hello.clone())));
-        let result = apply(
-            &mut state,
-            &MetadataCommand::PutKvIfAbsent {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                key: "k2".into(),
-                value: world.clone(),
-            },
-        )
-        .unwrap();
-        assert_eq!(result, MetadataResult::Value(Some(world.clone())));
-
-        let result = apply(
-            &mut state,
-            &MetadataCommand::DeleteKv {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                key: "k".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(result, MetadataResult::Value(Some(hello)));
-        assert!(state.kv.get("k").is_none());
-        let result = apply(
-            &mut state,
-            &MetadataCommand::DeleteKv {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                key: "missing".into(),
-            },
-        )
-        .unwrap();
-        assert_eq!(result, MetadataResult::Value(None));
-    }
-
-    #[test]
-    fn kv_delete_if_matches_and_rejects_mismatch() {
-        let mut state = setup();
-        let hello = Bytes::from_static(b"hello");
-        let world = Bytes::from_static(b"world");
-        apply(
-            &mut state,
-            &MetadataCommand::PutKv {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                key: "k".into(),
-                value: hello.clone(),
-            },
-        )
-        .unwrap();
-
-        assert!(
-            apply(
-                &mut state,
-                &MetadataCommand::DeleteKvIfMatches {
-                    proposer: Proposer::new(NODE_1, EPOCH_1),
-                    key: "k".into(),
-                    expected: world.clone(),
-                },
-            )
-            .unwrap_err()
-            .is_redundant()
-        );
-        assert_eq!(state.kv.get("k"), Some(&hello));
-
-        let result = apply(
-            &mut state,
-            &MetadataCommand::DeleteKvIfMatches {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                key: "k".into(),
-                expected: hello.clone(),
-            },
-        )
-        .unwrap();
-        assert_eq!(result, MetadataResult::Value(Some(hello)));
-        assert!(state.kv.get("k").is_none());
-
-        assert!(
-            apply(
-                &mut state,
-                &MetadataCommand::DeleteKvIfMatches {
-                    proposer: Proposer::new(NODE_1, EPOCH_1),
-                    key: "k".into(),
-                    expected: world,
-                },
-            )
-            .unwrap_err()
-            .is_redundant()
+            state.group_by_stream(2).map(|row| row.name.as_str()),
+            Some("h")
         );
     }
 
     #[test]
-    fn put_kv_if_matches_swaps_only_the_expected_value() {
+    fn catalog_delete_returns_the_row_and_clears_its_index() {
         let mut state = setup();
-        let hello = Bytes::from_static(b"hello");
-        let world = Bytes::from_static(b"world!");
+        put(&mut state, group("g", 1), Expected::Any);
 
-        assert!(
-            apply(
-                &mut state,
-                &MetadataCommand::PutKvIfMatches {
-                    proposer: Proposer::new(NODE_1, EPOCH_1),
-                    key: "k".into(),
-                    expected: hello.clone(),
-                    value: world.clone(),
-                },
-            )
-            .unwrap_err()
-            .is_redundant()
-        );
-        assert!(state.kv.get("k").is_none());
+        let removed = delete(&mut state, CatalogKey::Group("g".into()), None).unwrap();
+        let missing = delete(&mut state, CatalogKey::Group("g".into()), None).unwrap();
 
-        apply(
-            &mut state,
-            &MetadataCommand::PutKv {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                key: "k".into(),
-                value: hello.clone(),
-            },
-        )
-        .unwrap();
-
-        assert!(
-            apply(
-                &mut state,
-                &MetadataCommand::PutKvIfMatches {
-                    proposer: Proposer::new(NODE_1, EPOCH_1),
-                    key: "k".into(),
-                    expected: world.clone(),
-                    value: world.clone(),
-                },
-            )
-            .unwrap_err()
-            .is_redundant()
-        );
-        assert_eq!(state.kv.get("k"), Some(&hello));
-
-        let result = apply(
-            &mut state,
-            &MetadataCommand::PutKvIfMatches {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                key: "k".into(),
-                expected: hello,
-                value: world.clone(),
-            },
-        )
-        .unwrap();
-        assert_eq!(result, MetadataResult::Value(Some(world.clone())));
-        assert_eq!(state.kv.get("k"), Some(&world));
-        assert_eq!(state.kv_bytes, ("k".len() + world.len()) as u64);
-    }
-
-    /// Determinism over a scripted random command sequence.
-    #[test]
-    fn applying_same_operations_produces_identical_state() {
-        fn run(seed: u64) -> MetadataState {
-            let mut rng = seed;
-            let mut next = move || {
-                rng ^= rng << 13;
-                rng ^= rng >> 7;
-                rng ^= rng << 17;
-                rng
-            };
-            let mut state = MetadataState::new();
-            register(&mut state, NODE_1, EPOCH_1);
-            for i in 0..200 {
-                let command = match next() % 4 {
-                    0 => MetadataCommand::CreateStream {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-                    },
-                    1 => MetadataCommand::OpenStream {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                        stream_id: next() % 20,
-                        epoch: (next() % 5) as i64,
-                    },
-                    2 => MetadataCommand::CloseStream {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                        stream_id: next() % 20,
-                        epoch: (next() % 5) as i64,
-                    },
-                    _ => MetadataCommand::PrepareObject {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                        count: 1 + (next() % 3) as u32,
-                        ttl_ms: 1000,
-                        now_ms: i,
-                    },
-                };
-                let _ = apply(&mut state, &command); // errors ignored on purpose
-            }
-            state
-        }
-        assert_eq!(run(424242), run(424242));
-    }
-
-    // Property tests: index consistency + atomicity over random command runs.
-
-    /// Every secondary index must be exactly derivable from its primary. The
-    /// invariant that lets snapshots skip indexes and rebuild on restore.
-    fn assert_indexes_consistent(state: &MetadataState) {
-        let derived_opening: Vec<(i32, u64)> = state
-            .streams
-            .iter()
-            .filter(|(_, row)| row.state == StreamState::Opened)
-            .map(|(id, row)| (row.node_id, *id))
-            .collect();
-        let mut indexed_opening: Vec<(i32, u64)> = state.opening_by_node.keys().copied().collect();
-        indexed_opening.sort_unstable();
-        let mut derived_opening = derived_opening;
-        derived_opening.sort_unstable();
-        assert_eq!(indexed_opening, derived_opening, "opening_by_node");
-
-        let derived_placed: Vec<(i32, u64)> = state
-            .streams
-            .iter()
-            .filter(|(_, row)| row.state == StreamState::Closed && row.node_id != -1)
-            .map(|(id, row)| (row.node_id, *id))
-            .collect();
-        let mut indexed_placed: Vec<(i32, u64)> = state.placed_by_node.keys().copied().collect();
-        indexed_placed.sort_unstable();
-        let mut derived_placed = derived_placed;
-        derived_placed.sort_unstable();
-        assert_eq!(indexed_placed, derived_placed, "placed_by_node");
-
-        let mut derived_counts: OrdMap<i32, u64> = OrdMap::new();
-        for (node_id, _) in derived_opening.iter().chain(&derived_placed) {
-            *derived_counts.entry(*node_id).or_default() += 1;
-        }
-        assert_eq!(state.streams_by_node, derived_counts, "streams_by_node");
-
-        for (stream_id, _) in state.epochs.keys() {
-            assert!(
-                state.streams.contains_key(stream_id),
-                "epochs of {stream_id}"
-            );
-        }
-
-        assert_eq!(
-            state.prepared.len(),
-            state.prepared_by_deadline.len(),
-            "prepared index size"
-        );
-        for (id, deadline) in state.prepared.iter() {
-            assert!(
-                state.prepared_by_deadline.contains_key(&(*deadline, *id)),
-                "prepared index"
-            );
-        }
-
-        for (key, _) in state.stream_objects.iter() {
-            assert_eq!(
-                state.stream_object_ids.get(&key.2),
-                Some(key),
-                "stream_object_ids"
-            );
-        }
-        assert_eq!(state.stream_objects.len(), state.stream_object_ids.len());
-
-        let mut derived_ranges = 0usize;
-        for (object_id, row) in state.stream_set_objects.iter() {
-            assert!(
-                state.sso_by_node.contains_key(&(row.node_id, *object_id)),
-                "sso_by_node"
-            );
-            assert_eq!(
-                row.range_sizes.len(),
-                row.object.offset_ranges.len(),
-                "range_sizes"
-            );
-            for (range, size) in row.object.offset_ranges.iter().zip(&row.range_sizes) {
-                derived_ranges += 1;
-                assert_eq!(
-                    state
-                        .sso_ranges
-                        .get(&(range.stream_id, range.start_offset, *object_id)),
-                    Some(&(range.end_offset, *size)),
-                    "sso_ranges"
-                );
-            }
-        }
-        assert_eq!(state.sso_ranges.len(), derived_ranges);
-        assert_eq!(state.sso_by_node.len(), state.stream_set_objects.len());
-
-        assert_eq!(state.mark_destroyed.len(), state.destroyed_by_id.len());
-        for (seq, (id, _)) in state.mark_destroyed.iter() {
-            assert_eq!(state.destroyed_by_id.get(id), Some(seq), "destroyed_by_id");
-        }
-
-        let derived_kv_bytes: u64 = state
-            .kv
-            .iter()
-            .map(|(key, value)| (key.len() + value.len()) as u64)
-            .sum();
-        assert_eq!(state.kv_bytes, derived_kv_bytes, "kv_bytes");
-
-        let mut derived_stream_bytes: OrdMap<u64, u64> = OrdMap::new();
-        for ((stream_id, _, _), (_, size)) in state.sso_ranges.iter() {
-            *derived_stream_bytes.entry(*stream_id).or_default() += size;
-        }
-        for ((stream_id, _, _), row) in state.stream_objects.iter() {
-            *derived_stream_bytes.entry(*stream_id).or_default() += row.object.object_size;
-        }
-        for (stream_id, row) in state.streams.iter() {
-            assert_eq!(
-                row.stored_bytes,
-                derived_stream_bytes.get(stream_id).copied().unwrap_or(0),
-                "stored_bytes of stream {stream_id}"
-            );
-        }
-
-        let derived_stored_bytes: u64 = state
-            .stream_set_objects
-            .values()
-            .map(|row| row.object.object_size)
-            .chain(
-                state
-                    .stream_objects
-                    .values()
-                    .map(|row| row.object.object_size),
-            )
-            .sum();
-        assert_eq!(state.stored_bytes, derived_stored_bytes, "stored_bytes");
-
-        for (stream_id, _) in state.pending_transfers.iter() {
-            assert!(
-                state.streams.contains_key(stream_id),
-                "pending transfer references a missing stream"
-            );
-        }
-    }
-
-    mod properties {
-        use super::*;
-        use proptest::prelude::*;
-
-        fn arb_command() -> impl Strategy<Value = MetadataCommand> {
-            let node = prop_oneof![Just((NODE_1, EPOCH_1)), Just((NODE_2, EPOCH_2))];
-            let stream_id = 0u64..8;
-            let epoch = 0i64..4;
-            prop_oneof![
-                node.clone()
-                    .prop_map(|(n, e)| MetadataCommand::CreateStream {
-                        proposer: Proposer::new(n, e)
-                    }),
-                stream_id
-                    .clone()
-                    .prop_map(|s| MetadataCommand::PlaceStream {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-                        stream_id: s,
-                        node_id: None
-                    }),
-                (node.clone(), 0i64..2).prop_map(|((n, e), bump)| {
-                    MetadataCommand::RegisterNode {
-                        node_id: n,
-                        node_epoch: e + bump,
-                        http_address: String::new(),
-                        slots: 1,
-                        protocol_addresses: Default::default(),
-                        wal: String::new(),
-                    }
-                }),
-                node.clone().prop_map(|(n, e)| MetadataCommand::Heartbeat {
-                    proposer: Proposer::new(n, e),
-                }),
-                (node.clone(), node.clone(), 0u64..4).prop_map(|((p, pe), (n, e), h)| {
-                    MetadataCommand::FenceNode {
-                        proposer: Proposer::new(p, pe),
-                        node_id: n,
-                        node_epoch: e,
-                        heartbeats: h,
-                    }
-                }),
-                (node.clone(), stream_id.clone(), epoch.clone()).prop_map(|((n, ne), s, e)| {
-                    MetadataCommand::OpenStream {
-                        proposer: Proposer::new(n, ne),
-
-                        stream_id: s,
-                        epoch: e,
-                    }
-                }),
-                (node.clone(), stream_id.clone(), epoch.clone()).prop_map(|((n, ne), s, e)| {
-                    MetadataCommand::CloseStream {
-                        proposer: Proposer::new(n, ne),
-
-                        stream_id: s,
-                        epoch: e,
-                    }
-                }),
-                (node.clone(), stream_id.clone(), epoch.clone()).prop_map(|((n, ne), s, e)| {
-                    MetadataCommand::DeleteStream {
-                        proposer: Proposer::new(n, ne),
-
-                        stream_id: s,
-                        epoch: e,
-                    }
-                }),
-                (stream_id.clone(), 1i32..3, 1i32..3).prop_map(|(s, from, to)| {
-                    MetadataCommand::TransferStream {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-                        stream_id: s,
-                        from_node: from,
-                        to_node: to,
-                    }
-                }),
-                (stream_id.clone(), epoch.clone()).prop_map(|(s, e)| {
-                    MetadataCommand::CompleteTransfer {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-                        stream_id: s,
-                        epoch: e,
-                    }
-                }),
-                (node.clone(), 1u32..4).prop_map(|((n, ne), c)| MetadataCommand::CreateStreams {
-                    proposer: Proposer::new(n, ne),
-
-                    count: c,
-                }),
-                (node.clone(), 1u32..4).prop_map(|((n, ne), c)| {
-                    MetadataCommand::AllocateProducerIds {
-                        proposer: Proposer::new(n, ne),
-
-                        count: c,
-                    }
-                }),
-                (node.clone(), 1u32..3, 0i64..100).prop_map(|((n, ne), c, now)| {
-                    MetadataCommand::PrepareObject {
-                        proposer: Proposer::new(n, ne),
-
-                        count: c,
-                        ttl_ms: 50,
-                        now_ms: now,
-                    }
-                }),
-                (
-                    node.clone(),
-                    stream_id.clone(),
-                    epoch.clone(),
-                    (0u64..8, 0u64..16, 1u64..8),
-                    (
-                        1u64..100,
-                        proptest::collection::vec(0u64..16, 0..2),
-                        any::<bool>()
-                    )
-                )
-                    .prop_map(
-                        |((n, ne), s, e, (obj, start, len), (size, compacted, with_object))| {
-                            let end = start + len;
-                            MetadataCommand::CommitStreamSetObject {
-                                proposer: Proposer::new(n, ne),
-
-                                request: CommitStreamSetObjectRequest {
-                                    object_id: obj,
-                                    object_size: size + 7,
-                                    attributes: 0,
-                                    stream_ranges: vec![ObjectStreamRange {
-                                        stream_id: s,
-                                        epoch: e.max(0) as u64,
-                                        start_offset: start,
-                                        end_offset: end,
-                                        size,
-                                    }],
-                                    stream_objects: with_object
-                                        .then(|| StreamObject {
-                                            object_id: obj + 8,
-                                            object_size: size * 3,
-                                            stream_id: s,
-                                            start_offset: end,
-                                            end_offset: end + 4,
-                                            attributes: 0,
-                                        })
-                                        .into_iter()
-                                        .collect(),
-                                    compacted_object_ids: compacted,
-                                },
-                                now_ms: 1,
-                            }
-                        }
-                    ),
-                (
-                    node.clone(),
-                    stream_id.clone(),
-                    epoch.clone(),
-                    (0u64..24, 0u64..16, 0u64..8),
-                    (1u64..50, proptest::collection::vec(0u64..24, 0..3))
-                )
-                    .prop_map(
-                        |((n, ne), s, e, (obj, start, len), (size, sources))| {
-                            MetadataCommand::CompactStreamObject {
-                                proposer: Proposer::new(n, ne),
-
-                                request: CompactStreamObjectRequest {
-                                    object_id: obj,
-                                    object_size: size,
-                                    stream_id: s,
-                                    stream_epoch: e.max(0) as u64,
-                                    start_offset: start,
-                                    end_offset: start + len,
-                                    source_object_ids: sources,
-                                    operations: vec![],
-                                    attributes: 0,
-                                },
-                                now_ms: 1,
-                            }
-                        }
-                    ),
-                (node.clone(), stream_id, epoch, 0u64..24).prop_map(|((n, ne), s, e, offset)| {
-                    MetadataCommand::TrimStream {
-                        proposer: Proposer::new(n, ne),
-                        stream_id: s,
-                        epoch: e,
-                        new_start_offset: offset,
-                    }
-                }),
-                (0i64..200).prop_map(|now| MetadataCommand::ExpirePreparedObjects {
-                    proposer: Proposer::new(NODE_1, EPOCH_1),
-                    now_ms: now
-                }),
-                proptest::collection::vec(0u64..8, 0..3).prop_map(|ids| {
-                    MetadataCommand::CleanDestroyedObjects {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-                        object_ids: ids,
-                    }
-                }),
-                ("[a-c]{1,2}", proptest::collection::vec(any::<u8>(), 0..4)).prop_map(|(k, v)| {
-                    MetadataCommand::PutKv {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-                        key: k,
-                        value: Bytes::from(v),
-                    }
-                }),
-                "[a-c]{1,2}".prop_map(|k| MetadataCommand::DeleteKv {
-                    proposer: Proposer::new(NODE_1, EPOCH_1),
-                    key: k
-                }),
-                ("[a-c]{1,2}", proptest::collection::vec(any::<u8>(), 0..4)).prop_map(|(k, v)| {
-                    MetadataCommand::DeleteKvIfMatches {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-                        key: k,
-                        expected: Bytes::from(v),
-                    }
-                }),
-                (
-                    "[a-c]{1,2}",
-                    proptest::collection::vec(any::<u8>(), 0..4),
-                    proptest::collection::vec(any::<u8>(), 0..4)
-                )
-                    .prop_map(|(k, e, v)| MetadataCommand::PutKvIfMatches {
-                        proposer: Proposer::new(NODE_1, EPOCH_1),
-                        key: k,
-                        expected: Bytes::from(e),
-                        value: Bytes::from(v),
-                    }),
-            ]
-        }
-
-        proptest! {
-            /// After any command sequence: indexes are derivable from primaries,
-            /// and a failed apply leaves the state bit-identical.
-            #[test]
-            fn indexes_consistent_and_apply_atomic(
-                commands in proptest::collection::vec(arb_command(), 0..60)
-            ) {
-                let mut state = setup();
-                for command in &commands {
-                    let before = state.clone();
-                    match apply(&mut state, command) {
-                        Ok(_) => {}
-                        Err(_) => prop_assert_eq!(&state, &before, "failed apply mutated state"),
-                    }
-                    assert_indexes_consistent(&state);
-                }
-                // Determinism: replay produces the identical state.
-                let mut replay = setup();
-                for command in &commands {
-                    let _ = apply(&mut replay, command);
-                }
-                prop_assert_eq!(&state, &replay);
-                // Snapshot round trip is exact identity on any reachable state.
-                let restored = crate::snapshot::decode(&crate::snapshot::encode(&state))
-                    .expect("snapshot of reachable state must decode");
-                prop_assert_eq!(state, restored);
-            }
-        }
+        assert_eq!(removed, MetadataResult::Row(Some(Box::new(group("g", 1)))));
+        assert_eq!(missing, MetadataResult::Row(None));
+        assert!(state.group_by_stream(1).is_none());
     }
 
     #[test]
-    fn slot_weighted_placement_distributes_by_capacity() {
-        let mut state = MetadataState::new();
-        register_with_slots(&mut state, 1, EPOCH_1, 4);
-        register_with_slots(&mut state, 2, EPOCH_2, 1);
-        let mut owners = Vec::new();
-        for _ in 0..5 {
-            let stream_id = create(&mut state, NODE_1, EPOCH_1);
-            owners.push(place(&mut state, stream_id));
-        }
-        assert_eq!(owners.iter().filter(|&&n| n == 1).count(), 4);
-        assert_eq!(owners.iter().filter(|&&n| n == 2).count(), 1);
-    }
-
-    #[test]
-    fn placement_tie_breaks_on_lowest_node_id() {
-        let mut state = MetadataState::new();
-        register_with_slots(&mut state, 2, EPOCH_2, 1);
-        register_with_slots(&mut state, 1, EPOCH_1, 1);
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        assert_eq!(place(&mut state, stream_id), 1);
-    }
-
-    #[test]
-    fn placement_is_idempotent_for_already_placed_stream() {
+    fn catalog_writes_with_an_expected_row_skip_a_changed_one() {
         let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        assert_eq!(place(&mut state, stream_id), NODE_1);
-        let after_first = state.clone();
-        assert_eq!(place(&mut state, stream_id), NODE_1);
-        assert_eq!(state, after_first);
+        put(&mut state, group("g", 1), Expected::Any);
+
+        let stale_delete = delete(
+            &mut state,
+            CatalogKey::Group("g".into()),
+            Some(group("g", 9)),
+        );
+        let stale_put = apply(
+            &mut state,
+            &MetadataCommand::PutCatalog {
+                proposer: Proposer::new(NODE_1, EPOCH_1),
+                row: group("g", 3),
+                expected: Expected::Row(Box::new(group("g", 9))),
+            },
+        );
+        let swapped = put(
+            &mut state,
+            group("g", 3),
+            Expected::Row(Box::new(group("g", 1))),
+        );
+
+        assert!(stale_delete.unwrap_err().is_redundant());
+        assert!(stale_put.unwrap_err().is_redundant());
+        assert_eq!(swapped, MetadataResult::Row(Some(Box::new(group("g", 3)))));
+        assert_eq!(state.group("g").map(|row| row.stream_id), Some(3));
+        assert!(state.group_by_stream(1).is_none());
     }
 
     fn heartbeat(
         state: &mut MetadataState,
         node_id: i32,
-        node_epoch: i64,
+        node_epoch: u64,
     ) -> Result<MetadataResult, MetadataError> {
         apply(
             state,
@@ -2795,11 +1342,10 @@ mod tests {
         )
     }
 
-    /// A live node fences `node_id` as it currently stands.
     fn fence(
         state: &mut MetadataState,
         node_id: i32,
-        node_epoch: i64,
+        node_epoch: u64,
     ) -> Result<MetadataResult, MetadataError> {
         let heartbeats = state.nodes.get(&node_id).map_or(0, |node| node.heartbeats);
         let proposer = live(state);
@@ -2812,6 +1358,195 @@ mod tests {
                 heartbeats,
             },
         )
+    }
+
+    const NODE_3: i32 = 3;
+
+    fn register_joining(state: &mut MetadataState, node_id: i32, node_epoch: u64) {
+        apply(
+            state,
+            &MetadataCommand::RegisterNode {
+                wal: String::new(),
+                node_id: Some(node_id),
+                node_epoch,
+                http_address: String::new(),
+                slots: 1,
+                protocol_addresses: Default::default(),
+                joining: true,
+            },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn a_node_moves_through_its_membership_by_the_table() {
+        use Membership::{Active, Fenced, Joining};
+        use NodeEvent::{Fence, Join, Remove};
+
+        let register = |joining| NodeEvent::Register { joining };
+        let table = [
+            (None, register(true), Ok(Some(Joining))),
+            (None, register(false), Ok(Some(Active))),
+            (None, Join, Err(())),
+            (None, Fence, Err(())),
+            (None, Remove, Err(())),
+            (Some(Joining), register(false), Ok(Some(Active))),
+            (Some(Joining), Join, Ok(Some(Active))),
+            (Some(Joining), Fence, Ok(Some(Fenced))),
+            (Some(Joining), Remove, Err(())),
+            (Some(Active), register(true), Ok(Some(Joining))),
+            (Some(Active), Join, Ok(Some(Active))),
+            (Some(Active), Fence, Ok(Some(Fenced))),
+            (Some(Active), Remove, Err(())),
+            (Some(Fenced), register(true), Ok(Some(Joining))),
+            (Some(Fenced), Join, Err(())),
+            (Some(Fenced), Fence, Err(())),
+            (Some(Fenced), Remove, Ok(None)),
+        ];
+        for (membership, event, next) in table {
+            assert_eq!(
+                next_membership(membership, event),
+                next,
+                "{membership:?} on {event:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_joining_node_is_given_no_shard_until_it_joins() {
+        let mut state = setup();
+        register_joining(&mut state, NODE_3, EPOCH_3);
+
+        let taken = assign(&mut state, NODE_3, EPOCH_3, Some(NODE_3), 0);
+        assert!(matches!(taken, Err(MetadataError::Unexpected { .. })));
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        let transferred = assign(&mut state, NODE_1, EPOCH_1, Some(NODE_3), 1);
+        assert!(matches!(transferred, Err(MetadataError::Unexpected { .. })));
+
+        let join = MetadataCommand::JoinNode {
+            proposer: Proposer::new(NODE_3, EPOCH_3),
+        };
+        apply(&mut state, &join).unwrap();
+
+        assert_eq!(state.nodes[&NODE_3].membership, Membership::Active);
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_3), 1).unwrap();
+        assert_eq!(state.shards()[&SHARD].node_id, Some(NODE_3));
+    }
+
+    #[test]
+    fn a_node_that_registers_again_as_joining_keeps_the_shards_that_name_it() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+
+        register_joining(&mut state, NODE_1, EPOCH_3);
+
+        assert_eq!(state.nodes[&NODE_1].membership, Membership::Joining);
+        let kept = assign(&mut state, NODE_1, EPOCH_3, Some(NODE_1), 1).unwrap();
+        assert_eq!(kept, MetadataResult::Epoch(2));
+        assert_eq!(state.shards()[&SHARD].node_id, Some(NODE_1));
+    }
+
+    #[test]
+    fn a_registration_gets_an_epoch_no_node_had_before() {
+        let mut state = MetadataState::new();
+        let mut epoch_of = |node_id| {
+            register(&mut state, node_id, 5);
+            state.nodes[&node_id].epoch
+        };
+
+        assert_eq!(epoch_of(NODE_1), 5);
+        assert_eq!(epoch_of(NODE_2), 6);
+        assert_eq!(epoch_of(NODE_1), 7);
+    }
+
+    fn register_without_an_id(state: &mut MetadataState) -> Result<i32, MetadataError> {
+        let registered = apply(
+            state,
+            &MetadataCommand::RegisterNode {
+                wal: String::new(),
+                node_id: None,
+                node_epoch: 1,
+                http_address: String::new(),
+                slots: 1,
+                protocol_addresses: Default::default(),
+                joining: false,
+            },
+        )?;
+        match registered {
+            MetadataResult::Node { node_id, .. } => Ok(node_id),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_node_without_an_id_is_given_one_no_node_had_before() {
+        let mut state = setup();
+
+        let first = register_without_an_id(&mut state).unwrap();
+        let second = register_without_an_id(&mut state).unwrap();
+        assert_eq!(
+            (first, second),
+            (FIRST_ASSIGNED_NODE_ID, FIRST_ASSIGNED_NODE_ID + 1)
+        );
+
+        let epoch = state.nodes[&first].epoch;
+        fence(&mut state, first, epoch).unwrap();
+        let remove = MetadataCommand::RemoveNode {
+            proposer: Proposer::new(NODE_1, EPOCH_1),
+            node_id: first,
+            node_epoch: epoch,
+        };
+        apply(&mut state, &remove).unwrap();
+
+        let third = register_without_an_id(&mut state).unwrap();
+        assert_eq!(third, FIRST_ASSIGNED_NODE_ID + 2);
+    }
+
+    #[test]
+    fn a_node_cannot_bring_an_id_from_the_range_the_cluster_assigns() {
+        let mut state = setup();
+        let brought = apply(
+            &mut state,
+            &MetadataCommand::RegisterNode {
+                wal: String::new(),
+                node_id: Some(FIRST_ASSIGNED_NODE_ID),
+                node_epoch: 1,
+                http_address: String::new(),
+                slots: 1,
+                protocol_addresses: Default::default(),
+                joining: false,
+            },
+        );
+
+        assert!(matches!(brought, Err(MetadataError::Unexpected { .. })));
+        assert!(!state.nodes.contains_key(&FIRST_ASSIGNED_NODE_ID));
+    }
+
+    #[test]
+    fn a_fenced_node_is_removed_and_comes_back_at_a_later_epoch() {
+        let mut state = setup();
+        let remove = |state: &mut MetadataState, node_epoch| {
+            apply(
+                state,
+                &MetadataCommand::RemoveNode {
+                    proposer: Proposer::new(NODE_1, EPOCH_1),
+                    node_id: NODE_2,
+                    node_epoch,
+                },
+            )
+        };
+
+        let live = remove(&mut state, EPOCH_2);
+        assert!(matches!(live, Err(MetadataError::Redundant { .. })));
+        fence(&mut state, NODE_2, EPOCH_2).unwrap();
+        let earlier = remove(&mut state, EPOCH_1);
+        assert!(matches!(earlier, Err(MetadataError::Redundant { .. })));
+
+        remove(&mut state, EPOCH_2).unwrap();
+        assert!(!state.nodes.contains_key(&NODE_2));
+
+        register(&mut state, NODE_2, 1);
+        assert_eq!(state.nodes[&NODE_2].epoch, EPOCH_2 + 1);
     }
 
     #[test]
@@ -2835,7 +1570,7 @@ mod tests {
         assert!(
             apply(
                 &mut state,
-                &MetadataCommand::CreateStream {
+                &MetadataCommand::Heartbeat {
                     proposer: Proposer::new(NODE_2, EPOCH_2),
                 },
             )
@@ -2846,16 +1581,21 @@ mod tests {
             &mut state,
             &MetadataCommand::RegisterNode {
                 wal: String::new(),
-                node_id: NODE_2,
+                node_id: Some(NODE_2),
                 node_epoch: EPOCH_2,
                 http_address: String::new(),
                 slots: 1,
                 protocol_addresses: Default::default(),
+                joining: false,
             },
         )
         .unwrap();
-        assert_eq!(reregistered, MetadataResult::Id((EPOCH_2 + 1) as u64));
-        assert!(!state.nodes[&NODE_2].fenced);
+        let registered = MetadataResult::Node {
+            node_id: NODE_2,
+            epoch: EPOCH_2 + 1,
+        };
+        assert_eq!(reregistered, registered);
+        assert!(!state.nodes[&NODE_2].fenced());
         heartbeat(&mut state, NODE_2, EPOCH_2 + 1).unwrap();
 
         assert!(matches!(
@@ -2867,16 +1607,17 @@ mod tests {
     #[test]
     fn registration_keeps_the_wal_unless_replaced() {
         let mut state = MetadataState::new();
-        let register_wal = |state: &mut MetadataState, epoch: i64, wal: &str| {
+        let register_wal = |state: &mut MetadataState, epoch: u64, wal: &str| {
             apply(
                 state,
                 &MetadataCommand::RegisterNode {
                     wal: wal.to_owned(),
-                    node_id: NODE_1,
+                    node_id: Some(NODE_1),
                     node_epoch: epoch,
                     http_address: String::new(),
                     slots: 1,
                     protocol_addresses: Default::default(),
+                    joining: false,
                 },
             )
             .unwrap();
@@ -2891,117 +1632,6 @@ mod tests {
     }
 
     #[test]
-    fn streams_of_fenced_nodes_are_placed_on_live_nodes() {
-        let mut state = setup();
-        let placed = create(&mut state, NODE_1, EPOCH_1);
-        let opened = create(&mut state, NODE_1, EPOCH_1);
-        assert_eq!(place(&mut state, placed), NODE_1);
-        open(&mut state, NODE_1, EPOCH_1, opened, 0).unwrap();
-        close(&mut state, NODE_1, EPOCH_1, opened, 0).unwrap();
-
-        fence(&mut state, NODE_1, EPOCH_1).unwrap();
-
-        assert_eq!(place(&mut state, placed), NODE_2);
-        assert_eq!(place(&mut state, opened), NODE_2);
-        assert!(!state.placed_by_node.contains_key(&(NODE_1, placed)));
-        assert!(state.placed_by_node.contains_key(&(NODE_2, placed)));
-        assert!(state.placed_by_node.contains_key(&(NODE_2, opened)));
-
-        let fresh = create(&mut state, NODE_2, EPOCH_2);
-        assert_eq!(place(&mut state, fresh), NODE_2);
-    }
-
-    #[test]
-    fn placement_honours_a_requested_live_node() {
-        let mut state = setup();
-        let place_on = |state: &mut MetadataState, stream_id, node_id| {
-            apply(
-                state,
-                &MetadataCommand::PlaceStream {
-                    proposer: Proposer::new(NODE_1, EPOCH_1),
-                    stream_id,
-                    node_id: Some(node_id),
-                },
-            )
-        };
-
-        let requested = create(&mut state, NODE_1, EPOCH_1);
-        assert_eq!(
-            place_on(&mut state, requested, NODE_2).unwrap(),
-            MetadataResult::Id(NODE_2 as u64)
-        );
-        assert_eq!(
-            place_on(&mut state, requested, NODE_1).unwrap(),
-            MetadataResult::Id(NODE_2 as u64),
-            "a stream on a live node keeps it"
-        );
-
-        fence(&mut state, NODE_2, EPOCH_2).unwrap();
-        let refused = create(&mut state, NODE_1, EPOCH_1);
-        for node_id in [NODE_2, 99] {
-            let err = place_on(&mut state, refused, node_id).unwrap_err();
-            assert!(matches!(err, MetadataError::NoLiveNode { .. }), "{err}");
-        }
-    }
-
-    #[test]
-    fn opened_streams_keep_their_node_when_placed() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
-
-        fence(&mut state, NODE_1, EPOCH_1).unwrap();
-
-        assert_eq!(place(&mut state, stream_id), NODE_1);
-        assert_eq!(state.streams[&stream_id].state, StreamState::Opened);
-    }
-
-    #[test]
-    fn closed_streams_stay_on_their_live_node() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_2, EPOCH_2, stream_id, 0).unwrap();
-        close(&mut state, NODE_2, EPOCH_2, stream_id, 0).unwrap();
-
-        assert_eq!(place(&mut state, stream_id), NODE_2);
-        assert!(state.placed_by_node.contains_key(&(NODE_2, stream_id)));
-    }
-
-    #[test]
-    fn completing_a_transfer_moves_the_placement() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
-        apply(
-            &mut state,
-            &MetadataCommand::TransferStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                stream_id,
-                from_node: NODE_1,
-                to_node: NODE_2,
-            },
-        )
-        .unwrap();
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
-        assert_eq!(place(&mut state, stream_id), NODE_1);
-
-        apply(
-            &mut state,
-            &MetadataCommand::CompleteTransfer {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                stream_id,
-                epoch: 0,
-            },
-        )
-        .unwrap();
-
-        assert_eq!(
-            state.placed_by_node.keys().copied().collect::<Vec<_>>(),
-            vec![(NODE_2, stream_id)]
-        );
-    }
-
-    #[test]
     fn registration_does_not_count_as_a_heartbeat() {
         let mut state = setup();
         heartbeat(&mut state, NODE_2, EPOCH_2).unwrap();
@@ -3013,345 +1643,95 @@ mod tests {
     }
 
     #[test]
-    fn node_loads_follow_their_streams_and_drive_placement() {
+    fn a_new_log_is_given_the_next_run_of_streams() {
         let mut state = setup();
-        let streams: Vec<u64> = (0..3)
-            .map(|_| create(&mut state, NODE_1, EPOCH_1))
-            .collect();
+        let next = state.counters.next_log;
 
-        let placed: Vec<i32> = streams.iter().map(|id| place(&mut state, *id)).collect();
-        assert_eq!(placed, [NODE_1, NODE_2, NODE_1]);
-        assert_eq!(
-            state.streams_by_node,
-            OrdMap::from(vec![(NODE_1, 2u64), (NODE_2, 1)])
-        );
+        let CatalogRow::Topic(orders) = create(&mut state, topic("/orders")).unwrap() else {
+            panic!("a topic was created");
+        };
+        let CatalogRow::Group(workers) = create(&mut state, group("workers", 0)).unwrap() else {
+            panic!("a group was created");
+        };
 
-        open(&mut state, NODE_1, EPOCH_1, streams[0], 0).unwrap();
-        close(&mut state, NODE_1, EPOCH_1, streams[0], 0).unwrap();
-        assert_eq!(
-            state.streams_by_node,
-            OrdMap::from(vec![(NODE_1, 2u64), (NODE_2, 1)])
-        );
-
-        apply(
-            &mut state,
-            &MetadataCommand::DeleteStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                stream_id: streams[0],
-                epoch: 0,
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            state.streams_by_node,
-            OrdMap::from(vec![(NODE_1, 1u64), (NODE_2, 1)])
-        );
-
-        let next = create(&mut state, NODE_1, EPOCH_1);
-        assert_eq!(place(&mut state, next), NODE_1);
-        assert_indexes_consistent(&state);
+        assert_eq!(Some(orders.first_stream), first_stream(next));
+        assert_eq!(Some(workers.stream_id), first_stream(next + 1));
+        assert_eq!(state.counters.next_log, next + 2);
+        assert_eq!(state.topic_by_stream(orders.first_stream), Some(&orders));
+        assert_eq!(state.group_by_stream(workers.stream_id), Some(&workers));
+        assert_eq!(orders.stream(2), Some(orders.first_stream + 2));
     }
 
     #[test]
-    fn place_open_close_delete_keeps_indexes_balanced() {
+    fn a_name_that_is_taken_keeps_its_log() {
         let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        place(&mut state, stream_id);
-        assert_eq!(state.placed_by_node.len(), 1);
-        assert_eq!(state.opening_by_node.len(), 0);
+        let first = create(&mut state, topic("/orders")).unwrap();
+        let next = state.counters.next_log;
 
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        assert_eq!(state.placed_by_node.len(), 0);
-        assert_eq!(state.opening_by_node.len(), 1);
+        let CatalogRow::Topic(mut other) = topic("/orders") else {
+            unreachable!();
+        };
+        other.id = TopicId([9; 16]);
+        other.partitions = 12;
+        let kept = create(&mut state, CatalogRow::Topic(other)).unwrap();
 
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        assert_eq!(state.placed_by_node.len(), 1);
-        assert_eq!(state.opening_by_node.len(), 0);
-
-        apply(
-            &mut state,
-            &MetadataCommand::DeleteStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                stream_id,
-                epoch: 1,
-            },
-        )
-        .unwrap();
-        assert_eq!(state.placed_by_node.len(), 0);
-        assert_eq!(state.opening_by_node.len(), 0);
+        assert_eq!(kept, first);
+        assert_eq!(state.counters.next_log, next);
     }
 
     #[test]
-    fn place_then_open_by_different_node_moves_indexes() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        place(&mut state, stream_id);
-        assert!(state.placed_by_node.contains_key(&(NODE_1, stream_id)));
-
-        open(&mut state, NODE_2, EPOCH_2, stream_id, 1).unwrap();
-        assert!(!state.placed_by_node.contains_key(&(NODE_1, stream_id)));
-        assert!(state.opening_by_node.contains_key(&(NODE_2, stream_id)));
-    }
-
-    #[test]
-    fn placing_nonexistent_stream_errors() {
-        let mut state = setup();
-        let err = apply(
-            &mut state,
-            &MetadataCommand::PlaceStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                stream_id: 999,
-                node_id: None,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), 1);
-    }
-
-    #[test]
-    fn placement_without_nodes_with_slots_errors() {
-        let mut state = MetadataState::new();
-        register_with_slots(&mut state, NODE_1, EPOCH_1, 0);
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        let err = apply(
-            &mut state,
-            &MetadataCommand::PlaceStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                stream_id,
-                node_id: None,
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(err, MetadataError::NoLiveNode { .. }), "{err}");
-    }
-
-    #[test]
-    fn snapshot_roundtrip_preserves_placed_by_node() {
-        let mut state = MetadataState::new();
-        register_with_slots(&mut state, 1, EPOCH_1, 4);
-        register_with_slots(&mut state, 2, EPOCH_2, 1);
-        for _ in 0..3 {
-            let stream_id = create(&mut state, NODE_1, EPOCH_1);
-            place(&mut state, stream_id);
-        }
-        let before = state.placed_by_node.clone();
-        let restored = crate::snapshot::decode(&crate::snapshot::encode(&state)).unwrap();
-        assert_eq!(restored.placed_by_node, before);
-        assert_eq!(restored, state);
-    }
-
-    fn transfer(
-        state: &mut MetadataState,
-        stream_id: u64,
-        from_node: i32,
-        to_node: i32,
-    ) -> Result<MetadataResult, MetadataError> {
-        apply(
-            state,
-            &MetadataCommand::TransferStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                stream_id,
-                from_node,
-                to_node,
-            },
-        )
-    }
-
-    fn complete(
-        state: &mut MetadataState,
-        stream_id: u64,
-        epoch: i64,
-    ) -> Result<MetadataResult, MetadataError> {
-        apply(
-            state,
-            &MetadataCommand::CompleteTransfer {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-                stream_id,
-                epoch,
-            },
-        )
-    }
-
-    #[test]
-    fn transfer_records_pending_and_is_idempotent() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-
-        transfer(&mut state, stream_id, NODE_1, NODE_2).unwrap();
-        let pending = state.pending_transfers.get(&stream_id).unwrap();
-        assert_eq!((pending.from_node, pending.to_node), (NODE_1, NODE_2));
-
-        let after_first = state.clone();
-        transfer(&mut state, stream_id, NODE_1, NODE_2).unwrap();
-        assert_eq!(state, after_first);
-
-        let err = transfer(&mut state, stream_id, NODE_2, NODE_1).unwrap_err();
-        assert_eq!(err.code(), 99);
-        assert_eq!(state, after_first);
-    }
-
-    #[test]
-    fn transfer_requires_opened_on_source_and_registered_target() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-
-        // Closed stream cannot transfer.
-        assert_eq!(
-            transfer(&mut state, stream_id, NODE_1, NODE_2)
-                .unwrap_err()
-                .code(),
-            99
-        );
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-
-        // Wrong source node.
-        assert_eq!(
-            transfer(&mut state, stream_id, NODE_2, NODE_1)
-                .unwrap_err()
-                .code(),
-            99
-        );
-        // Unregistered target.
-        assert_eq!(
-            transfer(&mut state, stream_id, NODE_1, 9)
-                .unwrap_err()
-                .code(),
-            5
-        );
-        // Self transfer.
-        assert_eq!(
-            transfer(&mut state, stream_id, NODE_1, NODE_1)
-                .unwrap_err()
-                .code(),
-            99
-        );
-        // Missing stream.
-        assert_eq!(
-            transfer(&mut state, 999, NODE_1, NODE_2)
-                .unwrap_err()
-                .code(),
-            1
-        );
-        assert!(state.pending_transfers.is_empty());
-    }
-
-    #[test]
-    fn complete_transfer_repoints_stream_and_clears_pending() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        transfer(&mut state, stream_id, NODE_1, NODE_2).unwrap();
-
-        // Not closed yet.
-        assert_eq!(complete(&mut state, stream_id, 1).unwrap_err().code(), 2);
-
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        // Wrong epoch.
-        assert_eq!(complete(&mut state, stream_id, 0).unwrap_err().code(), 4);
-
-        complete(&mut state, stream_id, 1).unwrap();
-        let row = state.streams.get(&stream_id).unwrap();
-        assert_eq!(row.node_id, NODE_2);
-        assert_eq!(row.state, StreamState::Closed);
-        assert!(state.pending_transfers.is_empty());
-        assert_eq!(
-            state.placed_by_node.keys().copied().collect::<Vec<_>>(),
-            vec![(NODE_2, stream_id)]
-        );
-
-        // Redundant completion.
-        assert!(
-            complete(&mut state, stream_id, 1)
-                .unwrap_err()
-                .is_redundant()
-        );
-
-        // The target opens with a bumped epoch.
-        open(&mut state, NODE_2, EPOCH_2, stream_id, 2).unwrap();
-        assert_eq!(state.streams.get(&stream_id).unwrap().node_id, NODE_2);
-        assert!(state.opening_by_node.contains_key(&(NODE_2, stream_id)));
-    }
-
-    #[test]
-    fn delete_stream_clears_pending_transfer() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        transfer(&mut state, stream_id, NODE_1, NODE_2).unwrap();
-        close(&mut state, NODE_1, EPOCH_1, stream_id, 1).unwrap();
-        apply(
-            &mut state,
-            &MetadataCommand::DeleteStream {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                stream_id,
-                epoch: 1,
-            },
-        )
-        .unwrap();
-        assert!(state.pending_transfers.is_empty());
-    }
-
-    #[test]
-    fn create_streams_assigns_consecutive_ids() {
-        let mut state = setup();
-        let single = create(&mut state, NODE_1, EPOCH_1);
-        let result = apply(
-            &mut state,
-            &MetadataCommand::CreateStreams {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
-
-                count: 3,
-            },
-        )
-        .unwrap();
-        assert_eq!(result, MetadataResult::Id(single + 1));
-        for id in single + 1..single + 4 {
-            let row = state.streams.get(&id).unwrap();
-            assert_eq!(row.epoch, -1);
-            assert_eq!(row.node_id, -1);
-            assert_eq!(row.state, StreamState::Closed);
-        }
-        assert_eq!(state.next_stream_id, single + 4);
-    }
-
-    #[test]
-    fn create_streams_validates_count_and_epoch() {
+    fn only_a_live_node_creates_a_topic_or_a_group() {
         let mut state = setup();
         let before = state.clone();
-        let err = apply(
-            &mut state,
-            &MetadataCommand::CreateStreams {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
 
-                count: 0,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), 99);
-        let err = apply(
-            &mut state,
-            &MetadataCommand::CreateStreams {
-                proposer: Proposer::new(NODE_1, EPOCH_1),
+        let token = CatalogRow::Token(TokenRow {
+            token_id: "t".into(),
+            verifier: Vec::new(),
+            scope: serde_json::Value::Null,
+            created_at_ms: 0,
+            issued_by: None,
+            expires_at_ms: None,
+        });
+        assert_eq!(create(&mut state, token).unwrap_err().code(), 99);
 
-                count: MAX_CREATE_STREAMS + 1,
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), 99);
-        let err = apply(
+        let stale = apply(
             &mut state,
-            &MetadataCommand::CreateStreams {
+            &MetadataCommand::CreateLog {
                 proposer: Proposer::new(NODE_1, EPOCH_1 + 1),
-
-                count: 1,
+                row: topic("/orders"),
             },
-        )
-        .unwrap_err();
-        assert_eq!(err.code(), 5);
+        );
+        assert_eq!(stale.unwrap_err().code(), 5);
         assert_eq!(state, before);
+    }
+
+    #[test]
+    fn a_topic_keeps_the_streams_it_was_given() {
+        let mut state = setup();
+        let CatalogRow::Topic(created) = create(&mut state, topic("/orders")).unwrap() else {
+            unreachable!();
+        };
+
+        let grown = Topic {
+            partitions: 5,
+            ..created.clone()
+        };
+        put(&mut state, CatalogRow::Topic(grown), Expected::Any);
+        let moved = Topic {
+            first_stream: created.first_stream + 1,
+            ..created.clone()
+        };
+        let refused = apply(
+            &mut state,
+            &MetadataCommand::PutCatalog {
+                proposer: Proposer::new(NODE_1, EPOCH_1),
+                row: CatalogRow::Topic(moved),
+                expected: Expected::Any,
+            },
+        );
+
+        assert_eq!(refused.unwrap_err().code(), 99);
+        assert_eq!(state.topic("orders").map(|topic| topic.partitions), Some(5));
     }
 
     #[test]
@@ -3368,10 +1748,10 @@ mod tests {
                 node_epoch: EPOCH_2,
                 heartbeats: state.nodes[&NODE_2].heartbeats,
             },
-            MetadataCommand::PutKv {
+            MetadataCommand::PutCatalog {
                 proposer: fenced,
-                key: "k".into(),
-                value: Bytes::from_static(b"v"),
+                row: group("g", 1),
+                expected: Expected::Any,
             },
             MetadataCommand::SetNodeSlots {
                 proposer: fenced,
@@ -3401,10 +1781,10 @@ mod tests {
             },
         );
         assert!(matches!(stale, Err(MetadataError::Redundant { .. })));
-        assert!(!state.nodes[&NODE_2].fenced);
+        assert!(!state.nodes[&NODE_2].fenced());
 
         fence(&mut state, NODE_2, EPOCH_2).unwrap();
-        assert!(state.nodes[&NODE_2].fenced);
+        assert!(state.nodes[&NODE_2].fenced());
     }
 
     #[test]
@@ -3424,44 +1804,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(state.nodes[&NODE_2].fenced);
-    }
-
-    #[test]
-    fn only_the_owner_closes_trims_or_deletes_until_it_is_fenced() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
-        let trim = |state: &mut MetadataState, node_id, node_epoch| {
-            apply(
-                state,
-                &MetadataCommand::TrimStream {
-                    proposer: Proposer::new(node_id, node_epoch),
-                    stream_id,
-                    epoch: 0,
-                    new_start_offset: 0,
-                },
-            )
-        };
-
-        let err = close(&mut state, NODE_2, EPOCH_2, stream_id, 0).unwrap_err();
-        assert!(matches!(err, MetadataError::StreamFenced { .. }), "{err}");
-        let err = trim(&mut state, NODE_2, EPOCH_2).unwrap_err();
-        assert!(matches!(err, MetadataError::StreamFenced { .. }), "{err}");
-        trim(&mut state, NODE_1, EPOCH_1).unwrap();
-
-        fence(&mut state, NODE_1, EPOCH_1).unwrap();
-        close(&mut state, NODE_2, EPOCH_2, stream_id, 0).unwrap();
-        apply(
-            &mut state,
-            &MetadataCommand::DeleteStream {
-                proposer: Proposer::new(NODE_2, EPOCH_2),
-                stream_id,
-                epoch: 0,
-            },
-        )
-        .unwrap();
-        assert!(!state.streams.contains_key(&stream_id));
+        assert!(state.nodes[&NODE_2].fenced());
     }
 
     #[test]
@@ -3490,18 +1833,548 @@ mod tests {
         assert!(unknown.is_err());
     }
 
-    #[test]
-    fn transfers_never_target_a_fenced_node() {
-        let mut state = setup();
-        let stream_id = create(&mut state, NODE_1, EPOCH_1);
-        open(&mut state, NODE_1, EPOCH_1, stream_id, 0).unwrap();
-        fence(&mut state, NODE_2, EPOCH_2).unwrap();
+    const SHARD: u64 = 5;
 
-        let err = transfer(&mut state, stream_id, NODE_1, NODE_2).unwrap_err();
-        assert!(
-            matches!(err, MetadataError::NodeEpochMismatch { .. }),
-            "{err}"
+    fn assign(
+        state: &mut MetadataState,
+        node_id: i32,
+        node_epoch: u64,
+        target: Option<i32>,
+        expected_epoch: u64,
+    ) -> Result<MetadataResult, MetadataError> {
+        apply(
+            state,
+            &MetadataCommand::AssignShards {
+                proposer: Proposer::new(node_id, node_epoch),
+                assignments: vec![ShardAssignment {
+                    shard_id: SHARD,
+                    node_id: target,
+                    expected_epoch,
+                }],
+            },
+        )
+        .and_then(|result| match result {
+            MetadataResult::Epochs(mut epochs) => epochs.remove(0).map(MetadataResult::Epoch),
+            other => panic!("unexpected {other:?}"),
+        })
+    }
+
+    fn object(object_id: u64, sequence: u64) -> Object {
+        Object {
+            object_id,
+            size: 100,
+            attributes: ObjectAttributes::default(),
+            first: sequence,
+            last: sequence,
+            oldest_ms: 0,
+            newest_ms: 0,
+            lowest_stream: 0,
+            highest_stream: 1 << 40,
+        }
+    }
+
+    fn commit(
+        state: &mut MetadataState,
+        node_id: i32,
+        node_epoch: u64,
+        epoch: u64,
+        change: Change,
+    ) -> Result<MetadataResult, MetadataError> {
+        apply(
+            state,
+            &MetadataCommand::CommitShards {
+                proposer: Proposer::new(node_id, node_epoch),
+                changes: vec![ShardChange {
+                    shard_id: SHARD,
+                    epoch,
+                    change,
+                }],
+                now_ms: 1_000,
+            },
+        )
+        .and_then(|result| match result {
+            MetadataResult::Shards(mut answers) => answers.remove(0).map(|()| MetadataResult::Unit),
+            other => panic!("unexpected {other:?}"),
+        })
+    }
+
+    #[test]
+    fn one_assignment_answers_for_each_shard() {
+        let mut state = setup();
+        let other = SHARD + 1;
+        let take = |node_id, node_epoch, shards: &[u64]| MetadataCommand::AssignShards {
+            proposer: Proposer::new(node_id, node_epoch),
+            assignments: shards
+                .iter()
+                .map(|shard_id| ShardAssignment {
+                    shard_id: *shard_id,
+                    node_id: Some(node_id),
+                    expected_epoch: 0,
+                })
+                .collect(),
+        };
+        apply(&mut state, &take(NODE_2, EPOCH_2, &[other])).unwrap();
+
+        let result = apply(&mut state, &take(NODE_1, EPOCH_1, &[SHARD, other])).unwrap();
+
+        let MetadataResult::Epochs(epochs) = result else {
+            panic!("unexpected {result:?}");
+        };
+        assert_eq!(epochs[0], Ok(1));
+        assert!(matches!(epochs[1], Err(MetadataError::ShardFenced { .. })));
+        assert_eq!(state.shards[&SHARD].node_id, Some(NODE_1));
+        assert_eq!(state.shards[&other].node_id, Some(NODE_2));
+    }
+
+    #[test]
+    fn one_commit_answers_for_each_shard_and_keeps_what_was_refused_out() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        state.put_prepared(7, i64::MAX);
+        state.put_prepared(8, i64::MAX);
+        let other = SHARD + 1;
+        let adding = |shard_id, epoch, object_id| ShardChange {
+            shard_id,
+            epoch,
+            change: Change {
+                added: vec![object(object_id, 0)],
+                ..Change::default()
+            },
+        };
+
+        let result = apply(
+            &mut state,
+            &MetadataCommand::CommitShards {
+                proposer: Proposer::new(NODE_1, EPOCH_1),
+                changes: vec![adding(SHARD, 1, 7), adding(other, 1, 8)],
+                now_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+        let MetadataResult::Shards(answers) = result else {
+            panic!("unexpected {result:?}");
+        };
+        assert_eq!(answers[0], Ok(()));
+        assert!(matches!(answers[1], Err(MetadataError::ShardFenced { .. })));
+        assert_eq!(state.objects_of(SHARD).count(), 1);
+        assert_eq!(state.objects_of(other).count(), 0);
+    }
+
+    #[test]
+    fn the_shard_count_is_set_once() {
+        let mut state = setup();
+        let set = |state: &mut MetadataState, count| {
+            apply(
+                state,
+                &MetadataCommand::SetShards {
+                    proposer: Proposer::new(NODE_1, EPOCH_1),
+                    count,
+                },
+            )
+        };
+
+        assert!(set(&mut state, 0).is_err());
+        assert_eq!(set(&mut state, 64).unwrap(), MetadataResult::Count(64));
+        assert_eq!(set(&mut state, 256).unwrap(), MetadataResult::Count(64));
+        assert_eq!(state.counters().shards, 64);
+    }
+
+    #[test]
+    fn a_node_takes_a_free_shard_and_each_change_raises_its_epoch() {
+        let mut state = setup();
+        let taken = assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        assert_eq!(taken, MetadataResult::Epoch(1));
+
+        let stale = assign(&mut state, NODE_2, EPOCH_2, Some(NODE_2), 0);
+        assert!(matches!(
+            stale,
+            Err(MetadataError::ShardFenced { epoch: 1, .. })
+        ));
+
+        let released = assign(&mut state, NODE_1, EPOCH_1, None, 1).unwrap();
+        assert_eq!(released, MetadataResult::Epoch(2));
+        let retaken = assign(&mut state, NODE_2, EPOCH_2, Some(NODE_2), 2).unwrap();
+        assert_eq!(retaken, MetadataResult::Epoch(3));
+        assert_eq!(state.shards()[&SHARD].node_id, Some(NODE_2));
+    }
+
+    #[test]
+    fn a_shard_held_by_a_live_node_is_left_to_it() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+
+        let taken = assign(&mut state, NODE_2, EPOCH_2, Some(NODE_2), 1);
+        assert!(matches!(taken, Err(MetadataError::ShardFenced { .. })));
+        let freed = assign(&mut state, NODE_2, EPOCH_2, None, 1);
+        assert!(matches!(freed, Err(MetadataError::ShardFenced { .. })));
+        assert_eq!(state.shards()[&SHARD].epoch, 1);
+    }
+
+    #[test]
+    fn a_holder_keeps_its_shard_or_hands_it_to_a_live_node() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+
+        let kept = assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 1).unwrap();
+        assert_eq!(kept, MetadataResult::Epoch(2));
+        let unknown = assign(&mut state, NODE_1, EPOCH_1, Some(99), 2);
+        assert!(matches!(unknown, Err(MetadataError::Unexpected { .. })));
+
+        let given = assign(&mut state, NODE_1, EPOCH_1, Some(NODE_2), 2).unwrap();
+        assert_eq!(given, MetadataResult::Epoch(3));
+        assert_eq!(state.shards()[&SHARD].node_id, Some(NODE_2));
+
+        fence(&mut state, NODE_1, EPOCH_1).unwrap();
+        let back = assign(&mut state, NODE_2, EPOCH_2, Some(NODE_1), 3);
+        assert!(matches!(back, Err(MetadataError::Unexpected { .. })));
+    }
+
+    #[test]
+    fn a_free_shard_is_only_taken_by_a_node_for_itself() {
+        let mut state = setup();
+
+        let given = assign(&mut state, NODE_1, EPOCH_1, Some(NODE_2), 0);
+        assert!(matches!(given, Err(MetadataError::Unexpected { .. })));
+        let freed = assign(&mut state, NODE_1, EPOCH_1, None, 0);
+        assert!(matches!(freed, Err(MetadataError::Unexpected { .. })));
+        assert!(state.shards().is_empty());
+    }
+
+    #[test]
+    fn a_fenced_nodes_shard_stays_its_own_until_it_is_freed() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        fence(&mut state, NODE_1, EPOCH_1).unwrap();
+
+        let taken = assign(&mut state, NODE_2, EPOCH_2, Some(NODE_2), 1);
+        assert!(matches!(taken, Err(MetadataError::Unexpected { .. })));
+
+        let raised = assign(&mut state, NODE_2, EPOCH_2, Some(NODE_1), 1).unwrap();
+        assert_eq!(raised, MetadataResult::Epoch(2));
+        assert_eq!(state.shards()[&SHARD].node_id, Some(NODE_1));
+
+        let freed = assign(&mut state, NODE_2, EPOCH_2, None, 2).unwrap();
+        assert_eq!(freed, MetadataResult::Epoch(3));
+        assert_eq!(state.shards()[&SHARD].node_id, None);
+        assign(&mut state, NODE_2, EPOCH_2, Some(NODE_2), 3).unwrap();
+    }
+
+    #[test]
+    fn a_node_back_from_a_fence_takes_its_shards_again() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        fence(&mut state, NODE_1, EPOCH_1).unwrap();
+        assign(&mut state, NODE_2, EPOCH_2, Some(NODE_1), 1).unwrap();
+
+        register(&mut state, NODE_1, EPOCH_3);
+        let raised = assign(&mut state, NODE_2, EPOCH_2, Some(NODE_1), 2);
+        assert!(matches!(raised, Err(MetadataError::ShardFenced { .. })));
+        let back = assign(&mut state, NODE_1, EPOCH_3, Some(NODE_1), 2).unwrap();
+        assert_eq!(back, MetadataResult::Epoch(3));
+    }
+
+    #[test]
+    fn leased_ids_are_consecutive_and_wait_until_used() {
+        let mut state = setup();
+        let prepare = |state: &mut MetadataState, count| {
+            apply(
+                state,
+                &MetadataCommand::PrepareObjects {
+                    proposer: Proposer::new(NODE_1, EPOCH_1),
+                    count,
+                    ttl_ms: 500,
+                    now_ms: 1_000,
+                },
+            )
+        };
+        assert_eq!(prepare(&mut state, 3).unwrap(), MetadataResult::Id(0));
+        assert_eq!(prepare(&mut state, 2).unwrap(), MetadataResult::Id(3));
+        assert!(prepare(&mut state, 0).is_err());
+        assert_eq!(state.prepared.len(), 5);
+        assert_eq!(state.prepared.get(&4), Some(&1_500));
+    }
+
+    #[test]
+    fn an_object_whose_id_was_swept_is_not_added() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        let proposer = Proposer::new(NODE_1, EPOCH_1);
+        let prepare = MetadataCommand::PrepareObjects {
+            proposer,
+            count: 1,
+            ttl_ms: 1_000,
+            now_ms: 0,
+        };
+        let MetadataResult::Id(object_id) = apply(&mut state, &prepare).unwrap() else {
+            panic!("expected an id");
+        };
+        let added = || Change {
+            added: vec![object(object_id, 0)],
+            ..Change::default()
+        };
+
+        assert_eq!(state.removed(1_000, 10), vec![object_id]);
+        let sweep = MetadataCommand::DeleteObjects {
+            proposer,
+            object_ids: vec![object_id],
+        };
+        apply(&mut state, &sweep).unwrap();
+        let late = commit(&mut state, NODE_1, EPOCH_1, 1, added());
+
+        assert!(matches!(late, Err(MetadataError::Unexpected { .. })));
+        assert_eq!(state.objects_of(SHARD).count(), 0);
+    }
+
+    #[test]
+    fn an_object_whose_id_is_past_its_deadline_is_not_added() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        state.put_prepared(7, 1_000);
+        state.put_prepared(8, 1_001);
+        let added = |object_id| Change {
+            added: vec![object(object_id, 0)],
+            ..Change::default()
+        };
+
+        let late = commit(&mut state, NODE_1, EPOCH_1, 1, added(7));
+        let in_time = commit(&mut state, NODE_1, EPOCH_1, 1, added(8));
+
+        assert!(matches!(late, Err(MetadataError::Unexpected { .. })));
+        in_time.unwrap();
+        assert_eq!(state.objects_of(SHARD).count(), 1);
+    }
+
+    #[test]
+    fn a_shard_changes_only_at_its_current_epoch() {
+        let mut state = setup();
+        state.put_prepared(7, i64::MAX);
+        state.put_prepared(8, i64::MAX);
+        let added = || Change {
+            added: vec![object(7, 0)],
+            ..Change::default()
+        };
+        let untaken = commit(&mut state, NODE_1, EPOCH_1, 0, added());
+        assert!(matches!(untaken, Err(MetadataError::ShardFenced { .. })));
+
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        let stale = commit(&mut state, NODE_1, EPOCH_1, 0, added());
+        assert!(matches!(stale, Err(MetadataError::ShardFenced { .. })));
+        assert_eq!(state.objects_of(SHARD).count(), 0);
+
+        let other = commit(&mut state, NODE_2, EPOCH_2, 1, added());
+        assert!(matches!(other, Err(MetadataError::ShardFenced { .. })));
+        commit(&mut state, NODE_1, EPOCH_1, 1, added()).unwrap();
+        assert_eq!(state.objects_of(SHARD).count(), 1);
+
+        let replayed = || Change {
+            added: vec![object(8, 1)],
+            ..Change::default()
+        };
+        fence(&mut state, NODE_1, EPOCH_1).unwrap();
+        assign(&mut state, NODE_2, EPOCH_2, Some(NODE_1), 1).unwrap();
+        commit(&mut state, NODE_2, EPOCH_2, 2, replayed()).unwrap();
+        assert_eq!(state.objects_of(SHARD).count(), 2);
+
+        register(&mut state, NODE_1, EPOCH_3);
+        let zombie = commit(&mut state, NODE_1, EPOCH_3, 1, added());
+        assert!(matches!(zombie, Err(MetadataError::ShardFenced { .. })));
+        let late = Change {
+            added: vec![object(9, 2)],
+            ..Change::default()
+        };
+        let overtaken = commit(&mut state, NODE_2, EPOCH_2, 2, late);
+        assert!(matches!(overtaken, Err(MetadataError::ShardFenced { .. })));
+    }
+
+    #[test]
+    fn a_free_shard_takes_no_change() {
+        let mut state = setup();
+        let epoch = assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        assert_eq!(epoch, MetadataResult::Epoch(1));
+        assign(&mut state, NODE_1, EPOCH_1, None, 1).unwrap();
+
+        let added = Change {
+            added: vec![object(7, 0)],
+            ..Change::default()
+        };
+        let free = commit(&mut state, NODE_1, EPOCH_1, 2, added);
+        assert!(matches!(free, Err(MetadataError::ShardFenced { .. })));
+    }
+
+    #[test]
+    fn a_commit_swaps_objects_uses_prepared_ids_and_queues_what_it_drops() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        apply(
+            &mut state,
+            &MetadataCommand::PrepareObjects {
+                proposer: Proposer::new(NODE_1, EPOCH_1),
+                count: 3,
+                ttl_ms: 5_000,
+                now_ms: 0,
+            },
+        )
+        .unwrap();
+
+        let uploads = Change {
+            added: vec![object(0, 0), object(1, 1)],
+            ..Change::default()
+        };
+        commit(&mut state, NODE_1, EPOCH_1, 1, uploads).unwrap();
+        assert_eq!(state.prepared.len(), 1);
+
+        let mut merged = object(2, 0);
+        merged.last = 1;
+        let merge = Change {
+            added: vec![merged],
+            removed: vec![0, 1],
+            ..Change::default()
+        };
+        commit(&mut state, NODE_1, EPOCH_1, 1, merge.clone()).unwrap();
+        let objects: Vec<u64> = state.objects_of(SHARD).map(|row| row.object_id).collect();
+        assert_eq!(objects, vec![2]);
+        assert_eq!(
+            state.objects_of(SHARD).next().unwrap().object(),
+            merge.added[0]
         );
-        assert!(state.pending_transfers.is_empty());
+        let dropped: Vec<Destroyed> = state.mark_destroyed.values().copied().collect();
+        assert_eq!(dropped.len(), 2);
+        assert!(dropped.iter().all(|destroyed| destroyed.at_ms == 1_000));
+
+        commit(&mut state, NODE_1, EPOCH_1, 1, merge.clone()).unwrap();
+        let objects: Vec<u64> = state.objects_of(SHARD).map(|row| row.object_id).collect();
+        assert_eq!(
+            objects,
+            vec![2],
+            "a retry of a change that landed does nothing"
+        );
+        assert_eq!(state.mark_destroyed.len(), 2);
+
+        let mut other = merge.clone();
+        other.added[0].size += 1;
+        let clash = commit(&mut state, NODE_1, EPOCH_1, 1, other);
+        assert!(matches!(clash, Err(MetadataError::Unexpected { .. })));
+
+        let never_there = Change {
+            removed: vec![77],
+            ..Change::default()
+        };
+        let bogus = commit(&mut state, NODE_1, EPOCH_1, 1, never_there);
+        assert!(matches!(bogus, Err(MetadataError::Unexpected { .. })));
+        let half = Change {
+            added: vec![object(5, 2)],
+            removed: vec![0],
+            ..Change::default()
+        };
+        let missing = commit(&mut state, NODE_1, EPOCH_1, 1, half);
+        assert!(matches!(missing, Err(MetadataError::Unexpected { .. })));
+        assert_eq!(state.mark_destroyed.len(), 2);
+
+        apply(
+            &mut state,
+            &MetadataCommand::DeleteObjects {
+                proposer: Proposer::new(NODE_1, EPOCH_1),
+                object_ids: vec![0, 1],
+            },
+        )
+        .unwrap();
+        assert!(state.mark_destroyed.is_empty());
+    }
+
+    #[test]
+    fn a_commit_records_trims_and_clears_them() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        let trim = |offset| Change {
+            trimmed: vec![Trim {
+                stream_id: 9,
+                offset,
+            }],
+            ..Change::default()
+        };
+
+        commit(&mut state, NODE_1, EPOCH_1, 1, trim(40)).unwrap();
+        commit(&mut state, NODE_1, EPOCH_1, 1, trim(60)).unwrap();
+        assert_eq!(state.trims_of(SHARD).collect::<Vec<_>>(), vec![(9, 60)]);
+        assert_eq!(state.trims_of(SHARD + 1).count(), 0);
+
+        commit(&mut state, NODE_1, EPOCH_1, 1, trim(50)).unwrap();
+        assert_eq!(state.trims_of(SHARD).collect::<Vec<_>>(), vec![(9, 60)]);
+
+        let finished_trims = |offset| Change {
+            finished_trims: vec![Trim {
+                stream_id: 9,
+                offset,
+            }],
+            ..Change::default()
+        };
+        commit(&mut state, NODE_1, EPOCH_1, 1, finished_trims(40)).unwrap();
+        assert_eq!(
+            state.trims_of(SHARD).collect::<Vec<_>>(),
+            vec![(9, 60)],
+            "a trim that moved on since the rewrite was planned stays"
+        );
+        commit(&mut state, NODE_1, EPOCH_1, 1, finished_trims(60)).unwrap();
+        assert_eq!(state.trims_of(SHARD).count(), 0);
+    }
+
+    fn put_producers(
+        state: &mut MetadataState,
+        node_id: i32,
+        node_epoch: u64,
+        epoch: u64,
+        stream_id: u64,
+        end: u64,
+    ) -> Result<MetadataResult, MetadataError> {
+        apply(
+            state,
+            &MetadataCommand::PutProducers {
+                proposer: Proposer::new(node_id, node_epoch),
+                shard_id: SHARD,
+                epoch,
+                stream_id,
+                row: ProducersRow {
+                    end,
+                    checkpoint: vec![1],
+                },
+            },
+        )
+    }
+
+    #[test]
+    fn producer_state_is_kept_only_by_the_node_that_writes_its_shard() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+
+        let stale = put_producers(&mut state, NODE_1, EPOCH_1, 0, 9, 40);
+        assert!(matches!(stale, Err(MetadataError::ShardFenced { .. })));
+        let other = put_producers(&mut state, NODE_2, EPOCH_2, 1, 9, 40);
+        assert!(matches!(other, Err(MetadataError::ShardFenced { .. })));
+        assert!(state.producers(9).is_none());
+
+        put_producers(&mut state, NODE_1, EPOCH_1, 1, 9, 40).unwrap();
+        put_producers(&mut state, NODE_1, EPOCH_1, 1, 9, 60).unwrap();
+        assert_eq!(state.producers(9).map(|row| row.end), Some(60));
+    }
+
+    #[test]
+    fn a_topics_producer_state_goes_with_the_topic() {
+        let mut state = setup();
+        assign(&mut state, NODE_1, EPOCH_1, Some(NODE_1), 0).unwrap();
+        let created = create(&mut state, topic("kept")).unwrap();
+        let CatalogRow::Topic(row) = &created else {
+            unreachable!()
+        };
+        let (first, end) = streams(row);
+        for stream_id in [first, end - 1, end] {
+            put_producers(&mut state, NODE_1, EPOCH_1, 1, stream_id, 40).unwrap();
+        }
+
+        delete(&mut state, created.key(), Some(created.clone())).unwrap();
+
+        assert!(state.producers(first).is_none());
+        assert!(state.producers(end - 1).is_none());
+        assert!(state.producers(end).is_some(), "another log's stream");
     }
 }

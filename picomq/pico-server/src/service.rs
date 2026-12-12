@@ -1,125 +1,48 @@
-use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use picomq_common::now_ms;
-use picomq_metadata::state::StreamRow;
-use picomq_metadata::{MetadataKvClient, ObjectSpan, ViewPublisher};
-use s3stream::{AppendContext, FetchContext, PendingAppend, RecordBatch, Stream, StreamState};
+use picomq_core::producer::ProducerDecision;
+use picomq_core::record::{
+    self, BatchHeader, ControlRecord, LogRecord, NumericProducer, RecordError, StreamRecord,
+};
+use picomq_core::topic::Extent;
+use picomq_metadata::{CatalogKey, CatalogRow, GroupRow, Lookup, MetadataNodeHandle};
+use s3stream::{AppendContext, Budget, FetchContext, PendingAppend, RecordBatch, Stream};
 
 use crate::error::{ErrorKind, ServiceError};
-use crate::log::{Log, decode_stream_id, encode_stream_id, stream_id_key};
-use crate::producers::{self, Admission, IdLease, ProducerDecision, Producers, Session};
-use crate::record::{self, BatchHeader, LogRecord};
-use crate::retention::Retention;
-use crate::streams::Streams;
+use crate::locks::{Exclusive, Locks};
+use crate::log::Log;
+use crate::memory::{self, LogMemory};
+use crate::producers::{self, Admission, Control, IdLease, Producers, Session};
+use crate::shards::Shards;
 use crate::types::{
-    AppendBatchResult, BatchReadResult, LogOffsets, LogRead, NumericProducer, OffsetToken,
-    Producer, StreamBatch, StreamRecord, StreamWatermarks, SubmittedBatchAppend,
+    AppendBatchResult, BatchReadResult, Durability, LogOffsets, LogRead, LogStream, OffsetToken,
+    Placement, Producer, StreamBatch, StreamWatermarks, SubmittedBatchAppend,
 };
 use crate::waiter::StreamWaiterRegistry;
 
-const TAIL_MAX_BYTES: usize = 4 * 1024 * 1024;
-const TAIL_MAX_RECORDS: usize = 4096;
-
-#[derive(Default)]
-pub(crate) struct TailCache {
-    recent: VecDeque<StreamBatch>,
-    recent_bytes: usize,
-    recent_records: usize,
-}
-
-impl TailCache {
-    fn record_append(&mut self, batches: &[StreamBatch]) {
-        let Some(first) = batches.first() else {
-            return;
-        };
-
-        if let Some(last) = self.recent.back() {
-            let expected = last.last_offset;
-            if first.base_offset < expected {
-                return;
-            }
-            if first.base_offset > expected {
-                self.reset();
-            }
-        }
-
-        for batch in batches {
-            self.recent_bytes += batch.payload.len();
-            self.recent_records += batch.count as usize;
-            self.recent.push_back(batch.clone());
-        }
-
-        while self.recent.len() > 1
-            && (self.recent_records > TAIL_MAX_RECORDS || self.recent_bytes > TAIL_MAX_BYTES)
-        {
-            if let Some(dropped) = self.recent.pop_front() {
-                self.recent_bytes -= dropped.payload.len();
-                self.recent_records -= dropped.count as usize;
-            }
-        }
-    }
-
-    fn tail_batches(&self, start: u64) -> Option<Vec<StreamBatch>> {
-        let first = self.recent.front()?.base_offset;
-        let last = self.recent.back()?.last_offset;
-        if start < first || start >= last {
-            return None;
-        }
-
-        Some(
-            self.recent
-                .iter()
-                .filter(|b| b.last_offset > start)
-                .cloned()
-                .collect(),
-        )
-    }
-
-    fn reset(&mut self) {
-        self.recent.clear();
-        self.recent_bytes = 0;
-        self.recent_records = 0;
-    }
-}
-
-struct Gate {
-    op: Arc<tokio::sync::Mutex<()>>,
-    tail: Mutex<TailCache>,
-    last_timestamp_ms: Mutex<Option<i64>>,
-}
-
-impl Gate {
-    fn reset(&self) {
-        self.tail.lock().unwrap().reset();
-        *self.last_timestamp_ms.lock().unwrap() = None;
-    }
-
-    fn note_timestamp(&self, timestamp_ms: i64) {
-        let mut last = self.last_timestamp_ms.lock().unwrap();
-        *last = Some(last.map_or(timestamp_ms, |l| l.max(timestamp_ms)));
-    }
-}
+const LAST_RECORD_BYTES: usize = 4 * 1024 * 1024;
 
 pub struct S3StreamService {
-    streams: Arc<Streams>,
-    kv: MetadataKvClient,
-    views: Arc<ViewPublisher>,
+    shards: Arc<Shards>,
+    metadata: MetadataNodeHandle,
+    lookup: Arc<Lookup>,
     waiters: Arc<StreamWaiterRegistry>,
-    gates: Mutex<HashMap<String, Arc<Gate>>>,
-    producers: Mutex<HashMap<u64, Arc<tokio::sync::Mutex<Producers>>>>,
+    locks: Locks<u64>,
+    memory: LogMemory,
     producer_ids: tokio::sync::Mutex<IdLease>,
 }
 
 pub struct Append<'a> {
     service: &'a S3StreamService,
     key: String,
-    gate: Arc<Gate>,
-    op: tokio::sync::OwnedMutexGuard<()>,
+    entry: Arc<memory::Entry>,
+    op: Exclusive<'a, u64>,
     stream: Arc<dyn Stream>,
-    producers: Arc<tokio::sync::Mutex<Producers>>,
     held: tokio::sync::OwnedMutexGuard<Producers>,
 }
 
@@ -130,161 +53,161 @@ pub struct Committed {
 
 impl S3StreamService {
     pub fn new(
-        streams: Arc<Streams>,
-        kv: MetadataKvClient,
-        views: Arc<ViewPublisher>,
+        shards: Arc<Shards>,
+        metadata: MetadataNodeHandle,
         waiters: Arc<StreamWaiterRegistry>,
+        log_memory_bytes: usize,
     ) -> Self {
         Self {
-            streams,
-            kv,
-            views,
+            shards,
+            lookup: metadata.lookup().clone(),
+            metadata,
             waiters,
-            gates: Mutex::new(HashMap::new()),
-            producers: Mutex::new(HashMap::new()),
+            locks: Locks::new(),
+            memory: LogMemory::new(log_memory_bytes),
             producer_ids: tokio::sync::Mutex::new(IdLease::default()),
         }
     }
 
-    pub fn streams(&self) -> &Arc<Streams> {
-        &self.streams
+    pub fn shards(&self) -> &Arc<Shards> {
+        &self.shards
     }
 
-    pub async fn create_placed_log(
-        &self,
-        log: &Log,
-        owner: Option<i32>,
-    ) -> Result<(), ServiceError> {
-        self.claim_log(log, async |stream_id| {
-            self.streams.place(stream_id, owner).await
-        })
-        .await
+    pub fn log_memory(&self) -> Budget {
+        self.memory.budget()
     }
 
-    pub async fn create_local_log(&self, log: &Log) -> Result<(), ServiceError> {
-        self.claim_log(log, async |stream_id| {
-            self.streams.ensure_open(stream_id).await.map(|_| ())
-        })
-        .await
+    // Every node has to work out the same shard for a group that does not
+    // exist yet, so the hash is one that does not change between builds.
+    pub fn group_shard(&self, name: &str) -> u64 {
+        u64::from(crc32c::crc32c(name.as_bytes())) % self.shards.count()
     }
 
-    pub fn spawn_deleted_cleanup(self: &Arc<Self>, tick: Duration) -> tokio::task::JoinHandle<()> {
-        let service = self.clone();
-
-        tokio::spawn(async move {
-            loop {
-                let view = service.views.load();
-                for stream_id in service.streams.owned(&view.state) {
-                    if view.state.get_kv(&stream_id_key(stream_id)).is_none() {
-                        service.discard(stream_id).await;
-                    }
-                }
-
-                service.views.wait_past(view.applied_index, tick).await;
-            }
-        })
-    }
-
-    pub async fn destroy_log(&self, log: &Log) {
-        let key = log.key();
-        let Ok(Some(stream_id)) = self.stream_id(log) else {
-            return;
-        };
-
-        let _ = self.kv.del_kv(&key).await;
-        let _ = self.kv.del_kv(&stream_id_key(stream_id)).await;
-        self.forget_producer_rows(stream_id).await;
-        self.forget(&key, stream_id).await;
-    }
-
-    async fn claim_log(
-        &self,
-        log: &Log,
-        own: impl AsyncFnOnce(u64) -> Result<(), ServiceError>,
-    ) -> Result<(), ServiceError> {
-        let key = log.key();
-        if self.stream_id(log)?.is_some() {
+    pub async fn create_group(&self, name: &str) -> Result<(), ServiceError> {
+        if self.lookup.group(name).await?.is_some() {
             return Ok(());
         }
 
-        let stream_id = self.streams.register(&key).await?;
-        let index = stream_id_key(stream_id);
-        let claimed: Result<u64, ServiceError> = async {
-            self.kv.put_kv(&index, Bytes::from(key.clone())).await?;
-            own(stream_id).await?;
-            let stored = self
-                .kv
-                .put_kv_if_absent(&key, encode_stream_id(stream_id))
-                .await?;
-            decode_stream_id(&stored)
-        }
-        .await;
+        let row = CatalogRow::Group(GroupRow {
+            name: name.to_owned(),
+            stream_id: 0,
+            shard_id: self.group_shard(name),
+        });
+        self.metadata.create_log(row).await?;
+        Ok(())
+    }
 
-        match claimed {
-            Ok(current) if current == stream_id => Ok(()),
-            outcome => {
-                if let Err(error) = self.streams.destroy(stream_id).await {
-                    tracing::warn!(%error, stream_id, "stream of an unclaimed log not destroyed");
-                }
-                let _ = self.kv.del_kv(&index).await;
-                outcome.map(|_| ())
+    pub fn shard_for(&self, node: i32, pick: u64) -> Result<u64, ServiceError> {
+        let refused = |kind, message| ServiceError::with_message(kind, None, false, message);
+        let live = self
+            .lookup
+            .local()
+            .nodes()
+            .get(&node)
+            .is_some_and(|row| !row.fenced());
+        if !live {
+            let message = format!("node {node} is not a live node");
+            return Err(refused(ErrorKind::BadRequest, message));
+        }
+
+        self.shards.choose(node, pick).ok_or_else(|| {
+            let message = format!("node {node} owns no shard");
+            refused(ErrorKind::Unavailable, message)
+        })
+    }
+
+    pub async fn destroy_log(&self, log: &Log) -> Result<(), ServiceError> {
+        let key = log.key();
+        let Some(log_stream) = self.log_stream(log).await? else {
+            return Ok(());
+        };
+
+        if let Log::Group(name) = log {
+            let group = CatalogKey::Group(name.clone());
+            self.metadata.delete(group, None).await?;
+        }
+        self.evict(&key, log_stream.stream_id).await;
+        Ok(())
+    }
+
+    pub(crate) async fn evict(&self, key: &str, stream_id: u64) {
+        let _op = self.locks.exclusive(stream_id).await;
+
+        self.memory.get(stream_id).reset();
+        self.memory.remove(stream_id);
+        self.waiters.notify_closed(key);
+    }
+
+    pub async fn log_stream(&self, log: &Log) -> Result<Option<LogStream>, ServiceError> {
+        match log {
+            Log::Partition(partition) => {
+                let Some(topic) = self.lookup.topic_by_id(partition.topic).await? else {
+                    return Ok(None);
+                };
+                Ok(topic.stream(partition.index).map(|stream_id| LogStream {
+                    stream_id,
+                    shard_id: topic.shard(partition.index, self.shards.count()),
+                }))
+            }
+            Log::Group(name) => {
+                let group = self.lookup.group(name).await?;
+                Ok(group.map(|group| LogStream {
+                    stream_id: group.stream_id,
+                    shard_id: group.shard_id,
+                }))
             }
         }
     }
 
-    async fn discard(&self, stream_id: u64) {
-        self.producers.lock().unwrap().remove(&stream_id);
-        self.forget_producer_rows(stream_id).await;
-
-        if let Err(error) = self.streams.destroy(stream_id).await {
-            tracing::warn!(%error, stream_id, "stream not destroyed, retrying");
+    pub async fn log_streams(&self, logs: &[Log]) -> Result<Vec<Option<LogStream>>, ServiceError> {
+        let mut log_streams = Vec::with_capacity(logs.len());
+        for log in logs {
+            log_streams.push(self.log_stream(log).await?);
         }
+        Ok(log_streams)
     }
 
-    async fn forget_producer_rows(&self, stream_id: u64) {
-        let _ = self.kv.del_kv(&producers::checkpoint_key(stream_id)).await;
-        let _ = self.kv.del_kv(&producers::stream_seq_key(stream_id)).await;
-        for (key, _) in self.kv.list_kv(&producers::session_prefix(stream_id)) {
-            let _ = self.kv.del_kv(&key).await;
-        }
+    pub async fn stream_id(&self, log: &Log) -> Result<Option<u64>, ServiceError> {
+        Ok(self
+            .log_stream(log)
+            .await?
+            .map(|log_stream| log_stream.stream_id))
     }
 
-    async fn forget(&self, key: &str, stream_id: u64) {
-        let gate = self.gate_of(key);
-        let _op = gate.op.lock().await;
-
-        self.producers.lock().unwrap().remove(&stream_id);
-        gate.reset();
-        self.gates.lock().unwrap().remove(key);
-        self.waiters.notify_closed(key);
+    fn epoch(&self, stream: &dyn Stream) -> Result<u64, ServiceError> {
+        let shard_id = stream.shard_id();
+        self.shards.epoch(shard_id).ok_or_else(|| {
+            ServiceError::with_message(
+                ErrorKind::Transferring,
+                None,
+                false,
+                format!("shard {shard_id} is no longer served here"),
+            )
+        })
     }
 
-    pub fn stream_id(&self, log: &Log) -> Result<Option<u64>, ServiceError> {
-        log.stream_id(&self.views.load().state)
-    }
-
-    fn require_stream_id(&self, log: &Log) -> Result<u64, ServiceError> {
-        self.stream_id(log)?
+    async fn require_log_stream(&self, log: &Log) -> Result<LogStream, ServiceError> {
+        self.log_stream(log)
+            .await?
             .ok_or_else(|| ServiceError::kind(ErrorKind::NotFound))
     }
 
     pub async fn begin_append(&self, log: &Log) -> Result<Append<'_>, ServiceError> {
         let key = log.key();
-        let gate = self.gate_of(&key);
-        let op = gate.op.clone().lock_owned().await;
+        let log_stream = self.require_log_stream(log).await?;
+        let op = self.locks.exclusive(log_stream.stream_id).await;
+        let entry = self.memory.get(log_stream.stream_id);
 
-        let stream_id = self.require_stream_id(log)?;
-        let stream = self.streams.ensure_open(stream_id).await?;
-        let producers = self.load_producers(&stream).await?;
-        let held = producers.clone().lock_owned().await;
+        let stream = self.shards.stream(log_stream).await?;
+        let producers = self.producers_at(&stream, &entry)?;
+        let held = producers.lock_owned().await;
 
         Ok(Append {
             service: self,
             key,
-            gate,
+            entry,
             op,
             stream,
-            producers,
             held,
         })
     }
@@ -312,46 +235,56 @@ impl S3StreamService {
             .fold(0u32, |acc, h| acc.saturating_add(h.record_count));
 
         let key = log.key();
-        let gate = self.gate_of(&key);
-        let _op = gate.op.lock().await;
+        let log_stream = self.require_log_stream(log).await?;
+        let stream_id = log_stream.stream_id;
+        let _op = self.locks.exclusive(stream_id).await;
+        let entry = self.memory.get(stream_id);
 
-        let stream_id = self.require_stream_id(log)?;
-        let stream = self.streams.ensure_open(stream_id).await?;
-        let shared = self.load_producers(&stream).await?;
+        let stream = self.shards.stream(log_stream).await?;
+        let shared = self.producers_at(&stream, &entry)?;
         let mut producers = shared.lock().await;
-        let log_start_offset = live_start_offset(stream.as_ref());
+        let log_start_offset = stream.start_offset().await?;
         let now = now_ms();
+        let base_offset = stream.next_offset();
+        let batch_end = base_offset + u64::from(record_count);
 
-        if producers.replay_needed(producer, stream.confirm_offset()) {
-            producers.replay(stream.as_ref(), now).await?;
+        let crosses = producers::crosses(base_offset, batch_end);
+        if producer.is_some() || crosses {
+            self.read_producers(&mut producers, stream.as_ref(), now)
+                .await?;
         }
-        let expired = producers.expire(now);
+        producers.expire(now);
         let accepted = match producers.admit_numeric(producer, record_count, now)? {
             Admission::Accepted(accepted) => accepted,
             Admission::Duplicate { base_offset } => {
+                let offset = stream.next_offset();
                 return Ok(SubmittedBatchAppend {
                     key,
                     stream_id,
                     base_offset,
                     log_start_offset,
                     notify_offset: 0,
-                    duplicate: true,
-                    pending: None,
+                    durability: Durability::Duplicate {
+                        stream: stream.clone(),
+                        offset,
+                    },
                     batches: Vec::new(),
-                    checkpoint: false,
-                    expired,
                 });
             }
         };
 
-        let base_offset = stream.next_offset();
-        let leader_epoch = record::leader_epoch(stream.stream_epoch());
-        let (payload, batches) = stamp_batches(&payload, &headers, base_offset, leader_epoch);
+        let leader_epoch = record::leader_epoch(self.epoch(stream.as_ref())?);
+        let (payload, batches) = stamp_batches(&payload, &headers, base_offset, leader_epoch)?;
         let timestamp_ms = headers
             .iter()
             .map(|h| h.max_timestamp_ms)
             .max()
             .unwrap_or(0);
+        let payload = match producers.checkpoint().filter(|_| crosses) {
+            Some(checkpoint) => framed(&[checkpoint], &batches),
+            None => payload,
+        };
+        producers.record_numeric(accepted, base_offset, now);
 
         let pending = match Arc::clone(&stream).submit_append(
             AppendContext::default(),
@@ -360,19 +293,15 @@ impl S3StreamService {
             Ok(pending) => pending,
             Err(e) => {
                 drop(producers);
-                self.reset(&key, stream_id).await;
+                self.reset(stream_id);
                 return Err(ServiceError::durability(e));
             }
         };
         debug_assert_eq!(pending.base_offset(), base_offset);
+        let batches = stored_batches(batches, &pending.payload())?;
         if headers.iter().any(|h| h.log_append_time) {
-            gate.note_timestamp(timestamp_ms);
+            entry.record_timestamp(timestamp_ms);
         }
-
-        producers.record_numeric(accepted, base_offset, now);
-        let covered_before = producers.covered();
-        producers.note_appended(base_offset, stream.next_offset());
-        let checkpoint = producers.checkpoint_due(covered_before);
 
         let notify_offset = stream.next_offset();
         Ok(SubmittedBatchAppend {
@@ -381,11 +310,11 @@ impl S3StreamService {
             base_offset,
             log_start_offset,
             notify_offset,
-            duplicate: false,
-            pending: Some(pending),
+            durability: Durability::Append {
+                pending,
+                entry: entry.clone(),
+            },
             batches,
-            checkpoint,
-            expired,
         })
     }
 
@@ -393,28 +322,28 @@ impl S3StreamService {
         &self,
         submitted: SubmittedBatchAppend,
     ) -> Result<AppendBatchResult, ServiceError> {
-        if let Some(pending) = submitted.pending {
-            let gate = self.gate_of(&submitted.key);
-            if let Err(e) = await_durable(vec![pending]).await {
-                self.reset(&submitted.key, submitted.stream_id).await;
-                return Err(ServiceError::durability(e));
-            }
+        let duplicate = submitted.duplicate();
+        match submitted.durability {
+            Durability::Append { pending, entry } => {
+                if let Err(e) = await_durable(vec![pending]).await {
+                    entry.reset();
+                    return Err(ServiceError::durability(e));
+                }
 
-            gate.tail.lock().unwrap().record_append(&submitted.batches);
-            self.waiters
-                .notify_append(&submitted.key, submitted.notify_offset);
-            if submitted.checkpoint
-                && let Err(error) = self.checkpoint(submitted.stream_id).await
-            {
-                tracing::warn!(%error, log = %submitted.key, "producer checkpoint not written, replay covers it");
+                entry.record_append(&submitted.batches);
+                self.memory.account(submitted.stream_id);
+                self.waiters
+                    .notify_append(&submitted.key, submitted.notify_offset);
             }
+            Durability::Duplicate { stream, offset } => stream
+                .durable(offset)
+                .await
+                .map_err(ServiceError::durability)?,
         }
-        self.forget_sessions(submitted.stream_id, &submitted.expired)
-            .await;
 
         Ok(AppendBatchResult {
             base_offset: submitted.base_offset,
-            duplicate: submitted.duplicate,
+            duplicate,
             log_start_offset: submitted.log_start_offset,
         })
     }
@@ -426,9 +355,8 @@ impl S3StreamService {
         max_bytes: usize,
         max_records: usize,
     ) -> Result<LogRead, ServiceError> {
-        let key = log.key();
-        let stream_id = self.require_stream_id(log)?;
-        let stream = self.streams.ensure_open(stream_id).await?;
+        let log_stream = self.require_log_stream(log).await?;
+        let stream = self.shards.stream(log_stream).await?;
 
         let start = from.record_offset();
         let end = stream.confirm_offset();
@@ -450,9 +378,7 @@ impl S3StreamService {
             usize::MAX
         };
 
-        let batches = self
-            .batches_from(&key, stream.as_ref(), start, end, max_bytes)
-            .await?;
+        let batches = self.batches_from(&stream, start, end, max_bytes).await?;
         collect_records(&batches, start, end, max_bytes, max_records)
     }
 
@@ -462,24 +388,25 @@ impl S3StreamService {
         from: u64,
         max_bytes: usize,
     ) -> Result<BatchReadResult, ServiceError> {
-        let key = log.key();
-        let stream_id = self.require_stream_id(log)?;
-        let stream = self.streams.ensure_open(stream_id).await?;
+        let log_stream = self.require_log_stream(log).await?;
+        let stream = self.shards.stream(log_stream).await?;
 
         let high_watermark = stream.confirm_offset();
-        let log_start_offset = live_start_offset(stream.as_ref());
-        if from >= high_watermark {
+        let log_start_offset = stream.start_offset().await?;
+        let epoch = self.epoch(stream.as_ref())?;
+        if from < log_start_offset || from >= high_watermark {
             return Ok(BatchReadResult {
                 batches: Vec::new(),
                 next_offset: from,
                 high_watermark,
                 log_start_offset,
+                epoch,
             });
         }
 
         let max_bytes = if max_bytes > 0 { max_bytes } else { usize::MAX };
         let batches = self
-            .batches_from(&key, stream.as_ref(), from, high_watermark, max_bytes)
+            .batches_from(&stream, from, high_watermark, max_bytes)
             .await?;
 
         let mut next = from;
@@ -492,78 +419,109 @@ impl S3StreamService {
             next_offset: next,
             high_watermark,
             log_start_offset,
+            epoch,
         })
+    }
+
+    pub async fn epoch_at(&self, log: &Log, offset: u64) -> Result<Option<i32>, ServiceError> {
+        let read = self.read_batches(log, offset, 1).await?;
+        let Some(batch) = read.batches.first() else {
+            return Ok(None);
+        };
+        Ok(Some(record::batch_header(&batch.payload)?.leader_epoch))
     }
 
     pub async fn watermarks(&self, log: &Log) -> Result<StreamWatermarks, ServiceError> {
-        let stream_id = self.require_stream_id(log)?;
-        let stream = self.streams.ensure_open(stream_id).await?;
+        let log_stream = self.require_log_stream(log).await?;
+        let stream = self.shards.stream(log_stream).await?;
 
         Ok(StreamWatermarks {
-            log_start_offset: live_start_offset(stream.as_ref()),
+            log_start_offset: stream.start_offset().await?,
             high_watermark: stream.confirm_offset(),
-            epoch: stream.stream_epoch(),
+            epoch: self.epoch(stream.as_ref())?,
         })
     }
 
-    pub fn epochs(&self, log: &Log) -> Result<Vec<(u64, u64)>, ServiceError> {
-        let stream_id = self.require_stream_id(log)?;
-        Ok(self
-            .views
-            .load()
-            .state
-            .stream_epochs(stream_id)
+    pub async fn extents(&self, log: &Log) -> Result<Vec<Extent>, ServiceError> {
+        let log_stream = self.require_log_stream(log).await?;
+        let stream = self.shards.stream(log_stream).await?;
+
+        let extents = stream.extents().await?;
+        Ok(extents
             .into_iter()
-            .map(|(epoch, start_offset)| (epoch.max(0) as u64, start_offset))
+            .map(|extent| Extent {
+                start_offset: extent.start_offset,
+                end_offset: extent.end_offset,
+                bytes: extent.bytes,
+                last_write_ms: extent.newest_ms,
+            })
             .collect())
     }
 
-    pub(crate) fn object_spans(&self, log: &Log) -> Result<Vec<ObjectSpan>, ServiceError> {
-        let stream_id = self.require_stream_id(log)?;
-        Ok(self.views.load().state.object_spans(stream_id))
-    }
-
     pub async fn live_offsets(&self, log: &Log) -> Result<LogOffsets, ServiceError> {
-        let stream_id = self.require_stream_id(log)?;
-        let stream = self.streams.ensure_open(stream_id).await?;
+        let log_stream = self.require_log_stream(log).await?;
+        let stream = self.shards.stream(log_stream).await?;
 
-        Ok(stream_offsets(stream_id, stream.as_ref()))
+        stream_offsets(stream.as_ref()).await
     }
 
-    pub fn offsets(&self, log: &Log) -> Result<LogOffsets, ServiceError> {
-        let stream_id = self.require_stream_id(log)?;
-        match self.streams.held(stream_id) {
-            Some(stream) => Ok(stream_offsets(stream_id, stream.as_ref())),
-            None => self.committed_offsets(log),
+    pub async fn offsets(&self, logs: &[Log]) -> Result<Vec<LogOffsets>, ServiceError> {
+        let mut offsets = Vec::with_capacity(logs.len());
+        for log in logs {
+            offsets.push(self.live_offsets(log).await?);
         }
+        Ok(offsets)
     }
 
-    fn committed_offsets(&self, log: &Log) -> Result<LogOffsets, ServiceError> {
-        let stream_id = self.require_stream_id(log)?;
-        let committed = self.views.load().state.get_stream(stream_id);
+    pub async fn stored_bytes(&self, logs: &[Log]) -> Result<Vec<Option<u64>>, ServiceError> {
+        let log_streams = self.log_streams(logs).await?;
+        let mut shards: HashMap<u64, Option<HashMap<u64, s3stream::Extent>>> = HashMap::new();
+        let mut stored = Vec::with_capacity(logs.len());
 
-        let (start, end) = committed
-            .map(|m| {
-                let start = if m.start_offset == u64::MAX {
-                    0
-                } else {
-                    m.start_offset
-                };
-                let end = if m.end_offset == u64::MAX {
-                    0
-                } else {
-                    m.end_offset
-                };
-                (start, end)
+        for log_stream in log_streams {
+            let Some(LogStream {
+                stream_id,
+                shard_id,
+            }) = log_stream
+            else {
+                stored.push(None);
+                continue;
+            };
+            let extents = match shards.entry(shard_id) {
+                Entry::Occupied(extents) => extents.into_mut(),
+                Entry::Vacant(slot) => slot.insert(match self.shards.streams(shard_id).await {
+                    Ok(extents) => Some(extents),
+                    Err(error) if error.kind == ErrorKind::Transferring => None,
+                    Err(error) => return Err(error),
+                }),
+            };
+            let extents = extents.as_ref();
+            stored.push(
+                extents.map(|extents| extents.get(&stream_id).map_or(0, |extent| extent.bytes)),
+            );
+        }
+        Ok(stored)
+    }
+
+    pub async fn placements(&self, logs: &[Log]) -> Result<Vec<Option<Placement>>, ServiceError> {
+        let log_streams = self.log_streams(logs).await?;
+        let local = self.lookup.local();
+
+        Ok(log_streams
+            .into_iter()
+            .map(|log_stream| {
+                let LogStream {
+                    stream_id,
+                    shard_id,
+                } = log_stream?;
+                Some(Placement {
+                    stream_id,
+                    shard_id,
+                    epoch: local.shard(shard_id).epoch,
+                    node_id: Shards::owner(&local, shard_id),
+                })
             })
-            .unwrap_or((0, 0));
-
-        Ok(LogOffsets {
-            stream_id,
-            start_offset: OffsetToken::of_record_offset(start),
-            next_offset: OffsetToken::of_record_offset(end),
-            submitted_offset: OffsetToken::of_record_offset(end),
-        })
+            .collect())
     }
 
     pub async fn wait_appended(
@@ -573,11 +531,11 @@ impl S3StreamService {
         timeout: Duration,
     ) -> Result<bool, ServiceError> {
         let key = log.key();
-        let Some(stream_id) = self.stream_id(log)? else {
+        let Some(log_stream) = self.log_stream(log).await? else {
             return Ok(false);
         };
 
-        let stream = self.streams.ensure_open(stream_id).await?;
+        let stream = self.shards.stream(log_stream).await?;
         if stream.confirm_offset() > from.record_offset() {
             return Ok(true);
         }
@@ -596,113 +554,65 @@ impl S3StreamService {
     }
 
     pub async fn trim(&self, log: &Log, new_start_offset: u64) -> Result<u64, ServiceError> {
-        let key = log.key();
-        let gate = self.gate_of(&key);
-        let _op = gate.op.lock().await;
+        let log_stream = self.require_log_stream(log).await?;
+        let _op = self.locks.exclusive(log_stream.stream_id).await;
+        let entry = self.memory.get(log_stream.stream_id);
 
-        let stream_id = self.require_stream_id(log)?;
-        let stream = self.streams.ensure_open(stream_id).await?;
-        self.trim_open(stream.as_ref(), new_start_offset).await
+        let stream = self.shards.stream(log_stream).await?;
+        let end = stream.confirm_offset();
+        let start = new_start_offset.min(end);
+        if matches!(log, Log::Partition(_)) {
+            self.put_producers(&stream, &entry, start, end).await?;
+        }
+        let start = stream.trim(start).await?;
+        entry.clear_tail();
+        Ok(start)
     }
 
-    pub async fn apply_retention(
+    /// Puts a log's producer state in its row before a trim to `start`
+    /// removes the records it is read from. The row covers the records
+    /// below `end`, which the trim does not go past: an append that
+    /// becomes durable meanwhile stays in the log.
+    async fn put_producers(
         &self,
-        log: &Log,
-        retention: Retention,
-        now_ms: i64,
+        stream: &Arc<dyn Stream>,
+        entry: &memory::Entry,
+        start: u64,
+        end: u64,
     ) -> Result<(), ServiceError> {
-        let key = log.key();
-        let Some(stream_id) = self.stream_id(log)? else {
-            return Ok(());
-        };
-        if self.retention_start(stream_id, retention, now_ms).is_none() {
+        if start <= producers::crossing(end) || start <= stream.start_offset().await? {
             return Ok(());
         }
 
-        let gate = self.gate_of(&key);
-        let _op = gate.op.lock().await;
-        let Some((row, start)) = self.retention_start(stream_id, retention, now_ms) else {
-            return Ok(());
-        };
-
-        match (
-            self.streams.held(row.stream_id),
-            row.state,
-            u64::try_from(row.epoch),
-        ) {
-            (Some(stream), _, _) => self.trim_open(stream.as_ref(), start).await.map(drop),
-            (None, StreamState::Closed, Ok(epoch)) => {
-                self.streams.trim_closed(row.stream_id, epoch, start).await
+        let now = now_ms();
+        let row = match end == stream.next_offset() {
+            true => {
+                let shared = self.producers_at(stream, entry)?;
+                let mut producers = shared.lock().await;
+                self.read_producers(&mut producers, stream.as_ref(), now)
+                    .await?;
+                producers.row(end)
             }
-            (None, _, _) => Ok(()),
-        }
-    }
+            false => {
+                let mut durable = Producers::unread(end);
+                self.read_producers(&mut durable, stream.as_ref(), now)
+                    .await?;
+                durable.row(end)
+            }
+        };
+        let Some(row) = row else {
+            return Ok(());
+        };
 
-    async fn trim_open(
-        &self,
-        stream: &dyn Stream,
-        new_start_offset: u64,
-    ) -> Result<u64, ServiceError> {
-        let committed_end = self
-            .views
-            .load()
-            .state
-            .get_stream(stream.stream_id())
-            .map(|m| m.end_offset)
-            .unwrap_or(0);
-
-        let lower = live_start_offset(stream);
-        let clamped = new_start_offset
-            .max(lower)
-            .min(stream.confirm_offset().min(committed_end));
-        if clamped > lower {
-            stream.trim(clamped).await?;
-        }
-
-        Ok(live_start_offset(stream))
-    }
-
-    fn retention_start(
-        &self,
-        stream_id: u64,
-        retention: Retention,
-        now_ms: i64,
-    ) -> Option<(StreamRow, u64)> {
-        let view = self.views.load();
-        let row = view.state.streams().get(&stream_id).copied()?;
-        if row.node_id != self.streams.node().node_id() || retention.keeps_all(row.stored_bytes) {
-            return None;
-        }
-
-        let start = retention.start_offset(&view.state.object_spans(stream_id), now_ms)?;
-        (start > row.start_offset).then_some((row, start))
+        let epoch = self.epoch(stream.as_ref())?;
+        self.metadata
+            .put_producers(stream.shard_id(), epoch, stream.stream_id(), row)
+            .await?;
+        Ok(())
     }
 
     pub fn notify_closed(&self, log: &Log) {
         self.waiters.notify_closed(&log.key());
-    }
-
-    pub async fn release_for_transfer(&self, stream_id: u64) -> Result<Option<i64>, ServiceError> {
-        let key = self
-            .kv
-            .get_kv(&stream_id_key(stream_id))
-            .and_then(|value| String::from_utf8(value.to_vec()).ok());
-        let gate = key.as_deref().map(|key| self.gate_of(key));
-        let _op = match &gate {
-            Some(gate) => Some(gate.op.lock().await),
-            None => None,
-        };
-
-        let released = self.streams.release(stream_id).await?;
-        self.producers.lock().unwrap().remove(&stream_id);
-        if released.is_some()
-            && let (Some(key), Some(gate)) = (&key, &gate)
-        {
-            gate.reset();
-            self.waiters.notify_closed(key);
-        }
-
-        Ok(released)
     }
 
     /// Ends long polls and subscriptions, so in-flight requests finish and
@@ -713,56 +623,36 @@ impl S3StreamService {
 
     pub async fn shutdown(&self) {
         self.stop_live_reads();
-        self.streams.shutdown().await;
-        self.producers.lock().unwrap().clear();
+        self.shards.release_all().await;
+        self.memory.clear();
     }
 
-    fn gate_of(&self, key: &str) -> Arc<Gate> {
-        self.gates
-            .lock()
-            .unwrap()
-            .entry(key.to_owned())
-            .or_insert_with(|| {
-                Arc::new(Gate {
-                    op: Arc::new(tokio::sync::Mutex::new(())),
-                    tail: Mutex::new(TailCache::default()),
-                    last_timestamp_ms: Mutex::new(None),
-                })
-            })
-            .clone()
+    async fn read_producers(
+        &self,
+        producers: &mut Producers,
+        stream: &dyn Stream,
+        now_ms: i64,
+    ) -> Result<(), ServiceError> {
+        let Some(end) = producers.unread_end() else {
+            return Ok(());
+        };
+        stream.durable(end).await?;
+
+        let stored = match stream.start_offset().await? > producers::crossing(end) {
+            true => self.metadata.producers(stream.stream_id()).await?,
+            false => None,
+        };
+        producers.read(stream, stored, now_ms).await
     }
 
-    fn producers_of(&self, stream_id: u64) -> Option<Arc<tokio::sync::Mutex<Producers>>> {
-        self.producers.lock().unwrap().get(&stream_id).cloned()
-    }
-
-    async fn load_producers(
+    fn producers_at(
         &self,
         stream: &Arc<dyn Stream>,
+        entry: &memory::Entry,
     ) -> Result<Arc<tokio::sync::Mutex<Producers>>, ServiceError> {
-        let stream_id = stream.stream_id();
-        if let Some(producers) = self.producers_of(stream_id)
-            && producers.lock().await.epoch() == stream.stream_epoch()
-        {
-            return Ok(producers);
-        }
-
-        let mut loaded = Producers::load(
-            stream.as_ref(),
-            self.kv.get_kv(&producers::checkpoint_key(stream_id)),
-            self.kv.list_kv(&producers::session_prefix(stream_id)),
-            self.kv.get_kv(&producers::stream_seq_key(stream_id)),
-        )?;
-        if loaded.replay_needed(None, stream.confirm_offset()) {
-            loaded.replay(stream.as_ref(), now_ms()).await?;
-        }
-        let producers = Arc::new(tokio::sync::Mutex::new(loaded));
-        self.producers
-            .lock()
-            .unwrap()
-            .insert(stream_id, producers.clone());
-
-        Ok(producers)
+        self.epoch(stream.as_ref())?;
+        entry.reset_for(stream);
+        Ok(entry.producers(stream.next_offset()))
     }
 
     pub async fn allocate_producer_id(&self) -> Result<i64, ServiceError> {
@@ -772,8 +662,7 @@ impl S3StreamService {
         }
 
         let first = self
-            .streams
-            .node()
+            .metadata
             .allocate_producer_ids(producers::ID_BLOCK)
             .await?;
         lease.refill(first);
@@ -783,13 +672,11 @@ impl S3StreamService {
     }
 
     /// An HTTP producer's session at its current epoch. A new epoch gets a
-    /// numeric id and its row before anything is written under it.
+    /// numeric id.
     async fn session_for(
         &self,
-        stream_id: u64,
-        producers: &mut Producers,
+        producers: &Producers,
         producer: &Producer,
-        now_ms: i64,
     ) -> Result<Session, ServiceError> {
         if let Some(session) = producers.session(&producer.producer_id)
             && session.epoch == producer.epoch
@@ -797,102 +684,27 @@ impl S3StreamService {
             return Ok(session);
         }
 
-        let session = Session {
+        Ok(Session {
             epoch: producer.epoch,
             id: self.allocate_producer_id().await?,
-        };
-        self.kv
-            .put_kv(
-                &producers::session_key(stream_id, &producer.producer_id),
-                producers::encode_session(session),
-            )
-            .await?;
-        producers.establish(producer.producer_id.clone(), session, now_ms);
-
-        Ok(session)
+        })
     }
 
-    async fn checkpoint(&self, stream_id: u64) -> Result<(), ServiceError> {
-        let Some(producers) = self.producers_of(stream_id) else {
-            return Ok(());
-        };
-        let bytes = producers.lock().await.checkpoint();
-        self.kv
-            .put_kv(&producers::checkpoint_key(stream_id), bytes)
-            .await?;
-
-        Ok(())
-    }
-
-    /// Writes the stream sequence row by compare and set. A row from a
-    /// higher epoch means the stream moved, one from a lower epoch is folded
-    /// in and overwritten.
-    async fn write_stream_seq(
-        &self,
-        stream: &dyn Stream,
-        producers: &mut Producers,
-        mut row: Bytes,
-    ) -> Result<(), ServiceError> {
-        let stream_id = stream.stream_id();
-        let key = producers::stream_seq_key(stream_id);
-
-        loop {
-            let stored = match producers.stream_seq_written() {
-                None => {
-                    let stored = self.kv.put_kv_if_absent(&key, row.clone()).await?;
-                    (stored != row).then_some(stored)
-                }
-                Some(expected) => match self.kv.put_kv_if(&key, &expected, row.clone()).await? {
-                    Some(_) => None,
-                    None => Some(
-                        self.kv
-                            .get_kv(&key)
-                            .ok_or_else(|| ServiceError::kind(ErrorKind::NotFound))?,
-                    ),
-                },
-            };
-            let Some(stored) = stored else {
-                producers.mark_stream_seq_written(row);
-                return Ok(());
-            };
-
-            row = match producers.merge_stream_seq(stream_id, stored, stream.confirm_offset()) {
-                Ok(row) => row,
-                Err(error) => {
-                    self.producers.lock().unwrap().remove(&stream_id);
-                    return Err(error);
-                }
-            };
-        }
-    }
-
-    async fn forget_sessions(&self, stream_id: u64, producer_ids: &[String]) {
-        for producer_id in producer_ids {
-            if let Err(error) = self
-                .kv
-                .del_kv(&producers::session_key(stream_id, producer_id))
-                .await
-            {
-                tracing::warn!(%error, stream_id, "expired producer session not removed");
-            }
-        }
-    }
-
-    async fn reset(&self, key: &str, stream_id: u64) {
-        self.streams.reset(stream_id).await;
-        self.producers.lock().unwrap().remove(&stream_id);
-        self.gate_of(key).reset();
+    fn reset(&self, stream_id: u64) {
+        self.memory.get(stream_id).reset();
     }
 
     async fn batches_from(
         &self,
-        key: &str,
-        stream: &dyn Stream,
+        stream: &Arc<dyn Stream>,
         start: u64,
         end: u64,
         max_bytes: usize,
     ) -> Result<Vec<StreamBatch>, ServiceError> {
-        let cached = self.gate_of(key).tail.lock().unwrap().tail_batches(start);
+        let entry = self.memory.get(stream.stream_id());
+        self.epoch(stream.as_ref())?;
+        entry.reset_for(stream);
+        let cached = entry.tail_batches(start);
         if let Some(cached) = cached {
             let mut out = Vec::new();
             let mut total = 0usize;
@@ -913,25 +725,28 @@ impl S3StreamService {
             .fetch(FetchContext::default(), start, end, max_bytes)
             .await?;
 
-        Ok(fetch
-            .records
-            .into_iter()
-            .map(|batch| StreamBatch {
+        let mut batches = Vec::with_capacity(fetch.records.len());
+        for batch in fetch.records {
+            batches.push(StreamBatch {
                 base_offset: batch.base_offset,
                 last_offset: batch.last_offset,
                 count: batch.count,
-                payload: batch.payload,
-            })
-            .collect())
+                payload: batches_of(&batch.payload)?,
+            });
+        }
+        Ok(batches)
     }
 
-    async fn next_timestamp(&self, gate: &Gate, stream: &dyn Stream) -> Result<i64, ServiceError> {
-        let last = *gate.last_timestamp_ms.lock().unwrap();
-        let last = match last {
+    async fn next_timestamp(
+        &self,
+        entry: &memory::Entry,
+        stream: &dyn Stream,
+    ) -> Result<i64, ServiceError> {
+        let last = match entry.last_timestamp() {
             Some(last) => last,
             None => {
                 let last = read_back_timestamp(stream).await?;
-                gate.note_timestamp(last);
+                entry.record_timestamp(last);
                 last
             }
         };
@@ -945,18 +760,38 @@ impl Append<'_> {
         OffsetToken::of_record_offset(self.stream.next_offset())
     }
 
-    pub fn producer_decision(&self, producer: &Producer) -> ProducerDecision {
-        self.held.decide(producer)
+    pub async fn durable(self) -> Result<(), ServiceError> {
+        let offset = self.stream.next_offset();
+        let stream = self.stream.clone();
+        drop(self);
+
+        stream
+            .durable(offset)
+            .await
+            .map_err(ServiceError::durability)
     }
 
-    pub fn check_stream_seq(
-        &self,
+    pub async fn producer_decision(
+        &mut self,
+        producer: &Producer,
+    ) -> Result<ProducerDecision, ServiceError> {
+        self.service
+            .read_producers(&mut self.held, self.stream.as_ref(), now_ms())
+            .await?;
+        Ok(self.held.decide(producer))
+    }
+
+    pub async fn check_stream_seq(
+        &mut self,
         stream_seq: Option<&str>,
         decision: Option<ProducerDecision>,
     ) -> Result<(), ServiceError> {
         let Some(stream_seq) = stream_seq else {
             return Ok(());
         };
+        self.service
+            .read_producers(&mut self.held, self.stream.as_ref(), now_ms())
+            .await?;
 
         let accepted =
             decision.is_none() || matches!(decision, Some(ProducerDecision::Accepted { .. }));
@@ -968,10 +803,11 @@ impl Append<'_> {
                 "Sequence conflict",
             ));
         }
-
         Ok(())
     }
 
+    /// An append without records writes nothing, so what it changes of
+    /// the producer state is kept in memory only.
     pub async fn commit(
         self,
         records: Vec<LogRecord>,
@@ -982,116 +818,142 @@ impl Append<'_> {
         let Append {
             service,
             key,
-            gate,
+            entry,
             op,
             stream,
-            producers,
             mut held,
         } = self;
         let stream_id = stream.stream_id();
         let now = now_ms();
         let accepted =
             producer.filter(|_| matches!(decision, Some(ProducerDecision::Accepted { .. })));
-        let landed = (!records.is_empty()).then(|| stream.next_offset());
+        let base_offset = stream.next_offset();
+        let next_offset = base_offset + records.len() as u64;
 
-        let session = match accepted {
-            Some(producer) => Some(
-                service
-                    .session_for(stream_id, &mut held, producer, now)
-                    .await?,
-            ),
-            None => None,
-        };
-        let sequenced = stream_seq.is_some();
-        if let Some(seq) = stream_seq {
-            let row = held.accept_stream_seq(seq, landed);
+        let crosses = producers::crosses(base_offset, next_offset);
+        if accepted.is_some() || stream_seq.is_some() || crosses {
             service
-                .write_stream_seq(stream.as_ref(), &mut held, row)
+                .read_producers(&mut held, stream.as_ref(), now)
                 .await?;
         }
-
-        let mut pendings = Vec::new();
-        let mut batches = Vec::new();
-        let mut stamped = None;
-        let covered_before = held.covered();
-        if let Some(base_offset) = landed {
-            let timestamp_ms = service.next_timestamp(&gate, stream.as_ref()).await?;
-            stamped = Some(timestamp_ms);
-
-            let leader_epoch = record::leader_epoch(stream.stream_epoch());
-            let identity = session
-                .zip(accepted)
-                .map(|(session, producer)| NumericProducer {
-                    id: session.id,
-                    epoch: 0,
-                    first_seq: producers::header_seq(producer.seq),
+        let mut controls = Vec::new();
+        let session = match accepted {
+            Some(producer) => {
+                let session = service.session_for(&held, producer).await?;
+                controls.push(Control::Session {
+                    producer: producer.producer_id.clone(),
+                    session,
+                    seq: producer.seq,
                 });
-            let payload =
-                record::encode_batch(base_offset, leader_epoch, timestamp_ms, identity, &records);
-            let count = records.len() as u32;
-            match Arc::clone(&stream).submit_append(
-                AppendContext::default(),
-                RecordBatch::new(count, timestamp_ms, payload.clone()),
-            ) {
-                Ok(pending) => pendings.push(pending),
-                Err(e) => {
-                    drop(held);
-                    service.reset(&key, stream_id).await;
-                    return Err(ServiceError::durability(e));
-                }
+                Some(session)
             }
-
-            gate.note_timestamp(timestamp_ms);
-            batches.push(StreamBatch {
-                base_offset,
-                last_offset: stream.next_offset(),
-                count,
-                payload,
-            });
-            held.note_appended(base_offset, stream.next_offset());
-        }
-        if let (Some(session), Some(producer)) = (session, accepted) {
-            held.record_http(session, producer.seq, now);
-        }
-
-        let expired = match accepted {
-            Some(_) => held.expire(now),
-            None => Vec::new(),
+            None => None,
         };
-        let checkpoint = held.checkpoint_due(covered_before);
-        let closed_under = landed.is_none() && session.is_some();
-        let next_offset = OffsetToken::of_record_offset(stream.next_offset());
+        controls.extend(stream_seq.map(Control::StreamSeq));
+        for control in &controls {
+            held.apply(control.clone(), now);
+        }
+        if crosses {
+            controls = held.checkpoint().into_iter().collect();
+        }
+        if accepted.is_some() {
+            held.expire(now);
+        }
+        if records.is_empty() {
+            return Ok(Committed {
+                next_offset: OffsetToken::of_record_offset(base_offset),
+                timestamp_ms: None,
+            });
+        }
+
+        let leader_epoch = record::leader_epoch(service.epoch(stream.as_ref())?);
+        let timestamp_ms = service.next_timestamp(&entry, stream.as_ref()).await?;
+        let identity = session
+            .zip(accepted)
+            .map(|(session, producer)| NumericProducer {
+                id: session.id,
+                epoch: 0,
+                first_seq: producers::header_seq(producer.seq),
+            });
+        let count = records.len() as u32;
+        let batches = vec![StreamBatch {
+            base_offset,
+            last_offset: next_offset,
+            count,
+            payload: record::encode_batch(
+                base_offset,
+                leader_epoch,
+                timestamp_ms,
+                identity,
+                &records,
+            ),
+        }];
+        let payload = match controls.is_empty() {
+            true => batches[0].payload.clone(),
+            false => framed(&controls, &batches),
+        };
+
+        let pending = match Arc::clone(&stream).submit_append(
+            AppendContext::default(),
+            RecordBatch::new(count, timestamp_ms, payload),
+        ) {
+            Ok(pending) => pending,
+            Err(e) => {
+                drop(held);
+                service.reset(stream_id);
+                return Err(ServiceError::durability(e));
+            }
+        };
+        let batches = stored_batches(batches, &pending.payload())?;
+        entry.record_timestamp(timestamp_ms);
+        let next_offset = OffsetToken::of_record_offset(next_offset);
+
         drop(held);
         drop(op);
 
-        if let Err(e) = await_durable(pendings).await {
-            service.reset(&key, stream_id).await;
+        if let Err(e) = await_durable(vec![pending]).await {
+            service.reset(stream_id);
             return Err(ServiceError::durability(e));
         }
-        if !batches.is_empty() {
-            gate.tail.lock().unwrap().record_append(&batches);
-            service
-                .waiters
-                .notify_append(&key, next_offset.record_offset());
-        }
-        if sequenced {
-            producers
-                .lock()
-                .await
-                .confirm_stream_seq(stream.confirm_offset());
-        }
-        if closed_under {
-            service.checkpoint(stream_id).await?;
-        } else if checkpoint && let Err(error) = service.checkpoint(stream_id).await {
-            tracing::warn!(%error, log = %key, "producer checkpoint not written, replay covers it");
-        }
-        service.forget_sessions(stream_id, &expired).await;
+        entry.record_append(&batches);
+        service.memory.account(stream_id);
+        service
+            .waiters
+            .notify_append(&key, next_offset.record_offset());
 
         Ok(Committed {
             next_offset,
-            timestamp_ms: stamped,
+            timestamp_ms: Some(timestamp_ms),
         })
     }
+}
+
+fn framed(controls: &[Control], batches: &[StreamBatch]) -> Bytes {
+    let records: Vec<ControlRecord> = controls.iter().map(Control::record).collect();
+    let frame = record::encode_controls(&records);
+    let mut parts: Vec<&[u8]> = vec![frame.as_ref()];
+    parts.extend(batches.iter().map(|batch| batch.payload.as_ref()));
+    parts.concat().into()
+}
+
+fn stored_batches(
+    batches: Vec<StreamBatch>,
+    payload: &Bytes,
+) -> Result<Vec<StreamBatch>, RecordError> {
+    let stored = batches_of(payload)?;
+    let mut from = 0;
+
+    let batches = batches.into_iter().map(|batch| {
+        let to = from + batch.payload.len();
+        let payload = stored.slice(from..to);
+        from = to;
+        StreamBatch { payload, ..batch }
+    });
+    Ok(batches.collect())
+}
+
+fn batches_of(payload: &Bytes) -> Result<Bytes, RecordError> {
+    Ok(record::split_controls(payload)?.1)
 }
 
 fn parse_batches(payload: &Bytes) -> Result<Vec<BatchHeader>, ServiceError> {
@@ -1112,7 +974,7 @@ fn parse_batches(payload: &Bytes) -> Result<Vec<BatchHeader>, ServiceError> {
         pos += header.len;
     }
 
-    if headers.iter().any(|h| h.transactional_or_control) {
+    if headers.iter().any(|h| h.transactional || h.control) {
         return Err(bad("transactional produce is not supported".into()));
     }
     if headers.len() > 1 && headers.iter().any(|h| h.producer.is_some()) {
@@ -1127,31 +989,34 @@ fn stamp_batches(
     headers: &[BatchHeader],
     base_offset: u64,
     leader_epoch: i32,
-) -> (Bytes, Vec<StreamBatch>) {
+) -> Result<(Bytes, Vec<StreamBatch>), RecordError> {
     let mut stamped = payload.to_vec();
     let mut assigned = base_offset;
     let mut pos = 0usize;
     let mut spans = Vec::with_capacity(headers.len());
 
     for header in headers {
-        record::stamp(&mut stamped, pos, assigned, leader_epoch);
-        spans.push((pos, pos + header.len, assigned, header.record_count));
+        record::stamp(&mut stamped, pos, assigned, leader_epoch)?;
+        let last = assigned
+            .checked_add(u64::from(header.record_count))
+            .ok_or(RecordError::OffsetOutOfRange)?;
+        spans.push((pos, pos + header.len, assigned, last, header.record_count));
         pos += header.len;
-        assigned += header.record_count as u64;
+        assigned = last;
     }
 
     let stamped = Bytes::from(stamped);
     let batches = spans
         .into_iter()
-        .map(|(from, to, base, count)| StreamBatch {
+        .map(|(from, to, base, last, count)| StreamBatch {
             base_offset: base,
-            last_offset: base + count as u64,
+            last_offset: last,
             count,
             payload: stamped.slice(from..to),
         })
         .collect();
 
-    (stamped, batches)
+    Ok((stamped, batches))
 }
 
 fn collect_records(
@@ -1174,7 +1039,7 @@ fn collect_records(
         }
 
         for stream_record in record::decode_batches(&batch.payload)? {
-            let offset = stream_record.offset.record_offset();
+            let offset = stream_record.offset;
             if offset < start {
                 continue;
             }
@@ -1203,25 +1068,20 @@ fn collect_records(
     })
 }
 
-pub(crate) fn live_start_offset(stream: &dyn Stream) -> u64 {
-    let start = stream.start_offset();
-    if start == u64::MAX { 0 } else { start }
-}
-
 async fn read_back_timestamp(stream: &dyn Stream) -> Result<i64, ServiceError> {
     let end = stream.confirm_offset();
-    if end <= live_start_offset(stream) {
+    if end <= stream.start_offset().await? {
         return Ok(0);
     }
 
     let fetch = stream
-        .fetch(FetchContext::default(), end - 1, end, TAIL_MAX_BYTES)
+        .fetch(FetchContext::default(), end - 1, end, LAST_RECORD_BYTES)
         .await?;
     let Some(tail) = fetch.records.last() else {
         return Ok(0);
     };
 
-    let headers = record::batch_headers(&tail.payload)?;
+    let headers = record::batch_headers(&batches_of(&tail.payload)?)?;
     Ok(headers
         .iter()
         .filter(|h| h.log_append_time)
@@ -1237,13 +1097,13 @@ async fn await_durable(pendings: Vec<PendingAppend>) -> Result<(), s3stream::Err
     Ok(())
 }
 
-fn stream_offsets(stream_id: u64, stream: &dyn Stream) -> LogOffsets {
-    LogOffsets {
-        stream_id,
-        start_offset: OffsetToken::of_record_offset(live_start_offset(stream)),
+async fn stream_offsets(stream: &dyn Stream) -> Result<LogOffsets, ServiceError> {
+    Ok(LogOffsets {
+        stream_id: stream.stream_id(),
+        start_offset: OffsetToken::of_record_offset(stream.start_offset().await?),
         next_offset: OffsetToken::of_record_offset(stream.confirm_offset()),
         submitted_offset: OffsetToken::of_record_offset(stream.next_offset()),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1264,29 +1124,25 @@ mod tests {
     }
 
     #[test]
-    fn tail_cache_contiguity_and_eviction() {
-        let mut tail = TailCache::default();
-        tail.record_append(&[batch(0, &["a", "b"])]);
-        assert_eq!(tail.tail_batches(1).unwrap().len(), 1);
-        assert!(tail.tail_batches(2).is_none());
+    fn stored_batches_are_views_into_the_stored_payload() {
+        let batches = vec![batch(0, &["aa"]), batch(1, &["bb", "cc"])];
+        let controls = [Control::StreamSeq("7".into())];
+        let unframed: Bytes = [&batches[0].payload[..], &batches[1].payload[..]]
+            .concat()
+            .into();
 
-        tail.record_append(&[batch(0, &["x"])]);
-        assert_eq!(tail.recent_records, 2);
+        for payload in [unframed, framed(&controls, &batches)] {
+            let buffer = payload.as_ptr_range();
 
-        tail.record_append(&[batch(2, &["c"])]);
-        assert_eq!(tail.tail_batches(0).unwrap().len(), 2);
-        assert_eq!(tail.tail_batches(2).unwrap().len(), 1);
+            let stored = stored_batches(batches.clone(), &payload).unwrap();
 
-        tail.record_append(&[batch(10, &["j"])]);
-        assert!(tail.tail_batches(0).is_none());
-        assert_eq!(tail.tail_batches(10).unwrap()[0].base_offset, 10);
-
-        let many: Vec<StreamBatch> = (0..TAIL_MAX_RECORDS as u64 + 10)
-            .map(|i| batch(11 + i, &["r"]))
-            .collect();
-        tail.record_append(&many);
-        assert!(tail.recent_records <= TAIL_MAX_RECORDS);
-        assert!(tail.recent.len() <= TAIL_MAX_RECORDS);
+            for (stored, batch) in stored.iter().zip(&batches) {
+                assert!(buffer.contains(&stored.payload.as_ptr()));
+                assert_eq!(stored.payload, batch.payload);
+                assert_eq!(stored.base_offset, batch.base_offset);
+                assert_eq!(stored.last_offset, batch.last_offset);
+            }
+        }
     }
 
     #[test]
@@ -1326,7 +1182,7 @@ mod tests {
         let headers = parse_batches(&payload).unwrap();
         assert_eq!(headers.len(), 2);
 
-        let (stored, stamped) = stamp_batches(&payload, &headers, 100, 7);
+        let (stored, stamped) = stamp_batches(&payload, &headers, 100, 7).unwrap();
         assert_eq!(stored.len(), payload.len());
         assert_eq!(
             stamped
@@ -1344,11 +1200,11 @@ mod tests {
         );
 
         let decoded = record::decode_batches(&stamped[1].payload).unwrap();
-        assert_eq!(decoded[0].offset.record_offset(), 102);
+        assert_eq!(decoded[0].offset, 102);
         assert_eq!(decoded[0].record.value.as_deref(), Some(&b"c"[..]));
 
         let all = record::decode_batches(&stored).unwrap();
-        let offsets: Vec<u64> = all.iter().map(|r| r.offset.record_offset()).collect();
+        let offsets: Vec<u64> = all.iter().map(|r| r.offset).collect();
         assert_eq!(offsets, [100, 101, 102]);
 
         assert!(parse_batches(&Bytes::new()).is_err());

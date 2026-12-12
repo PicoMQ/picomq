@@ -11,11 +11,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use picomq_metadata::{CommandSink, LocalSink};
+use picomq_core::record::LogRecord;
+use picomq_core::topic::TopicId;
+use picomq_metadata::{CommandSink, MemoryStore};
 use picomq_server::wal::ObjectWal;
 use picomq_server::{
-    AppendCommand, CommittedOffset, CreateCommand, JoinInput, LogRecord, MemberFence, Membership,
-    NodeConfig, OffsetCommit, OffsetToken, Partition, PicoNode, TopicId,
+    AppendCommand, CommittedOffset, CreateCommand, JoinInput, MemberFence, Membership, NodeConfig,
+    OffsetCommit, OffsetToken, Partition, PicoNode,
 };
 use s3stream::{MemoryObjectStorage, ObjectStorageTrait};
 
@@ -54,17 +56,17 @@ where
 }
 
 async fn start_node() -> PicoNode {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let sink: Arc<dyn CommandSink> = Arc::new(sink);
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(0));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(1));
     let config = NodeConfig {
-        node_id: 1,
+        node_id: Some(1),
         node_epoch: 1,
         ..Default::default()
     };
     let wal = ObjectWal::new(&config.cluster_id, &config.engine.wal_config, wal_storage);
-    PicoNode::start(config, sink, views, object_storage, Arc::new(wal))
+    PicoNode::start(config, sink, lookup, object_storage, Arc::new(wal))
         .await
         .unwrap()
 }
@@ -98,17 +100,8 @@ async fn run_gate(total: u64) {
         (create_rss - base_rss) * 1024.0 / total as f64
     );
 
-    {
-        let view = node.views().load();
-        assert_eq!(view.state.kv().len() as u64, 4 * total);
-        assert!(view.state.kv_bytes() > 0);
-        println!(
-            "kv entries: {}, kv bytes: {} ({:.0} B/stream)",
-            view.state.kv().len(),
-            view.state.kv_bytes(),
-            view.state.kv_bytes() as f64 / total as f64
-        );
-    }
+    let counts = node.metadata().lookup().counts().await.unwrap();
+    assert_eq!(counts.topics, total);
 
     // Phase 2: publish one durable record to every stream.
     let started = Instant::now();

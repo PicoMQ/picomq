@@ -90,12 +90,30 @@ pub enum OutputFormat {
 pub(crate) struct Counters {
     bytes: AtomicU64,
     records: AtomicU64,
+    unavailable: AtomicU64,
+    errors: AtomicU64,
 }
 
 impl Counters {
     pub(crate) fn add(&self, bytes: u64, records: u64) {
         self.bytes.fetch_add(bytes, Ordering::Relaxed);
         self.records.fetch_add(records, Ordering::Relaxed);
+    }
+
+    pub(crate) fn add_unavailable(&self) {
+        self.unavailable.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn unavailable(&self) -> u64 {
+        self.unavailable.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn add_error(&self) -> u64 {
+        self.errors.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn errors(&self) -> u64 {
+        self.errors.load(Ordering::Relaxed)
     }
 
     pub(crate) fn snapshot(&self) -> (u64, u64) {
@@ -108,6 +126,8 @@ impl Counters {
     pub(crate) fn reset(&self) {
         self.bytes.store(0, Ordering::Relaxed);
         self.records.store(0, Ordering::Relaxed);
+        self.unavailable.store(0, Ordering::Relaxed);
+        self.errors.store(0, Ordering::Relaxed);
     }
 }
 
@@ -174,6 +194,42 @@ fn rate(bytes: u64, records: u64, over: Duration) -> String {
     )
 }
 
+pub(crate) const LAST_READS: Duration = Duration::from_secs(1);
+const SENT_MARK: &[u8; 8] = b"picosent";
+const SENT_LEN: usize = 16;
+
+pub(crate) fn now_micros() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_micros() as u64)
+}
+
+pub(crate) fn sent_record(size: usize) -> Option<bytes::Bytes> {
+    if size < SENT_LEN {
+        return None;
+    }
+
+    let mut body = vec![0u8; size];
+    body[..8].copy_from_slice(SENT_MARK);
+    body[8..SENT_LEN].copy_from_slice(&now_micros().to_be_bytes());
+    Some(body.into())
+}
+
+pub(crate) fn sent_micros(body: &[u8]) -> Option<u64> {
+    if body.len() < SENT_LEN || &body[..8] != SENT_MARK {
+        return None;
+    }
+
+    let micros = body[8..SENT_LEN].try_into().expect("8 bytes");
+    Some(u64::from_be_bytes(micros))
+}
+
+pub(crate) fn delivery_histogram() -> SyncHistogram<u64> {
+    hdrhistogram::Histogram::<u64>::new_with_bounds(1, 600_000_000, 3)
+        .expect("histogram bounds")
+        .into()
+}
+
 fn millis(micros: u64) -> String {
     format!("{:.2}ms", micros as f64 / 1000.0)
 }
@@ -191,6 +247,7 @@ pub(crate) fn emit(
     args: &BenchArgs,
     protocol: &str,
     latency: &SyncHistogram<u64>,
+    delivery: &SyncHistogram<u64>,
     write: &Counters,
     read: &Counters,
     elapsed: Duration,
@@ -208,7 +265,30 @@ pub(crate) fn emit(
             millis(latency.value_at_quantile(0.999)),
             millis(latency.max()),
         ));
+        if write.unavailable() > 0 {
+            note(format!(
+                "Appends answered 503 and sent again: {}",
+                write.unavailable()
+            ));
+        }
         note(summary("Read", read_bytes, read_records, elapsed));
+        if read.errors() > 0 {
+            note(format!(
+                "Read errors the readers went on after: {}",
+                read.errors()
+            ));
+        }
+        if !delivery.is_empty() {
+            note(format!(
+                "Delivery latency, send to read: p50 {} p90 {} p99 {} p99.9 {} max {} ({} records)",
+                millis(delivery.value_at_quantile(0.5)),
+                millis(delivery.value_at_quantile(0.9)),
+                millis(delivery.value_at_quantile(0.99)),
+                millis(delivery.value_at_quantile(0.999)),
+                millis(delivery.max()),
+                delivery.len(),
+            ));
+        }
         return;
     }
 
@@ -231,12 +311,20 @@ pub(crate) fn emit(
             "p99_ms": latency.value_at_quantile(0.99) as f64 / 1000.0,
             "p999_ms": latency.value_at_quantile(0.999) as f64 / 1000.0,
             "max_ms": latency.max() as f64 / 1000.0,
+            "unavailable": write.unavailable(),
         },
         "read": {
             "mib_per_sec": read_bytes as f64 / (1024.0 * 1024.0) / secs,
             "records_per_sec": read_records as f64 / secs,
             "bytes": read_bytes,
             "records": read_records,
+            "delivery_p50_ms": delivery.value_at_quantile(0.5) as f64 / 1000.0,
+            "delivery_p90_ms": delivery.value_at_quantile(0.9) as f64 / 1000.0,
+            "delivery_p99_ms": delivery.value_at_quantile(0.99) as f64 / 1000.0,
+            "delivery_p999_ms": delivery.value_at_quantile(0.999) as f64 / 1000.0,
+            "delivery_max_ms": delivery.max() as f64 / 1000.0,
+            "delivery_records": delivery.len(),
+            "errors": read.errors(),
         },
     });
     println!("{}", serde_json::to_string_pretty(&body).expect("json"));

@@ -4,16 +4,17 @@
 //! companions (`next_offset`, `closed`, producer epoch and expected/received
 //! seq) so handlers never parse messages.
 
+use picomq_core::record::RecordError;
+use picomq_core::topic::TopicError;
 use picomq_metadata::MetadataError;
 
-use crate::record::RecordError;
 use crate::types::OffsetToken;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
     NotFound,
     Conflict,
-    /// The stream is moving to another node. HTTP: 409. Kafka:
+    /// The stream's shard is held by another node, or is changing hands. HTTP: 409. Kafka:
     /// `NOT_LEADER_OR_FOLLOWER`, so clients refresh metadata and retry.
     Transferring,
     Closed,
@@ -114,10 +115,30 @@ impl From<RecordError> for ServiceError {
     }
 }
 
+impl From<TopicError> for ServiceError {
+    fn from(error: TopicError) -> Self {
+        let kind = match error {
+            TopicError::EmptyName | TopicError::ReservedName => ErrorKind::InvalidName,
+            TopicError::ZeroRetention
+            | TopicError::ClosePartitioned
+            | TopicError::Shrink(_)
+            | TopicError::TooManyPartitions
+            | TopicError::PartitionLimit
+            | TopicError::Owners
+            | TopicError::EmptyBody => ErrorKind::BadRequest,
+            TopicError::Closed => ErrorKind::Closed,
+            TopicError::Conflict => ErrorKind::Conflict,
+            TopicError::MatchFailed { .. } => ErrorKind::MatchFailed,
+        };
+
+        Self::with_message(kind, None, false, error.to_string())
+    }
+}
+
 impl From<MetadataError> for ServiceError {
     fn from(error: MetadataError) -> Self {
         match error {
-            MetadataError::Unavailable { .. } => {
+            MetadataError::Unavailable { .. } | MetadataError::ShutDown => {
                 Self::with_message(ErrorKind::Unavailable, None, false, error.to_string())
             }
             other => other.to_stream_error().into(),
@@ -128,14 +149,45 @@ impl From<MetadataError> for ServiceError {
 impl From<s3stream::Error> for ServiceError {
     fn from(e: s3stream::Error) -> Self {
         let kind = match e {
-            s3stream::Error::Fenced { .. } | s3stream::Error::Closed { .. } => {
-                ErrorKind::Transferring
-            }
-            s3stream::Error::NotExist { .. } => ErrorKind::NotFound,
+            s3stream::Error::ShardFenced { .. }
+            | s3stream::Error::NotServed { .. }
+            | s3stream::Error::Closed { .. } => ErrorKind::Transferring,
             s3stream::Error::OffsetOutOfRange { .. } => ErrorKind::BadRequest,
             _ => ErrorKind::Internal,
         };
 
         Self::with_message(kind, None, false, e.to_string())
+    }
+}
+
+pub fn at_offset(error: TopicError, next: OffsetToken) -> ServiceError {
+    let closed = error == TopicError::Closed;
+
+    ServiceError {
+        next_offset: Some(next),
+        closed,
+        ..error.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn topic_errors_keep_their_status_and_message() {
+        let invalid = ServiceError::from(TopicError::ReservedName);
+        assert_eq!(invalid.kind, ErrorKind::InvalidName);
+        assert_eq!(invalid.message, "the _ namespace is reserved");
+
+        let closed = at_offset(TopicError::Closed, OffsetToken::of_record_offset(7));
+        assert_eq!(closed.kind, ErrorKind::Closed);
+        assert_eq!(closed.message, "Closed");
+        assert!(closed.closed);
+
+        let empty = at_offset(TopicError::EmptyBody, OffsetToken::of_record_offset(7));
+        assert_eq!(empty.message, "Empty body");
+        assert_eq!(empty.next_offset, Some(OffsetToken::of_record_offset(7)));
+        assert!(!empty.closed);
     }
 }

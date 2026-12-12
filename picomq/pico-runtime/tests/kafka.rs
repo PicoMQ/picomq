@@ -22,7 +22,7 @@ fn loopback() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
-fn config(dir: &Path, node_epoch: i64) -> ServerConfig {
+fn config(dir: &Path, node_epoch: u64) -> ServerConfig {
     ServerConfig {
         node_epoch,
         addr: loopback(),
@@ -41,7 +41,7 @@ fn config(dir: &Path, node_epoch: i64) -> ServerConfig {
     }
 }
 
-async fn broker(dir: &Path, node_epoch: i64) -> (PicoServer, String) {
+async fn broker(dir: &Path, node_epoch: u64) -> (PicoServer, String) {
     let server = picomq_runtime::start(config(dir, node_epoch))
         .await
         .unwrap();

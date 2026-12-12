@@ -1,10 +1,10 @@
 use std::future::Future;
 
-use picomq_metadata::ObjectSpan;
+use picomq_core::record::{self, StreamRecord};
+use picomq_core::topic::Extent;
 
 use crate::error::ServiceError;
 use crate::log::Log;
-use crate::record::{self, StreamRecord};
 use crate::service::S3StreamService;
 use crate::types::StreamBatch;
 
@@ -19,7 +19,7 @@ impl S3StreamService {
     ) -> Result<Option<StreamRecord>, ServiceError> {
         let watermarks = self.watermarks(log).await?;
         let floor =
-            written_from(&self.object_spans(log)?, timestamp_ms).max(watermarks.log_start_offset);
+            written_from(&self.extents(log).await?, timestamp_ms).max(watermarks.log_start_offset);
         let mut cursor = first_batch_reaching(
             floor,
             watermarks.high_watermark,
@@ -62,7 +62,7 @@ impl S3StreamService {
     ) -> Result<Option<StreamRecord>, ServiceError> {
         let watermarks = self.watermarks(log).await?;
         let start = watermarks.log_start_offset;
-        let spans = self.object_spans(log)?;
+        let spans = self.extents(log).await?;
         let committed = spans
             .last()
             .map_or(start, |span| span.end_offset)
@@ -114,7 +114,7 @@ impl S3StreamService {
                 }
 
                 for record in live_records(batch, log_start)? {
-                    let offset = record.offset.record_offset();
+                    let offset = record.offset;
                     if offset < from || offset >= to {
                         continue;
                     }
@@ -132,12 +132,12 @@ impl S3StreamService {
 }
 
 fn replaces(record: &StreamRecord, best: &StreamRecord) -> bool {
-    let (timestamp, offset) = (record.record.timestamp_ms, record.offset.record_offset());
-    let (best_timestamp, best_offset) = (best.record.timestamp_ms, best.offset.record_offset());
+    let (timestamp, offset) = (record.record.timestamp_ms, record.offset);
+    let (best_timestamp, best_offset) = (best.record.timestamp_ms, best.offset);
     timestamp > best_timestamp || (timestamp == best_timestamp && offset < best_offset)
 }
 
-fn written_from(spans: &[ObjectSpan], timestamp_ms: i64) -> u64 {
+fn written_from(spans: &[Extent], timestamp_ms: i64) -> u64 {
     match spans.iter().find(|span| span.last_write_ms >= timestamp_ms) {
         Some(span) => span.start_offset,
         None => spans.last().map_or(0, |span| span.end_offset),
@@ -190,7 +190,7 @@ fn max_timestamp(batch: &StreamBatch) -> Result<i64, ServiceError> {
 fn live_records(batch: &StreamBatch, log_start: u64) -> Result<Vec<StreamRecord>, ServiceError> {
     Ok(record::decode_batches(&batch.payload)?
         .into_iter()
-        .filter(|record| record.offset.record_offset() >= log_start)
+        .filter(|record| record.offset >= log_start)
         .collect())
 }
 
@@ -198,8 +198,9 @@ fn live_records(batch: &StreamBatch, log_start: u64) -> Result<Vec<StreamRecord>
 mod tests {
     use bytes::Bytes;
 
+    use picomq_core::record::{LogRecord, encode_batch};
+
     use super::*;
-    use crate::record::{LogRecord, encode_batch};
 
     #[test]
     fn the_newest_timestamp_covers_every_batch_in_a_payload() {
@@ -250,8 +251,8 @@ mod tests {
         (found, probes)
     }
 
-    fn span(start_offset: u64, end_offset: u64, last_write_ms: i64) -> ObjectSpan {
-        ObjectSpan {
+    fn span(start_offset: u64, end_offset: u64, last_write_ms: i64) -> Extent {
+        Extent {
             start_offset,
             end_offset,
             bytes: 1,

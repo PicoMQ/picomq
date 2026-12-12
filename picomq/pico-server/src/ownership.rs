@@ -1,34 +1,51 @@
 //! Log ownership: which node serves a log (the HTTP layer turns a remote
 //! owner into a 307 redirect).
 //!
-//! [`MetadataOwnershipService`] reads the owner from the published metadata
-//! view. The decision table:
+//! A log's stream belongs to a shard, and a shard has one owner: its live
+//! holder, or the node a free shard is assigned to. The decision table:
 //!
-//! 1. log not registered → local (create lands here).
-//! 2. pending transfer to a live node → the transfer target.
-//! 3. opened, or placed on a live node → the owning node.
-//! 4. owner fenced or never placed → local.
+//! 1. partition of a topic that does not exist → local (create lands on
+//!    this node).
+//! 2. this node owns the shard → local. A free shard is taken on first use.
+//! 3. another node owns the shard → remote.
+//! 4. the shard has no owner → unavailable. A fenced node's shard has none
+//!    until its WAL is replayed. A request for it is refused until then,
+//!    and Kafka clients are told there is no leader yet.
+//!
+//! A group that does not exist yet has no stream, but it has a shard, worked
+//! out from its name. Its log is located by that shard, so every node sends
+//! the group's first request to the same node. A node that served it itself
+//! would send a client from node to node for as long as the group is not
+//! there.
 
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use picomq_metadata::ViewPublisher;
-use s3stream::StreamState;
+use picomq_metadata::{Local, Lookup};
 
 use crate::error::ServiceError;
 use crate::log::Log;
 use crate::service::S3StreamService;
-use crate::types::{NodeMeta, Owner};
+use crate::shards::Shards;
+use crate::types::{Location, LogStream, NodeMeta, Owner};
 
 #[async_trait]
 pub trait OwnershipService: Send + Sync {
     async fn owner_of(&self, log: &Log) -> Result<Owner, ServiceError>;
 
+    async fn owners_of(&self, logs: &[Log]) -> Result<Vec<Owner>, ServiceError> {
+        let mut owners = Vec::with_capacity(logs.len());
+        for log in logs {
+            owners.push(self.owner_of(log).await?);
+        }
+        Ok(owners)
+    }
+
     fn local_node(&self) -> NodeMeta;
 }
 
 pub struct MetadataOwnershipService {
-    views: Arc<ViewPublisher>,
+    lookup: Arc<Lookup>,
     node_id: i32,
     http_address: String,
     service: Arc<S3StreamService>,
@@ -36,16 +53,51 @@ pub struct MetadataOwnershipService {
 
 impl MetadataOwnershipService {
     pub fn new(
-        views: Arc<ViewPublisher>,
+        lookup: Arc<Lookup>,
         node_id: i32,
         http_address: String,
         service: Arc<S3StreamService>,
     ) -> Self {
         Self {
-            views,
+            lookup,
             node_id,
             http_address,
             service,
+        }
+    }
+
+    fn owner(&self, local: &Local, log: &Log, log_stream: Option<LogStream>) -> Owner {
+        let Some(LogStream {
+            stream_id,
+            shard_id,
+        }) = log_stream
+        else {
+            let location = match log {
+                Log::Partition(_) => Location::Local,
+                Log::Group(name) => self.location(local, self.service.group_shard(name)),
+            };
+            return Owner {
+                stream_id: None,
+                epoch: 0,
+                location,
+            };
+        };
+
+        Owner {
+            stream_id: Some(stream_id),
+            epoch: local.shard(shard_id).epoch,
+            location: self.location(local, shard_id),
+        }
+    }
+
+    fn location(&self, local: &Local, shard_id: u64) -> Location {
+        match Shards::owner(local, shard_id) {
+            Some(owner) if owner == self.node_id => Location::Local,
+            Some(node_id) => Location::Remote {
+                node_id,
+                address: local.get_node_address(node_id).map(str::to_owned),
+            },
+            None => Location::Unavailable,
         }
     }
 }
@@ -53,61 +105,18 @@ impl MetadataOwnershipService {
 #[async_trait]
 impl OwnershipService for MetadataOwnershipService {
     async fn owner_of(&self, log: &Log) -> Result<Owner, ServiceError> {
-        let Some(stream_id) = self.service.stream_id(log)? else {
-            return Ok(Owner::local(None, -1));
-        };
-        let view = self.views.load();
-        let epoch = view
-            .state
-            .streams()
-            .get(&stream_id)
-            .map(|row| row.epoch)
-            .unwrap_or(-1);
+        let log_stream = self.service.log_stream(log).await?;
+        Ok(self.owner(&self.lookup.local(), log, log_stream))
+    }
 
-        let pending = view
-            .state
-            .pending_transfers()
-            .get(&stream_id)
-            .filter(|pending| {
-                view.state
-                    .nodes()
-                    .get(&pending.to_node)
-                    .is_some_and(|node| !node.fenced)
-            });
-        if let Some(pending) = pending {
-            if pending.to_node == self.node_id {
-                return Ok(Owner::local(Some(stream_id), epoch));
-            }
-            return Ok(match view.state.get_node_address(pending.to_node) {
-                Some(address) => {
-                    Owner::remote(stream_id, epoch, pending.to_node, address.to_owned())
-                }
-                None => Owner::local(Some(stream_id), epoch),
-            });
-        }
-
-        let Some(row) = view.state.streams().get(&stream_id).copied() else {
-            return Ok(Owner::local(Some(stream_id), epoch));
-        };
-        let owner_live = view
-            .state
-            .nodes()
-            .get(&row.node_id)
-            .is_some_and(|node| !node.fenced);
-        let routable = owner_live && (row.state == StreamState::Opened || row.node_id != -1);
-        if !routable || row.node_id == self.node_id {
-            return Ok(Owner::local(Some(stream_id), epoch));
-        }
-
-        match view.state.get_node_address(row.node_id) {
-            Some(address) if !address.is_empty() => Ok(Owner::remote(
-                stream_id,
-                epoch,
-                row.node_id,
-                address.to_owned(),
-            )),
-            _ => Ok(Owner::local(Some(stream_id), epoch)),
-        }
+    async fn owners_of(&self, logs: &[Log]) -> Result<Vec<Owner>, ServiceError> {
+        let log_streams = self.service.log_streams(logs).await?;
+        let local = self.lookup.local();
+        Ok(logs
+            .iter()
+            .zip(log_streams)
+            .map(|(log, log_stream)| self.owner(&local, log, log_stream))
+            .collect())
     }
 
     fn local_node(&self) -> NodeMeta {

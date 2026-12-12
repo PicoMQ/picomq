@@ -194,11 +194,7 @@ pub fn sse_data_event(records: &[SequencedRecord], next_seq: u64) -> Bytes {
     let json = encode_json_read(records);
     let json = String::from_utf8(json.to_vec()).expect("json is utf-8");
     let mut out = format!("event: data\nid: {next_seq}\n");
-    for line in crate::sse::lines(&json) {
-        out.push_str("data:");
-        out.push_str(line);
-        out.push('\n');
-    }
+    crate::sse::push_data(&mut out, &json);
     out.push('\n');
     Bytes::from(out)
 }
@@ -211,7 +207,10 @@ pub fn sse_control_event(next_seq: u64, up_to_date: bool, closed: bool) -> Bytes
         node.insert("closed".into(), json!(true));
     }
     let json = serde_json::to_string(&Value::Object(node)).expect("json encode");
-    Bytes::from(format!("event: control\nid: {next_seq}\ndata:{json}\n\n"))
+    let mut out = format!("event: control\nid: {next_seq}\n");
+    crate::sse::push_data(&mut out, &json);
+    out.push('\n');
+    Bytes::from(out)
 }
 
 #[derive(Debug, Clone)]

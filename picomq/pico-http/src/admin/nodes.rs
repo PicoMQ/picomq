@@ -6,10 +6,13 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use picomq_auth::Operation;
-use picomq_metadata::{MetadataState, NodeRow};
+use picomq_listener::CONNECTION_BYTES;
+use picomq_metadata::{Membership, NodeRow};
+use picomq_metrics::{Gauges, MemoryGauge};
+use s3stream::Budget;
 use serde_json::{Value, json};
 
-use super::{AdminState, offsets};
+use super::{AdminState, offsets, overview, topics};
 use crate::common::{error_response, gate, json_body, service_error};
 use crate::forward::served_by;
 use crate::paging::Paging;
@@ -21,6 +24,8 @@ pub(crate) fn routes() -> Router<AdminState> {
         .route("/admin/nodes/{id}", get(node).post(update_node))
         .route("/admin/nodes/{id}/metrics", get(node_metrics))
         .route("/admin/nodes/{id}/offsets", post(offsets::owned_offsets))
+        .route("/admin/nodes/{id}/usage", post(overview::node_usage))
+        .route("/admin/nodes/{id}/size", post(topics::node_size))
 }
 
 async fn nodes(State(state): State<AdminState>, uri: Uri, headers: HeaderMap) -> Response {
@@ -34,15 +39,24 @@ async fn nodes(State(state): State<AdminState>, uri: Uri, headers: HeaderMap) ->
     {
         return *response;
     }
-    let paging = match Paging::from_query(&uri, &["fenced"]) {
+    let paging = match Paging::from_query(&uri, &["membership"]) {
         Ok(paging) => paging,
         Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
     };
-    let fenced = match paging.filter("fenced") {
+    let membership = match paging.filter("membership") {
         None => None,
-        Some("true") => Some(true),
-        Some("false") => Some(false),
-        Some(_) => return error_response(StatusCode::BAD_REQUEST, "fenced must be true or false"),
+        Some(name) => match Membership::ALL
+            .into_iter()
+            .find(|each| each.as_str() == name)
+        {
+            Some(membership) => Some(membership),
+            None => {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "membership must be joining, active or fenced",
+                );
+            }
+        },
     };
     let after = match paging.after_as::<i32>() {
         Ok(after) => after,
@@ -50,11 +64,13 @@ async fn nodes(State(state): State<AdminState>, uri: Uri, headers: HeaderMap) ->
     };
 
     let page = state.node.nodes(after, paging.limit, |_, node| {
-        fenced.is_none_or(|fenced| node.fenced == fenced)
+        membership.is_none_or(|membership| node.membership == membership)
     });
-    let local_id = state.node.config().node_id;
-    let view = state.node.views().load();
-    paging.reply(page, |_, node| node_json(&view.state, node, local_id))
+    let local_id = state.node.node_id();
+    let counts = state.node.shard_counts();
+    paging.reply(page, |id, node| {
+        node_json(node, local_id, counts.get(id).copied().unwrap_or(0))
+    })
 }
 
 async fn node(
@@ -79,13 +95,7 @@ async fn node(
             format!("node {id} is not registered"),
         );
     };
-    let view = state.node.views().load();
-    let local_id = state.node.config().node_id;
-    (
-        StatusCode::OK,
-        Json(node_json(&view.state, &node, local_id)),
-    )
-        .into_response()
+    (StatusCode::OK, Json(node_json_for(&state, &node))).into_response()
 }
 
 async fn metrics(State(state): State<AdminState>, headers: HeaderMap) -> Response {
@@ -119,10 +129,44 @@ async fn node_metrics(
         return *response;
     }
 
-    if id == state.node.config().node_id {
+    if id == state.node.node_id() {
         return rendered(&state);
     }
     state.forward_to(id, request).await
+}
+
+fn gauges(state: &AdminState) -> Gauges {
+    let node = &state.node;
+    let memory = node.memory();
+    let gauge = |(holder, budget): (&'static str, Budget)| MemoryGauge {
+        holder,
+        used: budget.used,
+        limit: budget.limit,
+    };
+
+    Gauges {
+        shards_served: node.shards_served() as u64,
+        open_streams: memory.engine.open_stream_count as u64,
+        wal_uploads: memory.engine.wal_uploads as u64,
+        memory: memory
+            .budgets()
+            .into_iter()
+            .chain(connections(state))
+            .map(gauge)
+            .collect(),
+        resident: picomq_common::memory::resident(),
+        allocated: picomq_common::memory::allocated(),
+    }
+}
+
+fn connections(state: &AdminState) -> Option<(&'static str, Budget)> {
+    let connections = state.connections.as_ref()?;
+    let budget = Budget {
+        used: connections.count() as u64 * CONNECTION_BYTES,
+        limit: connections.limit() as u64 * CONNECTION_BYTES,
+    };
+
+    Some(("connections", budget))
 }
 
 fn rendered(state: &AdminState) -> Response {
@@ -132,7 +176,7 @@ fn rendered(state: &AdminState) -> Response {
 
     let response = (
         [(header::CONTENT_TYPE, "text/plain; version=0.0.4")],
-        metrics.render(state.node.logs_owned()),
+        metrics.render(&gauges(state)),
     )
         .into_response();
     served_by(&state.node, response)
@@ -169,20 +213,18 @@ async fn update_node(
     };
 
     match state.node.set_slots(id, slots).await {
-        Ok(node) => {
-            let view = state.node.views().load();
-            let local_id = state.node.config().node_id;
-            (
-                StatusCode::OK,
-                Json(node_json(&view.state, &node, local_id)),
-            )
-                .into_response()
-        }
+        Ok(node) => (StatusCode::OK, Json(node_json_for(&state, &node))).into_response(),
         Err(error) => service_error(error),
     }
 }
 
-fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
+fn node_json_for(state: &AdminState, node: &NodeRow) -> Value {
+    let counts = state.node.shard_counts();
+    let shards = counts.get(&node.node_id).copied().unwrap_or(0);
+    node_json(node, state.node.node_id(), shards)
+}
+
+fn node_json(node: &NodeRow, local_id: i32, shards: u64) -> Value {
     json!({
         "nodeId": node.node_id,
         "nodeEpoch": node.epoch,
@@ -193,8 +235,7 @@ fn node_json(state: &MetadataState, node: &NodeRow, local_id: i32) -> Value {
         },
         "slots": node.slots,
         "local": node.node_id == local_id,
-        "openingCount": state.opening_count(node.node_id),
-        "placedCount": state.placed_count(node.node_id),
-        "fenced": node.fenced,
+        "shardCount": shards,
+        "membership": node.membership.as_str(),
     })
 }

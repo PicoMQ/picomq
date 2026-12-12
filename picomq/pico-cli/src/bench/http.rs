@@ -10,12 +10,17 @@ use picomq_client::{
     ClientError, CreateOptions, DsClient, Live, PicoClient, Protocol, ReadLimits, StreamApi,
 };
 
-use super::{BenchArgs, Counters, Schedule, emit, report_progress};
+use super::{
+    BenchArgs, Counters, LAST_READS, Schedule, delivery_histogram, emit, now_micros,
+    report_progress, sent_micros, sent_record,
+};
 use crate::io::note;
 use crate::stream::Target;
 
 const READ_BYTES: u64 = 4 * 1024 * 1024;
 const READ_IDLE_BACKOFF: Duration = Duration::from_millis(10);
+const UNAVAILABLE_BACKOFF: Duration = Duration::from_millis(200);
+const SETUP: usize = 64;
 
 enum Client {
     Pico(PicoClient),
@@ -40,6 +45,46 @@ impl Client {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Setup {
+    Create(&'static str),
+    Delete,
+}
+
+async fn setup(
+    clients: &[Arc<Client>],
+    names: &Arc<Vec<String>>,
+    step: Setup,
+) -> Result<(), ClientError> {
+    let workers: Vec<_> = (0..SETUP.min(names.len()))
+        .map(|worker| {
+            let client = clients[worker % clients.len()].clone();
+            let names = names.clone();
+            tokio::spawn(async move {
+                for name in names.iter().skip(worker).step_by(SETUP) {
+                    match step {
+                        Setup::Create(content_type) => {
+                            client
+                                .api()
+                                .create(name, &CreateOptions::new(content_type))
+                                .await?;
+                        }
+                        Setup::Delete => {
+                            client.api().delete(name).await?;
+                        }
+                    }
+                }
+                Ok::<(), ClientError>(())
+            })
+        })
+        .collect();
+    for worker in workers {
+        worker.await.expect("setup worker")?;
+    }
+
+    Ok(())
+}
+
 struct Payload {
     records: Vec<Bytes>,
     content_type: &'static str,
@@ -48,6 +93,18 @@ struct Payload {
 }
 
 impl Payload {
+    fn sent_records(&self) -> Vec<Bytes> {
+        let mut records = self.records.clone();
+        let stamped = match self.content_type {
+            "application/octet-stream" => sent_record(records[0].len()),
+            _ => None,
+        };
+        if let Some(stamped) = stamped {
+            records[0] = stamped;
+        }
+        records
+    }
+
     fn build(protocol: Protocol, record_size: usize, batch: usize) -> Self {
         let record_size = record_size.max(1);
         let batch = batch.max(1);
@@ -107,15 +164,12 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
             .map(|d| d.as_millis())
             .unwrap_or_default()
     );
-    let names: Vec<String> = (0..streams)
-        .map(|i| format!("/bench/{run_id}-{i}"))
-        .collect();
-    for name in &names {
-        clients[0]
-            .api()
-            .create(name, &CreateOptions::new(payload.content_type))
-            .await?;
-    }
+    let names: Arc<Vec<String>> = Arc::new(
+        (0..streams)
+            .map(|i| format!("/bench/{run_id}-{i}"))
+            .collect(),
+    );
+    setup(&clients, &names, Setup::Create(payload.content_type)).await?;
     note(format!(
         "created {} stream{} for {} bench",
         names.len(),
@@ -132,17 +186,20 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
         .expect("histogram bounds")
         .into();
 
+    let mut delivery = delivery_histogram();
+
     let readers: Vec<_> = if args.no_read {
         Vec::new()
     } else {
-        names
-            .iter()
-            .enumerate()
-            .map(|(i, name)| {
+        let pool = args.in_flight.max(1).min(names.len());
+        (0..pool)
+            .map(|i| {
+                let share: Vec<String> = names.iter().skip(i).step_by(pool).cloned().collect();
                 tokio::spawn(reader(
                     clients[i % clients.len()].clone(),
-                    name.clone(),
+                    share,
                     read.clone(),
+                    delivery.recorder(),
                     stop.clone(),
                 ))
             })
@@ -182,9 +239,13 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
     } else {
         (0..workers)
             .map(|i| {
+                let share: Vec<String> = match workers >= names.len() {
+                    true => vec![names[i % names.len()].clone()],
+                    false => names.iter().skip(i).step_by(workers).cloned().collect(),
+                };
                 tokio::spawn(writer(
                     clients[i % clients.len()].clone(),
-                    names[i % names.len()].clone(),
+                    share,
                     payload.clone(),
                     latency.recorder(),
                     write.clone(),
@@ -202,6 +263,8 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
         read.reset();
         latency.refresh_timeout(Duration::from_millis(200));
         latency.reset();
+        delivery.refresh_timeout(Duration::from_millis(200));
+        delivery.reset();
         note(format!("warmup of {}s discarded", args.warmup));
     }
 
@@ -211,23 +274,34 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
     for writer in writers {
         let _ = writer.await;
     }
+    let elapsed = measured_from.elapsed();
+    if !readers.is_empty() {
+        tokio::time::sleep(LAST_READS).await;
+    }
     stop.store(true, Ordering::Relaxed);
     for reader in readers {
+        reader.abort();
         let _ = reader.await;
     }
 
-    let elapsed = measured_from.elapsed();
     latency.refresh_timeout(Duration::from_millis(500));
+    delivery.refresh_timeout(Duration::from_millis(500));
     let failed = failure.lock().unwrap().take();
     if let Some(error) = &failed {
         note(format!("append failed: {error}"));
     }
-    emit(&args, protocol.as_str(), &latency, &write, &read, elapsed);
+    emit(
+        &args,
+        protocol.as_str(),
+        &latency,
+        &delivery,
+        &write,
+        &read,
+        elapsed,
+    );
 
     if !args.keep {
-        for name in &names {
-            clients[0].api().delete(name).await?;
-        }
+        setup(&clients, &names, Setup::Delete).await?;
     }
 
     Ok(if failed.is_some() { 1 } else { 0 })
@@ -236,7 +310,7 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
 #[allow(clippy::too_many_arguments)]
 async fn writer(
     client: Arc<Client>,
-    name: String,
+    names: Vec<String>,
     payload: Arc<Payload>,
     mut latency: Recorder<u64>,
     write: Arc<Counters>,
@@ -246,8 +320,8 @@ async fn writer(
 ) {
     let request_bytes: u64 = payload.records.iter().map(|r| r.len() as u64).sum();
 
-    while Instant::now() < schedule.deadline {
-        if failure.lock().unwrap().is_some() {
+    for name in names.iter().cycle() {
+        if Instant::now() >= schedule.deadline || failure.lock().unwrap().is_some() {
             return;
         }
 
@@ -260,17 +334,27 @@ async fn writer(
             }
         }
 
+        let records = payload.sent_records();
         let start = Instant::now();
-        let result = match client.as_ref() {
-            Client::Pico(client) => {
-                client
-                    .append(&name, None, &payload.records, payload.content_type)
-                    .await
-            }
-            Client::Ds(client) => {
-                client
-                    .append(&name, None, &payload.records, payload.content_type)
-                    .await
+        let result = loop {
+            let result = match client.as_ref() {
+                Client::Pico(client) => {
+                    client
+                        .append(name, None, &records, payload.content_type)
+                        .await
+                }
+                Client::Ds(client) => {
+                    client
+                        .append(name, None, &records, payload.content_type)
+                        .await
+                }
+            };
+            match result {
+                Err(error) if error.status == 503 && Instant::now() < schedule.deadline => {
+                    write.add_unavailable();
+                    tokio::time::sleep(UNAVAILABLE_BACKOFF).await;
+                }
+                result => break result,
             }
         };
         match result {
@@ -371,33 +455,55 @@ async fn producer_writer(
     let _ = producer.close().await;
 }
 
-async fn reader(client: Arc<Client>, name: String, read: Arc<Counters>, stop: Arc<AtomicBool>) {
+async fn reader(
+    client: Arc<Client>,
+    names: Vec<String>,
+    read: Arc<Counters>,
+    mut delivery: Recorder<u64>,
+    stop: Arc<AtomicBool>,
+) {
     let api = client.api();
-    let mut next = api.beginning();
+    let mut positions: Vec<_> = names.iter().map(|_| api.beginning()).collect();
+    let live = match names.len() {
+        1 => Live::LongPoll,
+        _ => Live::Off,
+    };
 
     while !stop.load(Ordering::Relaxed) {
-        match api
-            .read(&name, None, &next, Live::Off, ReadLimits::bytes(READ_BYTES))
-            .await
-        {
-            Ok(page) => {
-                let bytes: u64 = page
-                    .records
-                    .iter()
-                    .map(|r| r.body.as_ref().map_or(0, |body| body.len() as u64))
-                    .sum();
-                read.add(bytes, page.records.len() as u64);
-                next = page.next;
-                if page.records.is_empty() {
-                    tokio::time::sleep(READ_IDLE_BACKOFF).await;
-                }
-            }
-            Err(error) => {
-                if !stop.load(Ordering::Relaxed) {
-                    note(format!("read failed: {error}"));
-                }
+        let mut idle = true;
+        for (name, next) in names.iter().zip(positions.iter_mut()) {
+            if stop.load(Ordering::Relaxed) {
                 return;
             }
+
+            match api
+                .read(name, None, next, live, ReadLimits::bytes(READ_BYTES))
+                .await
+            {
+                Ok(page) => {
+                    let now = now_micros();
+                    let mut bytes = 0u64;
+                    for body in page.records.iter().filter_map(|r| r.body.as_ref()) {
+                        bytes += body.len() as u64;
+                        if let Some(sent) = sent_micros(body) {
+                            let _ = delivery.record(now.saturating_sub(sent).max(1));
+                        }
+                    }
+                    read.add(bytes, page.records.len() as u64);
+                    idle &= page.records.is_empty();
+                    *next = page.next;
+                }
+                Err(error) => {
+                    if !stop.load(Ordering::Relaxed) {
+                        note(format!("read failed: {error}"));
+                    }
+                    return;
+                }
+            }
+        }
+
+        if idle && live == Live::Off {
+            tokio::time::sleep(READ_IDLE_BACKOFF).await;
         }
     }
 }

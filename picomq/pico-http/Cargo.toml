@@ -11,11 +11,15 @@ repository.workspace = true
 picomq-protocol = { workspace = true }
 picomq-server = { workspace = true }
 picomq-common = { workspace = true }
+picomq-core = { workspace = true }
 picomq-auth = { workspace = true }
 picomq-metadata = { workspace = true }
 picomq-listener = { workspace = true }
 s3stream = { workspace = true }
 axum = { workspace = true, features = ["http2"] }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+tower = { workspace = true }
 bytes = { workspace = true }
 tokio = { workspace = true }
 tokio-stream = { workspace = true }

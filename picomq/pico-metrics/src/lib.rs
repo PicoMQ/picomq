@@ -2,6 +2,8 @@ mod histogram;
 mod instruments;
 mod text;
 
+pub use text::{Gauges, MemoryGauge};
+
 use instruments::{INSTRUMENTS, Instruments};
 
 pub use instruments::{
@@ -28,7 +30,7 @@ impl Metrics {
         }
     }
 
-    pub fn render(&self, logs_owned: u64) -> String {
-        text::render(self.instruments, logs_owned)
+    pub fn render(&self, gauges: &Gauges) -> String {
+        text::render(self.instruments, gauges)
     }
 }

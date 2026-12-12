@@ -75,10 +75,19 @@ impl Cluster {
             (node["nodeId"] == id).then(|| {
                 (
                     node["nodeEpoch"].as_i64().unwrap_or_default(),
-                    node["fenced"] == true,
+                    node["membership"] == "fenced",
                 )
             })
         })
+    }
+
+    // The row of a fenced node is removed once its shards are recovered,
+    // which can be within milliseconds of the fence.
+    async fn left(&self, asker: usize, id: i64, epoch: i64) -> bool {
+        match self.row(asker, id).await {
+            None => true,
+            Some((seen, fenced)) => seen == epoch && fenced,
+        }
     }
 
     async fn both_ready(&self) {
@@ -140,8 +149,8 @@ async fn a_paused_node_loses_no_acknowledged_write() {
     tokio::time::sleep(Duration::from_secs(2)).await;
 
     cluster.compose("pause pico2");
-    eventually("node 2 to be fenced", Duration::from_secs(60), || async {
-        cluster.row(1, 2).await == Some((epoch, true))
+    eventually("node 2 to leave", Duration::from_secs(60), || async {
+        cluster.left(1, 2, epoch).await
     })
     .await;
     tokio::time::sleep(Duration::from_secs(3)).await;
@@ -172,17 +181,13 @@ async fn a_paused_leader_does_not_fence_the_node_that_replaced_it() {
     let leader = cluster.leader().await;
     let survivor = 3 - leader;
     let (survivor_epoch, _) = cluster.row(survivor, survivor as i64).await.unwrap();
+    let (leader_epoch, _) = cluster.row(survivor, leader as i64).await.unwrap();
 
     cluster.compose(&format!("pause pico{leader}"));
     eventually(
-        "the paused leader to be fenced",
+        "the paused leader to leave",
         Duration::from_secs(90),
-        || async {
-            cluster
-                .row(survivor, leader as i64)
-                .await
-                .is_some_and(|(_, fenced)| fenced)
-        },
+        || async { cluster.left(survivor, leader as i64, leader_epoch).await },
     )
     .await;
     cluster.compose(&format!("unpause pico{leader}"));
@@ -239,13 +244,13 @@ async fn a_stopped_node_hands_off_at_once() {
 
     cluster.compose("stop pico2");
     let stopped = Instant::now();
-    eventually("node 2 to be fenced", Duration::from_secs(60), || async {
-        cluster.row(1, 2).await == Some((epoch, true))
+    eventually("node 2 to leave", Duration::from_secs(60), || async {
+        cluster.left(1, 2, epoch).await
     })
     .await;
     assert!(
         stopped.elapsed() < Duration::from_secs(2),
-        "a clean stop fences at once, not after the node timeout"
+        "a node that stops cleanly leaves at once, not after the node timeout"
     );
 
     cluster.compose("start pico2");

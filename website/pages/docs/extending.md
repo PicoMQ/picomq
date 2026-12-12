@@ -1,6 +1,6 @@
 # Protocol facades
 
-Reference for `Topics`, the internal API every protocol is built on. Pico, Durable Streams and Kafka are facades over it: parse the wire, call `Topics`, encode the result. Partitions, logs, the engine, the metadata log and the stored record format are not a facade's concern.
+Reference for `Topics`, the internal API every protocol is built on. Pico, Durable Streams and Kafka are facades over it: parse the wire, call `Topics`, encode the result. Partitions, logs, the engine, the metadata store and the stored record format are not a facade's concern.
 
 <div class="pico-diagram">
 <svg viewBox="0 0 720 250" width="720" role="img" aria-label="Three facades, Pico, Durable Streams and Kafka, plus a slot for yours, each call Topics, which owns names, partitions, producers, offsets and RecordBatch v2 encoding, and writes through the s3stream engine.">

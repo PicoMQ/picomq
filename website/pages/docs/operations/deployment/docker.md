@@ -10,7 +10,7 @@ One node with SQLite and a local directory is a complete deployment, suitable fo
 pico serve --meta-url sqlite:./data/meta.db --storage=-2@file://./objects
 ```
 
-Durability follows the storage. With `file://` the data is as durable as that disk. Pointing the same single node at S3 gives object store durability without running Postgres, since SQLite only limits how many nodes can share the metadata log, one.
+Durability follows the storage. With `file://` the data is as durable as that disk. Pointing the same single node at S3 gives object store durability without running Postgres, since SQLite only limits how many nodes can share the metadata, one.
 
 ## Cluster
 

@@ -5,13 +5,13 @@ use axum::routing::get;
 use axum::{Json, Router};
 use bytes::Bytes;
 use picomq_auth::Operation;
+use picomq_core::topic::Topic;
 use picomq_protocol::config::{ConfigUpdate, TopicConfig};
 use picomq_protocol::pico::CT_JSON;
-use picomq_server::{Topic, UpdateTopicCommand};
+use picomq_server::UpdateTopicCommand;
 use serde_json::json;
 
 use super::{CommonState, service_error};
-use crate::route::route;
 
 pub fn router() -> Router<CommonState> {
     Router::new().route("/_streams/{*name}", get(get_config).patch(patch_config))
@@ -31,17 +31,7 @@ async fn get_config(
         Ok(name) => name,
         Err(response) => return *response,
     };
-    if let Some(response) = route(
-        state.ownership.as_ref(),
-        &state.topics,
-        state.mode,
-        &method,
-        &uri,
-        &name,
-        Some(0),
-    )
-    .await
-    {
+    if let Some(response) = state.routing().route(&method, &uri, &name, Some(0)).await {
         return response;
     }
     match state.topics.get(&name).await {
@@ -66,17 +56,7 @@ async fn patch_config(
         Ok(name) => name,
         Err(response) => return *response,
     };
-    if let Some(response) = route(
-        state.ownership.as_ref(),
-        &state.topics,
-        state.mode,
-        &method,
-        &uri,
-        &name,
-        Some(0),
-    )
-    .await
-    {
+    if let Some(response) = state.routing().route(&method, &uri, &name, Some(0)).await {
         return response;
     }
     let update = match ConfigUpdate::decode(name.to_string(), &body) {

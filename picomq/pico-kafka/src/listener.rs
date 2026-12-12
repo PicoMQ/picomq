@@ -7,14 +7,15 @@ use std::time::Duration;
 use bytes::Bytes;
 use kafka_protocol::messages::ApiKey;
 use picomq_auth::AuthPrincipal;
-use picomq_listener::{Listener, Reader, Stream, Writer};
+use picomq_listener::{Busy, Connection, Listener, Reader, Stream, Writer};
+use picomq_server::{RequestMemory, Reservation};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tracing::{debug, warn};
 
 use crate::KafkaError;
 use crate::broker::BrokerContext;
 use crate::dispatch::{dispatch, request_context};
-use crate::frame::{read_frame, write_frame};
+use crate::frame::{read_frame_body, read_frame_size, write_frame};
 use crate::handlers::{HandlerError, HandlerOutcome};
 use crate::sasl::{self, Answer, Session};
 
@@ -22,17 +23,23 @@ use crate::sasl::{self, Answer, Session};
 pub struct ListenerConfig {
     pub max_request_bytes: usize,
     pub max_in_flight: usize,
+    pub max_in_flight_bytes: usize,
     pub max_frame_before_auth: usize,
     pub idle_before_auth: Duration,
+    /// How long a frame may stop moving, in or out, before its connection
+    /// is closed. Its bytes stay reserved until then.
+    pub frame_idle: Duration,
 }
 
 impl Default for ListenerConfig {
     fn default() -> Self {
         Self {
             max_request_bytes: 4 * 1024 * 1024,
-            max_in_flight: 16,
+            max_in_flight: 1024,
+            max_in_flight_bytes: 4 * 1024 * 1024,
             max_frame_before_auth: 512 * 1024,
             idle_before_auth: Duration::from_secs(600),
+            frame_idle: Duration::from_secs(30),
         }
     }
 }
@@ -43,9 +50,58 @@ enum Reply {
     Close,
 }
 
+struct Permit {
+    reservation: Arc<Reservation>,
+    _in_flight: OwnedSemaphorePermit,
+    _in_flight_bytes: Reservation,
+    _busy: Option<Busy>,
+}
+
 struct Slot {
     reply: Reply,
-    _permit: OwnedSemaphorePermit,
+    _permit: Permit,
+}
+
+struct InFlight {
+    requests: Arc<Semaphore>,
+    bytes: RequestMemory,
+}
+
+// A connection that has not authenticated reserves nothing of the node's
+// request memory, so `requests` is `None` for it. Its frames are held to
+// `max_frame_before_auth` and its own `InFlight`.
+async fn read_request(
+    reader: &mut Reader,
+    requests: Option<&RequestMemory>,
+    in_flight: &InFlight,
+    max_bytes: usize,
+    frame_idle: Duration,
+    connection: Option<&Arc<Connection>>,
+) -> Result<(Bytes, Permit), KafkaError> {
+    let request = in_flight
+        .requests
+        .clone()
+        .acquire_owned()
+        .await
+        .expect("connection semaphore never closes");
+    let size = read_frame_size(reader, max_bytes).await?;
+    let busy = connection.map(Connection::busy);
+    let in_flight_bytes = in_flight.bytes.reserve(size).await;
+    // The body is read only after its bytes are reserved. Until then the
+    // connection is not read, which is what holds the client back.
+    let reservation = match requests {
+        Some(requests) => requests.reserve(size).await,
+        None => Reservation::default(),
+    };
+    let body = read_frame_body(reader, size, frame_idle).await?;
+
+    let permit = Permit {
+        reservation: Arc::new(reservation),
+        _in_flight: request,
+        _in_flight_bytes: in_flight_bytes,
+        _busy: busy,
+    };
+    Ok((body.freeze(), permit))
 }
 
 const PRODUCE_API_KEY: i16 = 0;
@@ -110,14 +166,18 @@ async fn serve_connection(
     broker: Arc<BrokerContext>,
     config: ListenerConfig,
 ) -> Result<(), KafkaError> {
+    let connection = socket.connection();
     let (read_half, write_half) = socket.into_split();
     let (response_tx, response_rx) = mpsc::channel(config.max_in_flight.max(1));
-    let in_flight = Arc::new(Semaphore::new(config.max_in_flight.max(1)));
 
-    let mut writer = tokio::spawn(run_ordered_writer(write_half, response_rx));
+    let mut writer = tokio::spawn(run_ordered_writer(
+        write_half,
+        response_rx,
+        config.frame_idle,
+    ));
 
     tokio::select! {
-        result = run_reader(read_half, response_tx, client_host, broker, config, in_flight) => {
+        result = run_reader(read_half, response_tx, client_host, broker, config, connection) => {
             // EOF or read error: let in-flight responses drain, then stop.
             let _ = writer.await;
             result
@@ -135,7 +195,7 @@ async fn run_reader(
     client_host: Arc<str>,
     broker: Arc<BrokerContext>,
     config: ListenerConfig,
-    in_flight: Arc<Semaphore>,
+    connection: Option<Arc<Connection>>,
 ) -> Result<(), KafkaError> {
     let (produce_tx, produce_rx) = mpsc::channel(config.max_in_flight.max(1));
     tokio::spawn(run_produce_worker(
@@ -145,26 +205,35 @@ async fn run_reader(
         broker.clone(),
     ));
 
+    let in_flight = InFlight {
+        requests: Arc::new(Semaphore::new(config.max_in_flight.max(1))),
+        bytes: RequestMemory::new(config.max_in_flight_bytes as u64),
+    };
+    let idle = config.frame_idle;
     let mut session = broker.authorizer.clone().map(Session::new);
     let mut sequence = 0u64;
     loop {
-        let permit = in_flight
-            .clone()
-            .acquire_owned()
-            .await
-            .expect("connection semaphore never closes");
-        let frame = match &session {
-            Some(session) if session.principal().is_none() => {
-                let limit = config.max_frame_before_auth.min(config.max_request_bytes);
-                let read = read_frame(&mut read_half, limit);
-                match tokio::time::timeout(config.idle_before_auth, read).await {
-                    Ok(frame) => frame?,
-                    Err(_) => return Ok(()),
-                }
-            }
-            _ => read_frame(&mut read_half, config.max_request_bytes).await?,
+        let unauthenticated = matches!(&session, Some(session) if session.principal().is_none());
+        let (requests, limit) = match unauthenticated {
+            true => (
+                None,
+                config.max_frame_before_auth.min(config.max_request_bytes),
+            ),
+            false => (Some(broker.requests.as_ref()), config.max_request_bytes),
         };
-        let body = frame.freeze();
+        let read = read_request(
+            &mut read_half,
+            requests,
+            &in_flight,
+            limit,
+            idle,
+            connection.as_ref(),
+        );
+        let (body, permit) = tokio::select! {
+            request = read => request?,
+            () = Connection::closed(connection.as_deref()) => return Ok(()),
+            () = tokio::time::sleep(config.idle_before_auth), if unauthenticated => return Ok(()),
+        };
         let seq = sequence;
         sequence += 1;
 
@@ -173,7 +242,9 @@ async fn run_reader(
             let answer = if session.awaits_raw_token() {
                 Some(session.authenticate_raw(&body).await)
             } else if api_key.is_some_and(sasl::is_sasl) {
-                let Ok((req, rest)) = request_context(&body, None, &client_host) else {
+                let Ok((req, rest)) =
+                    request_context(&body, None, &client_host, &permit.reservation)
+                else {
                     send(&response_tx, seq, permit, Reply::Close).await;
                     return Ok(());
                 };
@@ -204,7 +275,7 @@ async fn run_reader(
                 continue;
             }
         } else if api_key.is_some_and(sasl::is_sasl) {
-            let reply = match request_context(&body, None, &client_host) {
+            let reply = match request_context(&body, None, &client_host, &permit.reservation) {
                 Ok((req, _)) => Reply::Frame(sasl::illegal_state(&req)),
                 Err(_) => Reply::Close,
             };
@@ -237,7 +308,9 @@ async fn run_reader(
         let broker = broker.clone();
         let client_host = client_host.clone();
         tokio::spawn(async move {
-            let reply = to_reply(dispatch(&broker, principal, &client_host, &body).await).await;
+            let answer =
+                dispatch(&broker, principal, &client_host, &body, &permit.reservation).await;
+            let reply = to_reply(answer).await;
             let _ = tx
                 .send((
                     seq,
@@ -251,12 +324,7 @@ async fn run_reader(
     }
 }
 
-async fn send(
-    response_tx: &mpsc::Sender<(u64, Slot)>,
-    seq: u64,
-    permit: OwnedSemaphorePermit,
-    reply: Reply,
-) {
+async fn send(response_tx: &mpsc::Sender<(u64, Slot)>, seq: u64, permit: Permit, reply: Reply) {
     let slot = Slot {
         reply,
         _permit: permit,
@@ -265,13 +333,13 @@ async fn send(
 }
 
 async fn run_produce_worker(
-    mut produce_rx: mpsc::Receiver<(u64, Bytes, Option<AuthPrincipal>, OwnedSemaphorePermit)>,
+    mut produce_rx: mpsc::Receiver<(u64, Bytes, Option<AuthPrincipal>, Permit)>,
     response_tx: mpsc::Sender<(u64, Slot)>,
     client_host: Arc<str>,
     broker: Arc<BrokerContext>,
 ) {
     while let Some((seq, body, principal, permit)) = produce_rx.recv().await {
-        match dispatch(&broker, principal, &client_host, &body).await {
+        match dispatch(&broker, principal, &client_host, &body, &permit.reservation).await {
             Ok(HandlerOutcome::Deferred(deferred)) => {
                 let tx = response_tx.clone();
                 tokio::spawn(async move {
@@ -307,7 +375,11 @@ async fn run_produce_worker(
     }
 }
 
-async fn run_ordered_writer(mut write_half: Writer, mut response_rx: mpsc::Receiver<(u64, Slot)>) {
+async fn run_ordered_writer(
+    mut write_half: Writer,
+    mut response_rx: mpsc::Receiver<(u64, Slot)>,
+    frame_idle: Duration,
+) {
     let mut next_sequence = 0u64;
     let mut pending = BTreeMap::new();
     while let Some((sequence, slot)) = response_rx.recv().await {
@@ -315,7 +387,10 @@ async fn run_ordered_writer(mut write_half: Writer, mut response_rx: mpsc::Recei
         while let Some(slot) = pending.remove(&next_sequence) {
             match slot.reply {
                 Reply::Frame(frame) => {
-                    if write_frame(&mut write_half, &frame).await.is_err() {
+                    if write_frame(&mut write_half, &frame, frame_idle)
+                        .await
+                        .is_err()
+                    {
                         return;
                     }
                 }

@@ -13,9 +13,14 @@ use rdkafka::config::ClientConfig;
 use rdkafka::consumer::{Consumer, StreamConsumer};
 use rdkafka::producer::{FutureProducer, FutureRecord};
 
-use super::{BenchArgs, Counters, Schedule, emit, report_progress};
+use super::{
+    BenchArgs, Counters, LAST_READS, Schedule, delivery_histogram, emit, now_micros,
+    report_progress,
+};
 use crate::io::note;
 use crate::stream::Target;
+
+const READ_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 struct Bootstrap {
     address: String,
@@ -97,6 +102,8 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
         .expect("histogram bounds")
         .into();
 
+    let mut delivery = delivery_histogram();
+
     let readers: Vec<_> = if args.no_read {
         Vec::new()
     } else {
@@ -109,6 +116,7 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
                     topic.clone(),
                     partitions,
                     read.clone(),
+                    delivery.recorder(),
                     stop.clone(),
                 )))
             })
@@ -153,6 +161,8 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
         read.reset();
         latency.refresh_timeout(Duration::from_millis(200));
         latency.reset();
+        delivery.refresh_timeout(Duration::from_millis(200));
+        delivery.reset();
         note(format!("warmup of {}s discarded", args.warmup));
     }
 
@@ -162,18 +172,22 @@ pub(super) async fn run(endpoint: &Target, args: BenchArgs) -> Result<i32, Clien
     for writer in writers {
         let _ = writer.await;
     }
+    let elapsed = measured_from.elapsed();
+    if !readers.is_empty() {
+        tokio::time::sleep(LAST_READS).await;
+    }
     stop.store(true, Ordering::Relaxed);
     for reader in readers {
         let _ = reader.await;
     }
 
-    let elapsed = measured_from.elapsed();
     latency.refresh_timeout(Duration::from_millis(500));
+    delivery.refresh_timeout(Duration::from_millis(500));
     let failed = failure.lock().unwrap().take();
     if let Some(error) = &failed {
         note(format!("produce failed: {error}"));
     }
-    emit(&args, "kafka", &latency, &write, &read, elapsed);
+    emit(&args, "kafka", &latency, &delivery, &write, &read, elapsed);
 
     if !args.keep {
         delete_topics(bootstrap, &topics).await?;
@@ -342,6 +356,7 @@ async fn reader(
     topic: String,
     partitions: i32,
     read: Arc<Counters>,
+    mut delivery: Recorder<u64>,
     stop: Arc<AtomicBool>,
 ) {
     let mut assignment = rdkafka::TopicPartitionList::new();
@@ -362,12 +377,16 @@ async fn reader(
             Ok(Ok(message)) => {
                 let bytes = message.payload().map(|p| p.len() as u64).unwrap_or(0);
                 read.add(bytes, 1);
+                if let Some(sent) = message.timestamp().to_millis() {
+                    let micros = now_micros().saturating_sub(sent.max(0) as u64 * 1000);
+                    let _ = delivery.record(micros.max(1));
+                }
             }
             Ok(Err(error)) => {
-                if !stop.load(Ordering::Relaxed) {
+                if read.add_error() == 0 && !stop.load(Ordering::Relaxed) {
                     note(format!("read failed: {error}"));
                 }
-                return;
+                tokio::time::sleep(READ_ERROR_BACKOFF).await;
             }
             Err(_) => {}
         }

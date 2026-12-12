@@ -77,6 +77,12 @@ variable "task_memory" {
   default = 1024
 }
 
+variable "wal_upload_interval_ms" {
+  description = "Uploads what a node has in its WAL this often even when little was written, so a quiet node's WAL stays short and its recovery fast."
+  type        = number
+  default     = 60000
+}
+
 variable "force_destroy" {
   type    = bool
   default = false

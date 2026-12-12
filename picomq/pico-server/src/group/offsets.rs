@@ -6,9 +6,9 @@
 use std::collections::BTreeMap;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
+use picomq_core::topic::TopicId;
 
 use crate::partition::Partition;
-use crate::topic::TopicId;
 
 const MAGIC: &[u8; 4] = b"PGS3";
 const KIND_DELTA: u8 = 0;

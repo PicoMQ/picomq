@@ -22,10 +22,9 @@ export interface TopicDetail extends Topic {
 export interface Partition {
   index: number
   streamId: number | null
+  shard: number | null
   ownerNodeId: number | null
   epoch: number | null
-  state: 'opened' | 'closed' | null
-  pendingTransfer: { fromNode: number; toNode: number } | null
   startOffset: number | null
   nextOffset: number | null
   current: boolean
