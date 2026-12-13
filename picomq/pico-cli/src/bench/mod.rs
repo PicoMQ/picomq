@@ -21,7 +21,7 @@ use hdrhistogram::sync::SyncHistogram;
 use picomq_client::ClientError;
 use serde_json::json;
 
-use crate::io::note;
+use crate::io::{note, out};
 use crate::stream::{ProtocolArg, Target};
 
 #[derive(Debug, Args)]
@@ -327,5 +327,5 @@ pub(crate) fn emit(
             "errors": read.errors(),
         },
     });
-    println!("{}", serde_json::to_string_pretty(&body).expect("json"));
+    out(serde_json::to_string_pretty(&body).expect("json"));
 }

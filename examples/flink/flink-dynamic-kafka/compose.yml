@@ -23,6 +23,12 @@ services:
       - "9092:9092"
     restart: unless-stopped
 
+  output:
+    image: busybox:1.37.0
+    command: ["chmod", "0777", "/out"]
+    volumes:
+      - ./out:/out
+
   flink:
     build:
       context: ./flink-job
@@ -32,6 +38,8 @@ services:
     depends_on:
       pico:
         condition: service_started
+      output:
+        condition: service_completed_successfully
     environment:
       JOB_MANAGER_RPC_ADDRESS: flink
       PICO_HTTP: http://pico:4437
@@ -49,6 +57,8 @@ services:
     depends_on:
       flink:
         condition: service_started
+      output:
+        condition: service_completed_successfully
     environment:
       JOB_MANAGER_RPC_ADDRESS: flink
       TASK_MANAGER_NUMBER_OF_TASK_SLOTS: "1"

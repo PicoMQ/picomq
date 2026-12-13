@@ -10,7 +10,7 @@ use picomq_client::{
     ReadLimits, TopicConfig,
 };
 
-use crate::io::{note, print_record, stdin_records};
+use crate::io::{note, out, print_record, stdin_records};
 
 const LS_PAGE: u64 = 1_000;
 
@@ -258,13 +258,16 @@ pub async fn run(endpoint: &Target, command: StreamCommand) -> Result<i32, Clien
                 note("not found");
                 return Ok(1);
             };
-            println!(
+            out(format!(
                 "content_type={}",
                 head.content_type.as_deref().unwrap_or("-")
-            );
-            println!("closed={}", head.closed);
-            println!("ttl={}", or_dash(head.ttl_seconds));
-            println!("expires_at={}", head.expires_at.as_deref().unwrap_or("-"));
+            ));
+            out(format!("closed={}", head.closed));
+            out(format!("ttl={}", or_dash(head.ttl_seconds)));
+            out(format!(
+                "expires_at={}",
+                head.expires_at.as_deref().unwrap_or("-")
+            ));
             print_config(&config);
         }
         StreamCommand::Alter {
@@ -286,14 +289,14 @@ pub async fn run(endpoint: &Target, command: StreamCommand) -> Result<i32, Clien
                 note("not found");
                 return Ok(1);
             };
-            println!(
+            out(format!(
                 "partitions={} start={} next={} closed={} type={}",
                 head.partitions,
                 head.start.as_deref().unwrap_or("-"),
                 head.next.as_deref().unwrap_or("-"),
                 head.closed,
                 head.content_type.as_deref().unwrap_or("-")
-            );
+            ));
         }
         StreamCommand::Append {
             stream,
@@ -397,10 +400,10 @@ pub async fn run(endpoint: &Target, command: StreamCommand) -> Result<i32, Clien
                     if limit > 0 && listed == limit {
                         break 'pages;
                     }
-                    println!(
+                    out(format!(
                         "{} partitions={} closed={}",
                         stream.name, stream.partitions, stream.closed
-                    );
+                    ));
                     listed += 1;
                 }
 
@@ -437,13 +440,16 @@ pub async fn run(endpoint: &Target, command: StreamCommand) -> Result<i32, Clien
 }
 
 fn print_config(config: &TopicConfig) {
-    println!("partitions={}", config.partitions);
-    println!("retention.ms={}", or_dash(config.retention_ms));
-    println!("retention.bytes={}", or_dash(config.retention_bytes));
-    println!(
+    out(format!("partitions={}", config.partitions));
+    out(format!("retention.ms={}", or_dash(config.retention_ms)));
+    out(format!(
+        "retention.bytes={}",
+        or_dash(config.retention_bytes)
+    ));
+    out(format!(
         "kafka_topic={}",
         config.kafka_topic.as_deref().unwrap_or("-")
-    );
+    ));
 }
 
 fn or_dash(value: Option<u64>) -> String {

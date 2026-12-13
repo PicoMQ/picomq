@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use clap::{Args, Subcommand};
 use serde::{Deserialize, Serialize};
 
+use crate::io::{note, out};
 use crate::stream::{Endpoint, ProtocolArg};
 
 /// The file's contents. Unknown keys are rejected so a typo is reported rather
@@ -124,12 +125,12 @@ pub struct SetArgs {
 pub fn run(command: ConfigCommand, flags: &Endpoint) -> Result<i32, String> {
     match command {
         ConfigCommand::Path => {
-            println!("{}", path()?.display());
+            out(format!("{}", path()?.display()));
         }
         ConfigCommand::Ls => {
             let config = load()?;
             if config.profiles.is_empty() {
-                eprintln!("no profiles; add one with `pico --endpoint <url> config set <name>`");
+                note("no profiles, add one with `pico --endpoint <url> config set <name>`");
                 return Ok(0);
             }
             for (name, profile) in &config.profiles {
@@ -138,7 +139,7 @@ pub fn run(command: ConfigCommand, flags: &Endpoint) -> Result<i32, String> {
                 } else {
                     ""
                 };
-                println!("{name}{default}\t{}", describe(profile));
+                out(format!("{name}{default}\t{}", describe(profile)));
             }
         }
         ConfigCommand::Get { profile } => {
@@ -151,7 +152,7 @@ pub fn run(command: ConfigCommand, flags: &Endpoint) -> Result<i32, String> {
                 .profiles
                 .get(&name)
                 .ok_or_else(|| format!("no profile named `{name}`"))?;
-            println!("{name}\t{}", describe(found));
+            out(format!("{name}\t{}", describe(found)));
         }
         ConfigCommand::Set(args) => {
             if flags.endpoint.is_none()
@@ -184,7 +185,11 @@ pub fn run(command: ConfigCommand, flags: &Endpoint) -> Result<i32, String> {
                 config.default_profile = Some(args.profile.clone());
             }
             let path = save(&config)?;
-            eprintln!("saved profile `{}` to {}", args.profile, path.display());
+            note(format!(
+                "saved profile `{}` to {}",
+                args.profile,
+                path.display()
+            ));
         }
         ConfigCommand::Rm { profile } => {
             let mut config = load()?;
@@ -195,7 +200,7 @@ pub fn run(command: ConfigCommand, flags: &Endpoint) -> Result<i32, String> {
                 config.default_profile = None;
             }
             save(&config)?;
-            eprintln!("removed profile `{profile}`");
+            note(format!("removed profile `{profile}`"));
         }
         ConfigCommand::Use { profile } => {
             let mut config = load()?;
@@ -204,7 +209,7 @@ pub fn run(command: ConfigCommand, flags: &Endpoint) -> Result<i32, String> {
             }
             config.default_profile = Some(profile.clone());
             save(&config)?;
-            eprintln!("default profile is now `{profile}`");
+            note(format!("default profile is now `{profile}`"));
         }
     }
     Ok(0)

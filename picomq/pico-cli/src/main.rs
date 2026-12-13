@@ -18,6 +18,7 @@ use crate::admin::AdminArgs;
 use crate::auth::AuthCommand;
 use crate::bench::BenchArgs;
 use crate::config::ConfigCommand;
+use crate::io::{note, out};
 use crate::serve::ServeArgs;
 use crate::stream::{Endpoint, StreamCommand};
 
@@ -92,7 +93,7 @@ async fn main() {
     match run(cli).await {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("pico: {error}");
+            note(format!("pico: {error}"));
             std::process::exit(1);
         }
     }
@@ -124,26 +125,26 @@ async fn run(cli: Cli) -> Result<i32, Box<dyn std::error::Error>> {
             let config = args.into_config(target.protocol)?;
             let scheme = config.scheme();
             let server = picomq_runtime::start(config).await?;
-            println!(
+            out(format!(
                 "serving on {scheme}://{} (advertised {})",
                 server.local_addr(),
                 server.base_url()
-            );
-            println!("kafka on {}", server.kafka_addr());
+            ));
+            out(format!("kafka on {}", server.kafka_addr()));
             if let Some(admin) = server.admin_addr() {
-                println!("admin on {scheme}://{admin}");
+                out(format!("admin on {scheme}://{admin}"));
             }
             let mut state = server.state();
             let code = tokio::select! {
                 signal = shutdown_signal() => {
                     signal?;
-                    println!("shutting down");
+                    out("shutting down");
                     0
                 }
                 stopped = state.wait_for(|state| *state != NodeState::Running) => {
                     match stopped.map(|state| *state) {
-                        Ok(NodeState::Fenced) => eprintln!("this node left the cluster, shutting down"),
-                        _ => eprintln!("this node can no longer keep its records, shutting down"),
+                        Ok(NodeState::Fenced) => note("this node left the cluster, shutting down"),
+                        _ => note("this node can no longer keep its records, shutting down"),
                     }
                     1
                 }
