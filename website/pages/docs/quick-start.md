@@ -16,7 +16,7 @@ This puts `pico` in `~/.cargo/bin`, which cargo adds to the `PATH`. To build wit
 ## Run a node
 
 ```bash
-# single node: SQLite metadata log, local object storage
+# single node: SQLite metadata, local object storage
 pico serve \
     --meta-url sqlite:./data/meta.db \
     --storage=-2@file://./objects

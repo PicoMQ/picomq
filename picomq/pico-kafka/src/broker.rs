@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use picomq_auth::Authorizer;
-use picomq_metadata::{MetadataNodeHandle, ViewPublisher};
+use picomq_metadata::{Lookup, MetadataNodeHandle};
 use picomq_server::{
-    GroupCoordinator, MetadataOwnershipService, PicoNode, S3StreamService, Topics,
+    GroupCoordinator, MetadataOwnershipService, PicoNode, RequestMemory, S3StreamService, Topics,
 };
+
+use crate::probe::Probe;
 
 /// Shared broker state wired from a running Pico node.
 #[derive(Clone)]
@@ -13,25 +15,36 @@ pub struct BrokerContext {
     pub cluster_id: String,
     pub topics: Arc<Topics>,
     pub ownership: Arc<MetadataOwnershipService>,
-    pub views: Arc<ViewPublisher>,
+    pub lookup: Arc<Lookup>,
     pub metadata: MetadataNodeHandle,
     pub groups: Arc<GroupCoordinator>,
     pub service: Arc<S3StreamService>,
+    pub requests: Arc<RequestMemory>,
     pub authorizer: Option<Arc<Authorizer>>,
+    pub probe: Option<Arc<Probe>>,
 }
 
 impl BrokerContext {
     pub fn new(node: &PicoNode, authorizer: Option<Arc<Authorizer>>) -> Self {
         Self {
             authorizer,
-            node_id: node.config().node_id,
+            probe: None,
+            node_id: node.node_id(),
             cluster_id: node.config().cluster_id.clone(),
             topics: node.topics(),
             ownership: node.ownership(),
-            views: node.views(),
+            lookup: node.lookup(),
             metadata: node.metadata().clone(),
             groups: node.groups(),
             service: node.service(),
+            requests: node.requests(),
+        }
+    }
+
+    pub fn with_probe(self, probe: Arc<Probe>) -> Self {
+        Self {
+            probe: Some(probe),
+            ..self
         }
     }
 

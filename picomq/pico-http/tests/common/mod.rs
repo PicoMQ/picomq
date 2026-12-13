@@ -1,4 +1,4 @@
-//! Loopback test harness: a `PicoNode` on `LocalSink` + memory object
+//! Loopback test harness: a `PicoNode` on a `MemoryStore` + memory object
 //! storage, served over a real TCP socket by `picomq_http::serve`. The same
 //! bind path `pico serve` uses. Timeouts are shortened for tests (short long
 //! poll, 2s SSE cap).
@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use picomq_auth::{AccessToken, Scope, TokenRecord, TokenStore};
 use picomq_http::{HttpProtocol, RoutingMode, RunningServer, ServeOptions, serve};
-use picomq_listener::Listener;
-use picomq_metadata::LocalSink;
+use picomq_listener::{Connections, Listener};
+use picomq_metadata::MemoryStore;
 use picomq_server::CreateCommand;
 use picomq_server::wal::ObjectWal;
 use picomq_server::{NodeConfig, PicoNode};
@@ -36,7 +36,7 @@ impl TestServer {
 }
 
 pub async fn start_node() -> Arc<PicoNode> {
-    let (sink, views) = LocalSink::new();
+    let (sink, lookup) = Arc::new(MemoryStore::new()).sink().await;
     let object_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(2));
     let wal_storage: Arc<dyn ObjectStorageTrait> = Arc::new(MemoryObjectStorage::new(3));
     let engine = s3stream::Config {
@@ -45,16 +45,22 @@ pub async fn start_node() -> Arc<PicoNode> {
         ..Default::default()
     };
     let config = NodeConfig {
-        node_id: 1,
+        node_id: Some(1),
         node_epoch: 1,
         engine,
         ..Default::default()
     };
     let wal = ObjectWal::new(&config.cluster_id, &config.engine.wal_config, wal_storage);
     Arc::new(
-        PicoNode::start(config, Arc::new(sink), views, object_storage, Arc::new(wal))
-            .await
-            .unwrap(),
+        PicoNode::start(
+            config,
+            Arc::new(sink),
+            lookup,
+            object_storage,
+            Arc::new(wal),
+        )
+        .await
+        .unwrap(),
     )
 }
 
@@ -63,10 +69,24 @@ async fn start(protocol: HttpProtocol) -> TestServer {
 }
 
 async fn start_with_node(protocol: HttpProtocol, node: Arc<PicoNode>) -> TestServer {
+    start_limited(protocol, node, None).await
+}
+
+#[allow(dead_code)]
+pub async fn picomq_server_limited(connections: Arc<Connections>) -> TestServer {
+    start_limited(HttpProtocol::Pico, start_node().await, Some(connections)).await
+}
+
+async fn start_limited(
+    protocol: HttpProtocol,
+    node: Arc<PicoNode>,
+    connections: Option<Arc<Connections>>,
+) -> TestServer {
     let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
+    let stream = picomq_metrics::ListenerKind::Stream;
     let server = serve(
         node.clone(),
-        Listener::bind(picomq_metrics::ListenerKind::Stream, loopback, 1024, None).unwrap(),
+        Listener::bind_limited(stream, loopback, 1024, None, connections).unwrap(),
         Some(Listener::bind(picomq_metrics::ListenerKind::Admin, loopback, 1024, None).unwrap()),
         ServeOptions {
             protocol,

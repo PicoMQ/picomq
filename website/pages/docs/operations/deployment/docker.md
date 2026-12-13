@@ -1,6 +1,10 @@
 # Docker
 
-A PicoMQ cluster is defined by two shared resources. Every node points at the same Postgres database and the same object storage bucket, and that is the entire membership mechanism. There is no join procedure, no seed list, and no quorum to size. A node that starts with the right `--meta-url` and `--storage` registers itself and is part of the cluster. This page covers running nodes yourself, from a bare binary to Docker Compose.
+A PicoMQ cluster is defined by two shared resources: every node points at the same Postgres database and the same object storage bucket. There is no seed list and no quorum to size.
+
+A node that starts with the right `--meta-url` and `--storage` registers itself, checks that its advertised addresses reach it, and joins.
+
+This page covers running nodes yourself, from a bare binary to Docker Compose.
 
 ## Single node
 
@@ -10,11 +14,11 @@ One node with SQLite and a local directory is a complete deployment, suitable fo
 pico serve --meta-url sqlite:./data/meta.db --storage=-2@file://./objects
 ```
 
-Durability follows the storage. With `file://` the data is as durable as that disk. Pointing the same single node at S3 gives object store durability without running Postgres, since SQLite only limits how many nodes can share the metadata log, one.
+Durability follows the storage. With `file://` the data is as durable as that disk, and pointing the same single node at S3 gives object store durability without running Postgres.
 
 ## Cluster
 
-Each node needs a unique `--node-id`, the shared Postgres URL, the shared bucket, and a `--http-address` that clients and other nodes can reach. Binding beyond loopback requires either auth or an explicit `--insecure-allow-remote` opt-out. Here each node gets `--auth required` and the shared bootstrap token, which is idempotent across nodes and restarts (see [Authentication](/docs/operations/auth)). The Kafka listener authenticates with the same tokens over SASL and needs its own advertised address.
+Each node needs its own `--node-id`, the shared Postgres URL, the shared bucket, and addresses that clients and other nodes can reach.
 
 ```bash
 pico serve --node-id 1 --listen 0.0.0.0:4437 \
@@ -25,9 +29,14 @@ pico serve --node-id 1 --listen 0.0.0.0:4437 \
     --storage=-2@s3://picomq?region=us-east-1
 ```
 
-Every node keeps its WAL in the bucket, so any node can take over a dead node's WAL. See [Configuration](/docs/operations/configuration#storage).
-
-Routing shapes what sits in front of the nodes. Clients are redirected to a stream's owner with its advertised address, so clients must be able to reach every node directly and follow redirects. A load balancer works fine as the entry point for creates and first requests, but it should not be the only reachable address, since redirects bypass it by design.
+| Concern | What to set |
+| --- | --- |
+| Identity | A fixed `--node-id` for each node, or `auto` where nodes are replaced and never restarted, see [Nodes](/docs/design/nodes#identity) |
+| Auth | Binding beyond loopback requires `--auth required` or an explicit `--insecure-allow-remote`. The shared bootstrap token is idempotent across nodes and restarts, see [Authentication](/docs/operations/auth) |
+| Kafka | The Kafka listener authenticates with the same tokens over SASL and needs its own advertised address |
+| WAL | Every node keeps its WAL in the bucket, so any node can replay a dead node's WAL, see [Configuration](/docs/operations/configuration#write-ahead-log) |
+| Routing | Clients are redirected to a partition's owner at its advertised address, so they must reach every node directly. A load balancer works as the entry point, but it should not be the only reachable address |
+| Joining | A node waits for its advertised addresses to reach it before it takes shards. Where a node cannot reach those addresses from inside its own container, such as host ports, set `--join-timeout-sec 0`, see [Nodes](/docs/design/nodes#joining) |
 
 ## Images and compose
 
@@ -37,7 +46,14 @@ One image is published to GitHub Container Registry for every release.
 | --- | --- | --- |
 | `ghcr.io/picomq/picomq` | `latest`, version, major.minor, commit SHA | The `pico` binary with the console embedded |
 
-The repository has two compose harnesses. `harness/aio` is self-contained, starting Postgres and RustFS alongside one or two nodes, auth off by default (`PICO_AUTH=required` in `.env` turns it on with a known dev bootstrap token). `harness/byo` has the same layout against an existing Postgres and object store, configured through `.env`, runs with auth required, and refuses to start without a bootstrap token.
+The repository has two compose harnesses.
+
+| Harness | Starts | Auth |
+| --- | --- | --- |
+| `harness/aio` | Postgres and RustFS alongside one or two nodes | Off by default. `PICO_AUTH=required` in `.env` turns it on with a known dev bootstrap token |
+| `harness/byo` | Nodes against an existing Postgres and object store, configured through `.env` | Required. It refuses to start without a bootstrap token |
+
+- **Join timeout.** The files that advertise host ports, which a node cannot reach from inside its container, set `PICO_JOIN_TIMEOUT_SEC` to `0`.
 
 ```bash
 cd harness/aio && cp .env.example .env
@@ -51,32 +67,34 @@ The TLS layer mounts `certificate.pem` and `key.pem` from `PICO_CERTS` into both
 
 ## Health and readiness
 
-The admin listener exposes two probes. `/health` answers whenever the process is up, suitable as a liveness check. `/ready` reports ready only when the node is serving, its registration has been applied to the metadata state, and it is not fenced, which is the signal to route traffic to it.
+| Probe | Answers | Use as |
+| --- | --- | --- |
+| `/health` | Whenever the process is up | A liveness check |
+| `/ready` | Ready when the node is serving, registered, and not fenced. A joining node is ready | The signal to route traffic to the node |
 
-`--shutdown-drain-sec` makes shutdown orchestration-friendly: for that many seconds the node fails `/ready` while still serving, giving a load balancer time to move traffic before the node hands off. The orchestrator's stop timeout must cover the drain plus a few seconds for the handoff, or the node is killed first and its streams wait for the node timeout instead.
+- **Drain.** `--shutdown-drain-sec` makes the node fail `/ready` for that long while still serving, which gives a load balancer time to move traffic before the node hands off.
+- **Stop timeout.** The orchestrator's stop timeout must cover `--shutdown-drain-sec`, `--shutdown-timeout-sec`, and a few seconds for the upload and the commit. Otherwise the node is killed first and its shards wait for the node timeout. Docker's default of `10` seconds is as long as the default shutdown timeout alone.
 
 ## Restarts and upgrades
 
-Restarting a node is safe at any moment. Acknowledged data is durable in the WAL, and the new process registers at a higher epoch, which fences anything the old one left in flight. What happens to the node's streams depends on how it stopped. The mechanism is in [Failover](/docs/design/failover).
+Restarting a node is safe at any moment, since acknowledged data is durable in object storage and the new process registers at a higher epoch. What the cluster does in each case is in [Nodes](/docs/design/nodes#stopping) and [Failover](/docs/design/failover).
 
-| The node | Its streams | Clients see |
+| The node | Its shards | Clients see |
 | --- | --- | --- |
-| Gets `SIGTERM` | Move to live nodes about a second after the drain | Live reads end with `503`, other requests are redirected |
-| Crashes or loses its network | Move after `--node-timeout-sec`, once its WAL is recovered | Retryable errors until then |
-| Is fenced while still running | Move as for a crash. The node exits with code `1` | The same |
+| Gets `SIGTERM` | Are freed after the drain, and the other nodes take them on the next request | Live reads end with `503`, other requests are redirected |
+| Crashes or loses its network | Are recovered after `--node-timeout-sec`, once its WAL is replayed | Retryable errors until then |
+| Is fenced while still running | Are recovered as for a crash. The node exits with code `1` | The same |
+| Restarts under the same id before it was recovered | Are taken back by the node, which replays its own WAL | Retryable errors until it serves again |
 
-A node that exits with code `1` should be restarted by the orchestrator, and rejoins at a new epoch.
-
-Upgrades are rolling restarts, one node at a time, waiting for `/ready` between nodes. Moving chosen streams first with a transfer is still possible, but no longer needed for a clean handoff.
-
-```bash
-pico admin transfer /streams/orders --to-node 2 --wait
-```
-
-If the metadata database becomes unreachable, nodes keep serving the streams they hold and nobody is fenced. Creates and other metadata changes return `503` until it is back.
+- **Upgrades** are rolling restarts, one node at a time. Wait for the restarted node to show as `active` in `pico admin nodes` before the next one.
+- **Exit code `1`.** A node that exits with it should be restarted by the orchestrator.
+- **Metadata outage.** Nodes keep serving and nobody is fenced, see [Metadata outages](/docs/design/failover#metadata-outages).
 
 ## Growing the cluster
 
-Adding a node is starting one with a new id against the same database and bucket. It registers itself, begins taking new placements weighted by its slots, and existing streams stay where they are until transferred.
-
-Removing a node is stopping it. Setting its slots to `0` first, `pico admin set-slots 1 --slots 0`, keeps new placements off it while it drains. The metadata row of a departed node remains with `fenced: true` and never holds streams again.
+| Change | How | What follows |
+| --- | --- | --- |
+| Add a node | Start one with a new id against the same database and bucket | It joins, and the [balancer](/docs/design/transfers#balancing) hands it its share of the shards |
+| Drain a node | `pico admin set-slots 1 --slots 0` | Every shard is moved off it |
+| Remove a node | Stop it | It frees its shards, and its row is removed |
+| Shift load | Change a node's slots | Shards move until the shares match |

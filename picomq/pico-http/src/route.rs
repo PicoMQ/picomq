@@ -12,7 +12,7 @@ use axum::response::Response;
 use picomq_server::ownership::OwnershipService;
 
 use crate::http::{bad_request, percent_decode};
-use picomq_server::{ErrorKind, Log, ServiceError, Topics, partition_log};
+use picomq_server::{ErrorKind, Location, Log, ServiceError, Topics, partition_log};
 
 use crate::partition;
 
@@ -23,32 +23,56 @@ pub enum RoutingMode {
     LocalAlways,
 }
 
-pub async fn route(
-    ownership: &dyn OwnershipService,
-    topics: &Topics,
-    mode: RoutingMode,
-    method: &Method,
-    uri: &Uri,
-    name: &str,
-    requested: Option<u32>,
-) -> Option<Response> {
-    if is_root(uri) || *method == Method::OPTIONS {
-        return None;
+pub struct Routing<'a> {
+    pub ownership: &'a dyn OwnershipService,
+    pub topics: &'a Topics,
+    pub mode: RoutingMode,
+}
+
+impl Routing<'_> {
+    pub async fn route(
+        &self,
+        method: &Method,
+        uri: &Uri,
+        name: &str,
+        requested: Option<u32>,
+    ) -> Option<Response> {
+        if is_root(uri) || *method == Method::OPTIONS {
+            return None;
+        }
+
+        let topic = match self.topics.get(name).await {
+            Ok(Some(topic)) => topic,
+            Ok(None) => return None,
+            Err(error) if error.kind == ErrorKind::InvalidName => return None,
+            Err(error) => return Some(routing_error(&error.message)),
+        };
+        let Ok(log) =
+            partition::choose(&topic, requested).and_then(|index| partition_log(&topic, index))
+        else {
+            return None;
+        };
+
+        owner_redirect(self.ownership, self.mode, uri, &log).await
     }
 
-    let topic = match topics.get(name).await {
-        Ok(Some(topic)) => topic,
-        Ok(None) => return None,
-        Err(error) if error.kind == ErrorKind::InvalidName => return None,
-        Err(error) => return Some(routing_error(&error.message)),
-    };
-    let Ok(log) =
-        partition::choose(&topic, requested).and_then(|index| partition_log(&topic, index))
-    else {
-        return None;
-    };
+    pub async fn route_refused(
+        &self,
+        refused: Response,
+        method: &Method,
+        uri: &Uri,
+        name: &str,
+        requested: Option<u32>,
+    ) -> Response {
+        if refused.extensions().get::<ErrorKind>() != Some(&ErrorKind::Transferring) {
+            return refused;
+        }
 
-    owner_redirect(ownership, mode, uri, &log).await
+        match self.route(method, uri, name, requested).await {
+            Some(routed) if routed.status() == StatusCode::TEMPORARY_REDIRECT => routed,
+            _ => refused,
+        }
+    }
 }
 
 pub async fn owner_redirect(
@@ -65,11 +89,12 @@ pub async fn owner_redirect(
         Err(e) => return Some(routing_error(&e.message)),
     };
     let local = ownership.local_node();
-    let address = match owner.owner_advertised_address {
-        _ if owner.local => return None,
-        None => return None,
-        Some(address) if address == local.advertised_address => return None,
-        Some(address) => address,
+    let address = match owner.location {
+        Location::Remote {
+            address: Some(address),
+            ..
+        } if address != local.advertised_address => address,
+        _ => return None,
     };
 
     let mut location = address.trim_end_matches('/').to_owned();

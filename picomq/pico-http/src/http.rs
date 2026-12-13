@@ -11,7 +11,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use base64::Engine as _;
 
-use picomq_server::{ErrorKind, OffsetToken, Retention, ServiceError};
+use picomq_core::topic::Retention;
+use picomq_server::{ErrorKind, OffsetToken, ServiceError};
 
 pub(crate) fn bad_request(message: impl Into<String>) -> ServiceError {
     ServiceError::with_message(ErrorKind::BadRequest, None, false, message)

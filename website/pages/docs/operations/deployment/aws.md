@@ -121,7 +121,25 @@ The admin API and console listen on `9090` on the tasks. They are not published 
 
 ## Deploys
 
-Each node is its own ECS service with one task, deployed with a minimum healthy percent of `0` and a maximum of `100`, so a deploy stops the old task before starting the new one and two tasks never share a node id. ECS stops a task with `SIGTERM` and waits `30` seconds by default, more than the `5` second drain, so the node hands its streams off before it exits. See [Docker](/docs/operations/deployment/docker#restarts-and-upgrades) for what clients see.
+Each node is its own ECS service with one task. A service deploys with a minimum healthy percent of `0` and a maximum of `100`, so the old task stops before the new one starts and two tasks never share a node id.
+
+| Step of a deploy | What happens |
+| --- | --- |
+| ECS takes the old task out of both load balancers | Clients can no longer reach the node, and it still holds its shards. Requests for its streams are refused until the next step is over |
+| ECS sends `SIGTERM` | The node fails readiness for `5` seconds (`--shutdown-drain-sec` in the task definition), hands its shards off, and exits, see [Clean stop](/docs/design/nodes#clean-stop) |
+| The new task starts | It registers under the same node id, and joins once both load balancers route to it, see [Joining](/docs/design/nodes#joining) |
+
+- **Drain first.** To redeploy a node with no request refused, move its shards away before ECS touches it. Set its slots to `0`, wait until it serves no shard, and then deploy the service.
+- **Slots come back.** The new task registers with the slots it is configured with, and the [balancer](/docs/design/transfers#balancing) hands it its share again.
+- **One node at a time.** Wait for the node to show as `active` with its shards before the next one.
+
+```bash
+pico admin set-slots 3 --slots 0
+pico admin nodes          # until node 3 has no shards
+aws ecs update-service --cluster picomq --service picomq-3 --force-new-deployment
+```
+
+The admin commands need a path to a task's admin port, see [After apply](#after-apply).
 
 ## Existing VPC
 

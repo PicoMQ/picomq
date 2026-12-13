@@ -11,7 +11,9 @@ OpenAPI spec: <a href="/openapi.yaml" download>openapi.yaml</a>
 - **Partitions.** A topic has one partition unless it was created or grown with more. Every request to a topic with several partitions names one with `?partition=N`, and leaving it out is a `400`.
 - **Sequences.** Record offsets within a partition, starting at `0` and stable forever.
 - **Headers.** Custom headers use the `Pico-` prefix.
-- **Redirects.** A request for a partition owned by another node returns `307` with the owner's address in `Location`. Standard HTTP clients drop `Authorization` on cross-origin redirects, so clients follow `307`s themselves and re-attach the credential. A hop must stay on `http` or `https` and never downgrade from `https` to `http`, since the credential rides along, and the clients refuse such a hop as `unsafe_redirect`. `picomq-client`, the Go and TypeScript clients, and the CLI do all of this.
+- **Redirects.** A request for a partition served by another node returns `307` with that node's address in `Location`, see [Ownership and routing](/docs/design/ownership#routing). Standard HTTP clients drop `Authorization` on cross-origin redirects, so clients follow `307`s themselves and re-attach the credential.
+- **Safe hops.** A hop must stay on `http` or `https` and never downgrade from `https` to `http`, since the credential rides along. The clients refuse such a hop as `unsafe_redirect`. `picomq-client`, the Go and TypeScript clients, and the CLI do all of this.
+- **Connections.** A connection with nothing in flight is closed after the node's idle timeout, or earlier when the node is at its connection limit, see [Memory and backpressure](/docs/design/memory#connections).
 - **Auth.** With auth required, every request sends `Authorization: Bearer <token>`. See [Authorization](/docs/design/auth) for scopes.
 
 ## Errors
@@ -22,7 +24,10 @@ Errors on stream and group routes are JSON with a code:
 { "error": "conflict", "message": "producer epoch 3 is stale", "next_seq": 42 }
 ```
 
-`message` and `next_seq` appear when they help. `next_seq` is also sent as `Pico-Next-Seq`.
+- **Fields.** `message` and `next_seq` appear when they help. `next_seq` is also sent as `Pico-Next-Seq`.
+- **Retries.** Retrying `503` and `504` is safe.
+- **Other protocols.** How the same failures look over Durable Streams and Kafka is in [Protocols](/docs/design/protocols#errors).
+- **Topic config.** The `/_streams` route is a control surface and answers errors as `{"error": "<message>"}`, like the admin API.
 
 | Status | `error` | Meaning |
 | --- | --- | --- |
@@ -35,15 +40,13 @@ Errors on stream and group routes are JSON with a code:
 | `409` | `conflict` | Create with different settings |
 | `409` | `sequence_gap` | Producer sequence gap, with `Pico-Expected-Seq` and `Pico-Received-Seq` |
 | `409` | `closed` | The topic is sealed, with `Pico-Closed: true` |
+| `410` | `offset_out_of_range` | A read from below the first record still kept |
 | `412` | `match_failed` | `Pico-Match-Seq` did not match the tail |
 | `413` | | Body larger than `--max-request-size` |
 | `500` | `durability`, `internal` | The WAL write failed, or an unexpected error |
-| `503` | `unavailable` | The partition is moving between nodes, the node is stopping, or metadata is unreachable. Retry |
+| `503` | `unavailable` | The partition's shard is changing hands or being recovered, the node is stopping, or metadata is unreachable. Retry |
+| `503` | | The node has no room for the request or the response in its [request memory](/docs/design/memory#requests). Retry after `Retry-After` |
 | `504` | `timeout` | The operation timed out. Retry |
-
-Retrying `503` and `504` is safe. How the same failures look over Durable Streams and Kafka is in [Protocols](/docs/design/protocols#errors).
-
-The topic config route, `/_streams`, is a control surface and answers errors as `{"error": "<message>"}`, like the admin API.
 
 ## Lists
 
@@ -65,18 +68,19 @@ Every list on this listener and on the [admin API](/docs/operations/admin) pages
 
 ## Topic settings
 
-A topic's settings are given as headers on create. Some can change later through the [topic config](#topic-config) route, and the rest are fixed for the topic's life.
+A topic's settings are given as headers on create.
+
+- **Changeable.** Some can change later through the [topic config](#topic-config) route, and the rest are fixed for the topic's life.
+- **Limits** must be positive, and a partition count of `0` is a `400`.
 
 | Setting | Create header | Config field | After create |
 | --- | --- | --- | --- |
 | Content type | `Content-Type`, default `application/octet-stream` | | Fixed |
-| Partitions | `Pico-Partitions`, default `1` | `partitions` | Grows, never shrinks, by at most `10000` at a time |
+| Partitions | `Pico-Partitions`, default `1` | `partitions` | Grows, never shrinks, by at most `10000` at a time and to `1048576` in all |
 | Expiry | `Pico-TTL`, seconds without appends or reads, or `Pico-Expires-At`, a fixed time. Not both | | Fixed |
 | [Retention](/docs/design/streams#retention) | `Pico-Retention-Ms`, `Pico-Retention-Bytes`, unlimited by default | `retentionMs`, `retentionBytes` | Set, or removed with `null` |
 | Sealed | `Pico-Closed: true` | | Sealed by an append with `Pico-Closed`, never reopened |
 | Kafka name | Follows from the topic name | `kafkaTopic` | Fixed |
-
-Limits must be positive, and a partition count of `0` is a `400`.
 
 ## Create
 
@@ -84,7 +88,13 @@ Limits must be positive, and a partition count of `0` is a `400`.
 PUT /{topic}
 ```
 
-Creates a topic with the [settings](#topic-settings) in its headers, with no body. `201` when created, `200` when it already exists with the same settings, `409` when the settings differ. The response carries the same headers as [Inspect](#inspect).
+Creates a topic with the [settings](#topic-settings) in its headers, with no body. The response carries the same headers as [Inspect](#inspect).
+
+| Status | When |
+| --- | --- |
+| `201` | The topic was created |
+| `200` | It already exists with the same settings |
+| `409` | It exists with different settings |
 
 ## Append
 
@@ -92,7 +102,7 @@ Creates a topic with the [settings](#topic-settings) in its headers, with no bod
 POST /{topic}
 ```
 
-Appends records. The body is a single record in the topic's content type, a JSON batch (`application/vnd.picomq.batch+json`) of [records](#records), or a binary batch (`application/vnd.picomq.batch`). Returns `200`.
+Appends records and returns `200`. The body is a single record in the topic's content type, a JSON batch (`application/vnd.picomq.batch+json`) of [records](#records), or a binary batch (`application/vnd.picomq.batch`).
 
 | Request header | Meaning |
 | --- | --- |
@@ -112,19 +122,17 @@ Appends records. The body is a single record in the topic's content type, a JSON
 ## Read
 
 ```
-GET /{topic}?seq=0
+GET /{topic}
 ```
 
-Reads records from a sequence. Without `live` it returns what exists and stops. `seq=now` starts at the tail, and an SSE reconnect can supply `Last-Event-ID` instead of `seq`.
+Reads records from a sequence, and without `live` it returns what exists and stops. `seq=now` starts at the tail, and an SSE reconnect can supply `Last-Event-ID` in place of `seq`.
 
 | Query parameter | Meaning |
 | --- | --- |
-| `seq` | Start position: a number, or `now`. Defaults to `0` |
+| `seq` | Start position: a number, or `now`. Without it the read starts at the first record still kept. A number below that is answered `410` |
 | `count`, `bytes` | Caps on records and bytes returned |
 | `format` | `json` (default), `binary` batch, or `raw` concatenated bodies |
 | `live` | `long-poll` waits for the next record, `sse` holds the response open as an event stream |
-
-Records come back in the [record](#records) shape, with `seq` and `timestamp` added.
 
 | Response header | Meaning |
 | --- | --- |
@@ -133,7 +141,11 @@ Records come back in the [record](#records) shape, with `seq` and `timestamp` ad
 | `Pico-Closed` | `true` when the topic is sealed and fully read |
 | `Pico-Cursor` | Opaque resume token for paginated catch-up reads |
 
-Catch-up responses include an `ETag` and honor `If-None-Match` with `304`, so polling readers that are caught up transfer nothing. A long poll that times out with no data returns `204`. SSE delivers each record as an event with its sequence as the event id, and ends with a control event when the topic is sealed. A node that is shutting down ends live reads with `503`, and the client reconnects.
+- **Records** come back in the [record](#records) shape, with `seq` and `timestamp` added.
+- **Caught up.** Catch-up responses include an `ETag` and honor `If-None-Match` with `304`, so polling readers that are caught up transfer nothing.
+- **Long poll.** One that times out with no data returns `204`.
+- **SSE** delivers each record as an event with its sequence as the event id, and ends with a control event when the topic is sealed.
+- **Shutdown.** A node that is shutting down ends live reads with `503`, and the client reconnects.
 
 ## Records
 
@@ -179,7 +191,7 @@ Returns the topic's metadata in headers with no body, or `404`.
 DELETE /{topic}
 ```
 
-Removes the topic, all of its partitions, and their records. `204` on success, `404` when it does not exist. The name is reusable at once.
+Removes the topic, all of its partitions, and their records, and the name is reusable at once. `204` on success, `404` when it does not exist.
 
 ## List
 
@@ -187,7 +199,10 @@ Removes the topic, all of its partitions, and their records. `204` on success, `
 GET /?prefix=/logs/&limit=100
 ```
 
-Lists topics in [pages](#lists), filtered by name prefix. Each item has `name`, `content_type`, `partitions`, and `closed`, plus `ttl` and `expires_at` when the topic expires. With auth, only topics the token's stream matchers cover are listed.
+Lists topics in [pages](#lists), filtered by name prefix.
+
+- **Items.** Each has `name`, `content_type`, `partitions`, and `closed`, plus `ttl` and `expires_at` when the topic expires.
+- **Auth.** Only topics the token's stream matchers cover are listed.
 
 ## Topic config
 
@@ -196,7 +211,7 @@ GET /_streams/{topic}
 PATCH /_streams/{topic}
 ```
 
-Reads and changes a topic's settings as JSON, with the config fields from [Topic settings](#topic-settings). Both routes serve either HTTP protocol, and cover topics created over Kafka too. In a cluster they follow the ownership of partition `0`.
+Reads and changes a topic's settings as JSON, with the config fields from [Topic settings](#topic-settings). Both routes serve either HTTP protocol, cover topics created over Kafka too, and in a cluster follow the ownership of partition `0`.
 
 ```json
 { "kafkaTopic": "orders", "partitions": 3, "retentionMs": 604800000, "retentionBytes": null }
@@ -221,6 +236,8 @@ How groups work is in [Consumer groups](/docs/design/groups). Group routes are s
 | `DELETE /_groups/{group}/members/{member}` | Leaves. `204` |
 | `PUT /_groups/{group}/offsets` | Commits offsets. `204` |
 | `GET /_groups/{group}/offsets?stream=` | Fetches committed offsets, for the named topics or all of them |
+
+### Joining
 
 A join sends the topics to subscribe to, at least one, and optionally the member's previous id, a static `instanceId`, a `clientId`, and timeouts:
 
@@ -251,8 +268,11 @@ Group errors use the error format above:
 | `409` | `conflict` | Delete of a group with members, or a join replaced by a newer one |
 | `403` | `fenced` | Another member holds this static `instanceId` |
 | `429` | `capacity_exceeded` | The coordinator's group or member limits were hit |
-| `503` | `coordinator_unavailable` | The coordinator is moving. Retry |
+| `503` | `coordinator_unavailable` | The group has no coordinator yet, because its shard is changing hands or being recovered. Retry |
 
 ## Durable Streams
 
-A listener started with `--protocol ds` speaks the Durable Streams open protocol on its exact wire vocabulary, with `Stream-*` and `Producer-*` headers, raw record bodies, plain text errors, and one record per append. The [topic settings](#topic-settings) the protocol has no header for are extensions under the same prefix: `Stream-Partitions`, `Stream-Retention-Ms`, and `Stream-Retention-Bytes`. Topics created through either HTTP protocol or Kafka are readable through all three.
+A listener started with `--protocol ds` speaks the Durable Streams open protocol on its exact wire vocabulary, with `Stream-*` and `Producer-*` headers, raw record bodies, plain text errors, and one record per append.
+
+- **Extensions.** The [topic settings](#topic-settings) the protocol has no header for are extensions under the same prefix: `Stream-Partitions`, `Stream-Retention-Ms`, and `Stream-Retention-Bytes`.
+- **Shared topics.** Topics created through either HTTP protocol or Kafka are readable through all three.

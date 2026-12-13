@@ -1,6 +1,8 @@
 # CLI
 
-Everything ships in one binary. `pico` runs a node, acts as a client for both HTTP protocols, administers a cluster, and benchmarks it. Client commands print data to stdout and everything else to stderr, so output pipes cleanly.
+Everything ships in one binary. `pico` runs a node, acts as a client for both HTTP protocols, administers a cluster, and benchmarks it.
+
+Client commands print data to stdout and everything else to stderr, so output pipes cleanly.
 
 ## Connecting
 
@@ -21,7 +23,11 @@ pico --http2 append /streams/orders
 | `--token` | `PICO_TOKEN` | The bearer credential |
 | `--ca-certificate` | `PICO_CA_CERTIFICATE` | A PEM file of CA certificates to trust for `https` endpoints, on top of the system's, see [TLS](/docs/operations/tls#clients) |
 
-The token rarely belongs on the command line. `pico auth login` stores it instead, in the OS keyring or a private `credentials.toml` next to the config when no keyring is available (`PICO_NO_KEYRING=1` forces the file, the right setting for CI), and every command attaches the stored credential automatically. An explicit flag or variable wins over storage. `pico auth status` shows where the credential lives, its id, and whether the endpoint accepts it, and `pico auth logout` removes it. Getting a token in the first place is covered in [Authentication](/docs/operations/auth).
+- **Stored tokens.** The token rarely belongs on the command line. `pico auth login` stores it in the OS keyring, or in a private `credentials.toml` next to the config when no keyring is available, and every command attaches the stored credential automatically.
+- **CI.** `PICO_NO_KEYRING=1` forces the file.
+- **Precedence.** An explicit flag or variable wins over storage.
+- **Inspecting.** `pico auth status` shows where the credential lives, its id, and whether the endpoint accepts it, and `pico auth logout` removes it.
+- **Getting a token** is covered in [Authentication](/docs/operations/auth).
 
 ## Profiles
 
@@ -33,7 +39,9 @@ pico config use prod
 pico ls
 ```
 
-`set` stores the global flags under a name, `get` and `ls` inspect them, `rm` deletes one, `use` picks the default, and `path` prints the file location, which `PICO_CONFIG` overrides. Flags always win over the profile, so a saved default can be overridden per invocation. Stored credentials are filed under the profile name too, so `pico auth login` against two clusters keeps their tokens apart.
+- **Commands.** `set` stores the global flags under a name, `get` and `ls` inspect them, `rm` deletes one, `use` picks the default, and `path` prints the file location, which `PICO_CONFIG` overrides.
+- **Precedence.** Flags always win over the profile, so a saved default can be overridden per invocation.
+- **Credentials** are filed under the profile name too, so `pico auth login` against two clusters keeps their tokens apart.
 
 ## Stream commands
 
@@ -73,27 +81,32 @@ pico alter /streams/orders --partitions 6 --retention-ms none --retention-bytes 
 
 ## Admin commands
 
-Admin commands talk to a node's [admin listener](/docs/operations/admin), not the stream endpoint. The target comes from `--admin-endpoint` or `PICO_ADMIN_ENDPOINT`, defaulting to `http://127.0.0.1:9090`. The credential comes from `--token` or `PICO_ADMIN_TOKEN`, then `PICO_TOKEN`, then the stored one. `--json` switches any command from formatted lines to raw JSON.
+Admin commands talk to a node's [admin listener](/docs/operations/admin), not the stream endpoint.
+
+- **Target.** `--admin-endpoint` or `PICO_ADMIN_ENDPOINT`, defaulting to `http://127.0.0.1:9090`.
+- **Credential.** `--token` or `PICO_ADMIN_TOKEN`, then `PICO_TOKEN`, then the stored one.
+- **Output.** `--json` switches any command from formatted lines to raw JSON.
 
 ```bash
 pico admin cluster
 pico admin nodes
-pico admin transfers
+pico admin shards
 pico admin stream /streams/orders --partition 0
-pico admin transfer /streams/orders --partition 0 --to-node 2 --wait
+pico admin transfer /streams/orders --partition 0 --to-node 2
 pico admin set-slots 2 --slots 4
 ```
 
 | Command | Does |
 | --- | --- |
-| `cluster` | Prints the node's identity, the applied index, stream and object counts, the GC backlog, how many transfers are pending, and whether it holds the lease |
-| `nodes` | Lists every registered node with its epoch, address, slots, open and closed log counts, and whether it is fenced |
-| `transfers` | Lists the partitions moving between nodes |
-| `stream` | Shows one partition's owner, state, epoch, offsets, and stored bytes |
-| `transfer` | Starts a move, and with `--wait` polls until the partition settles on the target |
-| `set-slots` | Changes a node's placement weight |
+| `cluster` | Prints the node's identity and [membership](/docs/design/nodes#membership), the metadata version, shard and object counts, stored bytes, the GC backlog, and whether it holds the lease |
+| `nodes` | Lists every registered node with its epoch, address, slots, shard count, and membership |
+| `shards` | Lists every shard with the node that holds it and its epoch |
+| `stream` | Shows one partition's shard, owner, epoch, offsets, and stored bytes |
+| `transfer` | Moves the partition's shard to a node, with every stream in it, and returns once the move is done, see [Transfers](/docs/design/transfers#moving-a-partition) |
+| `set-slots` | Changes a node's share of the shards |
 
-`stream` and `transfer` take `--partition` for topics with several partitions. `nodes` and `transfers` follow every page of the list.
+- **Partitions.** `stream` and `transfer` take `--partition` for topics with several partitions.
+- **Paging.** `nodes` and `shards` follow every page of the list.
 
 ## Benchmarking
 
@@ -105,15 +118,19 @@ pico bench --record-size 1024 --duration 15
 
 It exercises the same client path as `append` and `read`, so the numbers reflect what an application would see, including protocol and redirect behavior. `--help` lists the load shape flags: in-flight requests, batch size, streams, partitions, connections, and a target rate.
 
-`--protocol kafka` benchmarks the Kafka listener instead, through librdkafka. With a token it connects over `SASL_PLAINTEXT`, the token id as the username and the token as the password, so it needs a node with auth required and a token with the `kafka` audience, see [Kafka authentication](/docs/kafka#authentication). It cannot speak `SASL_SSL`, so the Kafka listener of a node running TLS is out of its reach.
+`--protocol kafka` benchmarks the Kafka listener instead, through librdkafka.
+
+- **Auth.** With a token it connects over `SASL_PLAINTEXT`, the token id as the username and the token as the password. It needs a node with auth required and a token with the `kafka` audience, see [Kafka authentication](/docs/kafka#authentication).
+- **TLS.** It cannot speak `SASL_SSL`, so the Kafka listener of a node running TLS is out of its reach.
 
 ## Serving
 
-`pico serve` runs a node. Its flags configure the listeners, the metadata database, and the object store, and every one has a `PICO_*` environment variable. The flags are covered in [Configuration](/docs/operations/configuration) and full deployment layouts in [Deployment](/docs/operations/deployment/docker).
+`pico serve` runs a node. Its flags are covered in [Configuration](/docs/operations/configuration) and full deployment layouts in [Deployment](/docs/operations/deployment/docker).
+
+A node's shards are served by the other nodes whichever way it stops, see [Nodes](/docs/design/nodes#stopping). A supervisor should restart a node that exits with `1`, and it registers again at a new epoch.
 
 | The node stops because | It prints | Exit code |
 | --- | --- | --- |
 | `SIGTERM` or `Ctrl-C` | `shutting down` | `0` |
 | It was fenced, or its WAL was taken over | `this node left the cluster, shutting down` | `1` |
-
-A stopped node's streams move to live nodes either way, see [Failover](/docs/design/failover#when-a-node-stops). A supervisor should restart a node that exits with `1`: it rejoins at a new epoch.
+| Its storage can no longer make records durable | `this node can no longer keep its records, shutting down` | `1` |

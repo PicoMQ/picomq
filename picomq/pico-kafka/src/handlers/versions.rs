@@ -1,3 +1,4 @@
+use bytes::Bytes;
 use kafka_protocol::messages::api_versions_response::ApiVersion;
 use kafka_protocol::messages::{ApiKey, ApiVersionsRequest, ApiVersionsResponse};
 use kafka_protocol::protocol::Decodable;
@@ -12,7 +13,7 @@ use crate::versions::{self, SupportedApi};
 pub async fn handle(
     ctx: &BrokerContext,
     req: &RequestContext,
-    body: &[u8],
+    body: &Bytes,
 ) -> Result<HandlerOutcome, HandlerError> {
     if !versions::is_supported(req.api_key, req.api_version) {
         let api_versions = versions::supported_apis()
@@ -32,9 +33,12 @@ pub async fn handle(
         )));
     }
 
-    let mut body = bytes::Bytes::copy_from_slice(body);
+    let mut body = body.clone();
     ApiVersionsRequest::decode(&mut body, req.api_version)
         .map_err(|error| HandlerError::Protocol(error.to_string()))?;
+    if let Some(probe) = &ctx.probe {
+        probe.record(req);
+    }
 
     let api_keys = versions::supported_apis()
         .iter()

@@ -403,8 +403,8 @@ async function expectDs(response: Response, expected: number[]): Promise<Respons
       }
       break
     case 410:
-      kind = 'offset_gone'
-      code = 'offset_gone'
+      kind = 'offset_out_of_range'
+      code = 'offset_out_of_range'
       break
     default:
       kind = 'other'

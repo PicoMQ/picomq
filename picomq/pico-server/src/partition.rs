@@ -1,4 +1,4 @@
-use crate::topic::TopicId;
+use picomq_core::topic::TopicId;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Partition {

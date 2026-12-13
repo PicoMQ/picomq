@@ -1,15 +1,13 @@
-use std::sync::atomic::Ordering;
-
 use axum::Json;
 use axum::Router;
-use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use picomq_auth::Operation;
-use picomq_metadata::PendingTransfer;
-use picomq_server::{Log, Page, ServiceError, Topic, partition_log};
+use picomq_core::topic::Topic;
+use picomq_metadata::ShardRow;
+use picomq_server::{Log, ServiceError, partition_log};
 use serde_json::{Value, json};
 
 use super::{AdminState, missing_topic};
@@ -17,10 +15,13 @@ use crate::common::{error_response, gate, json_body, service_error};
 use crate::paging::Paging;
 use crate::partition;
 
+const TRANSFER_BODY: usize = 4096;
+
 pub(crate) fn routes() -> Router<AdminState> {
     Router::new()
         .route("/admin/cluster", get(cluster))
-        .route("/admin/transfers", get(transfers).post(transfer))
+        .route("/admin/shards", get(shards))
+        .route("/admin/transfers", post(transfer))
 }
 
 async fn cluster(State(state): State<AdminState>, headers: HeaderMap) -> Response {
@@ -35,50 +36,40 @@ async fn cluster(State(state): State<AdminState>, headers: HeaderMap) -> Respons
         return *response;
     }
     let config = state.node.config();
-    let view = state.node.views().load();
+    let local = state.node.lookup().local();
     let row = state.node.registration();
-    let snapshot = &state.node.metadata().sink_stats().snapshot;
+    let counts = match state.node.metadata().lookup().counts().await {
+        Ok(counts) => counts,
+        Err(error) => return service_error(error.into()),
+    };
     let body = json!({
         "clusterId": config.cluster_id,
-        "nodeId": config.node_id,
+        "nodeId": state.node.node_id(),
         "nodeEpoch": state.node.metadata().node_epoch(),
         "advertisedAddress": config.http_address,
-        "registered": row.is_some(),
-        "fenced": row.is_some_and(|row| row.fenced),
-        "appliedIndex": view.applied_index,
-        "streamCount": view.state.streams().len(),
-        "objectCount": view.state.stream_set_objects().len() + view.state.stream_objects().len(),
-        "streamSetObjectCount": view.state.stream_set_objects().len(),
-        "streamObjectCount": view.state.stream_objects().len(),
-        "preparedObjectCount": view.state.prepared().len(),
+        "membership": row.map(|row| row.membership.as_str()),
+        "version": local.version(),
+        "shardCount": local.counters().shards,
+        "objectCount": counts.objects,
+        "storedBytes": counts.bytes,
+        "preparedObjectCount": counts.prepared,
         // A head that does not advance while depth grows means a stuck cleaner.
         "gc": {
-            "backlog": view.state.mark_destroyed().len(),
-            "oldestSeq": view.state.mark_destroyed().keys().next().copied(),
-            "nextSeq": view.state.next_destroyed_seq(),
+            "backlog": counts.destroyed,
+            "oldestSeq": counts.oldest_destroyed,
+            "nextSeq": local.counters().next_destroyed_seq,
         },
-        "kvEntryCount": view.state.kv().len(),
-        "kvBytes": view.state.kv_bytes(),
-        "pendingTransferCount": view.state.pending_transfers().len(),
+        "topicCount": counts.topics,
+        "tokenCount": counts.tokens,
         "leaseHolder": state.lease_holder(),
-        "snapshot": {
-            "lastAppliedIndex": snapshot.last_applied_index.load(Ordering::Relaxed),
-            "lastBytes": snapshot.last_bytes.load(Ordering::Relaxed),
-            "lastDurationMs": snapshot.last_duration_ms.load(Ordering::Relaxed),
-            "lastAtMs": snapshot.last_at_ms.load(Ordering::Relaxed),
-            "taken": snapshot.taken.load(Ordering::Relaxed),
-            "failed": snapshot.failed.load(Ordering::Relaxed),
-        },
     });
     (StatusCode::OK, Json(body)).into_response()
 }
 
-/// Requests a live ownership move. Returns 202: the move completes
-/// asynchronously via the transfer watcher on the owning node.
-async fn transfer(State(state): State<AdminState>, headers: HeaderMap, body: Bytes) -> Response {
+async fn transfer(State(state): State<AdminState>, request: Request) -> Response {
     if let Err(response) = gate(
         state.authorizer.as_deref(),
-        &headers,
+        request.headers(),
         Operation::TransferStream,
         None,
     )
@@ -86,6 +77,12 @@ async fn transfer(State(state): State<AdminState>, headers: HeaderMap, body: Byt
     {
         return *response;
     }
+    let (parts, body) = request.into_parts();
+    let body = match axum::body::to_bytes(body, TRANSFER_BODY).await {
+        Ok(body) => body,
+        Err(_) => return error_response(StatusCode::PAYLOAD_TOO_LARGE, "body too large"),
+    };
+    let request = Request::from_parts(parts, axum::body::Body::from(body.clone()));
     let body = match json_body(&body) {
         Ok(body) => body,
         Err(response) => return *response,
@@ -112,21 +109,31 @@ async fn transfer(State(state): State<AdminState>, headers: HeaderMap, body: Byt
         Ok(None) => return missing_topic(name),
         Err(e) => return service_error(e),
     };
-    let log = match partition_of(&topic, requested) {
-        Ok(log) => log,
+    let (partition, log) = match partition_of(&topic, requested) {
+        Ok(chosen) => chosen,
         Err(e) => return service_error(e),
     };
-    let pending = match state.node.transfer(&log, to_node).await {
-        Ok(pending) => pending,
-        Err(e) => return service_error(e),
-    };
-    match log_json(&state, Some(&log)).await {
-        Ok(log) => (StatusCode::ACCEPTED, Json(transfer_json(log, pending))).into_response(),
-        Err(e) => service_error(e),
+    match state.remote_owner(&topic, partition).await {
+        Ok(Some(serving)) => return state.forward_to(serving, request).await,
+        Ok(None) => {}
+        Err(response) => return *response,
     }
+
+    let from_node = state.node.node_id();
+    let shard = match state.node.transfer(&log, to_node).await {
+        Ok(shard) => shard,
+        Err(e) => return service_error(e),
+    };
+    let body = json!({
+        "log": { "topic": topic.name.spelling(), "partition": partition },
+        "shard": shard.shard_id,
+        "fromNode": from_node,
+        "toNode": to_node,
+    });
+    (StatusCode::OK, Json(body)).into_response()
 }
 
-async fn transfers(State(state): State<AdminState>, uri: Uri, headers: HeaderMap) -> Response {
+async fn shards(State(state): State<AdminState>, uri: Uri, headers: HeaderMap) -> Response {
     if let Err(response) = gate(
         state.authorizer.as_deref(),
         &headers,
@@ -146,42 +153,15 @@ async fn transfers(State(state): State<AdminState>, uri: Uri, headers: HeaderMap
         Err(message) => return error_response(StatusCode::BAD_REQUEST, message),
     };
 
-    let page = state.node.transfers(after, paging.limit);
-    let mut items = Vec::with_capacity(page.items.len());
-    for (stream_id, (log, pending)) in page.items {
-        match log_json(&state, log.as_ref()).await {
-            Ok(log) => items.push((stream_id, transfer_json(log, pending))),
-            Err(e) => return service_error(e),
-        }
-    }
-    paging.reply(
-        Page {
-            items,
-            next: page.next,
-        },
-        |_, item| item.clone(),
-    )
+    let page = state.node.shards(after, paging.limit);
+    paging.reply(page, |_, shard| shard_json(shard))
 }
 
-fn transfer_json(log: Value, pending: PendingTransfer) -> Value {
-    json!({ "log": log, "fromNode": pending.from_node, "toNode": pending.to_node })
+fn shard_json(shard: &ShardRow) -> Value {
+    json!({ "shard": shard.shard_id, "nodeId": shard.node_id, "epoch": shard.epoch })
 }
 
-async fn log_json(state: &AdminState, log: Option<&Log>) -> Result<Value, ServiceError> {
-    match log {
-        Some(Log::Partition(partition)) => {
-            let topic = state.node.topics().by_id(&partition.topic).await?;
-            Ok(topic.map_or(
-                Value::Null,
-                |topic| json!({ "topic": topic.name.spelling(), "partition": partition.index }),
-            ))
-        }
-        Some(Log::Group(group)) => Ok(json!({ "group": group })),
-        None => Ok(Value::Null),
-    }
-}
-
-fn partition_of(topic: &Topic, requested: Option<u32>) -> Result<Log, ServiceError> {
+fn partition_of(topic: &Topic, requested: Option<u32>) -> Result<(u32, Log), ServiceError> {
     let index = partition::choose(topic, requested)?;
-    partition_log(topic, index)
+    Ok((index, partition_log(topic, index)?))
 }

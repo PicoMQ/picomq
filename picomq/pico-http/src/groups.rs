@@ -8,6 +8,7 @@ use axum::http::{HeaderMap, StatusCode, Uri, header};
 use axum::response::Response;
 use axum::routing::{get, post, put};
 use picomq_auth::{Audience, AuthError, Authorizer, Operation, Resource, Scope};
+use picomq_core::topic::Topic;
 use picomq_protocol::groups::{
     self as wire, AssignmentResponse, CommitRequest, HeartbeatRequest, JoinRequest, JoinResponse,
     OffsetsResponse, Q_GENERATION, Q_INSTANCE_ID, Q_STREAM,
@@ -19,8 +20,8 @@ use picomq_protocol::pico::{
 };
 use picomq_server::ownership::OwnershipService;
 use picomq_server::{
-    CommittedOffset, GroupCoordinator, GroupDescription, GroupError, JoinInput, Joined,
-    MemberFence, MemberRole, Membership, OffsetCommit, Partition, Topic, Topics,
+    CommittedOffset, GroupCoordinator, GroupDescription, GroupError, JoinInput, JoinRole, Joined,
+    MemberFence, MemberRole, OffsetCommit, Partition, Topics,
 };
 use serde_json::json;
 
@@ -127,12 +128,19 @@ async fn list(State(state): State<GroupState>, uri: Uri, headers: HeaderMap) -> 
         Err(response) => return *response,
     };
 
-    let page = state.groups.list(
-        scope(&caller),
-        &prefix,
-        paging.after.as_deref(),
-        paging.limit,
-    );
+    let page = match state
+        .groups
+        .list(
+            scope(&caller),
+            &prefix,
+            paging.after.as_deref(),
+            paging.limit,
+        )
+        .await
+    {
+        Ok(page) => page,
+        Err(error) => return service_error_response(error),
+    };
     let mut response = paging.reply(page, |group, _| json!(strip_group(&caller, group)));
     set_header(&mut response, header::CACHE_CONTROL.as_str(), "no-store");
     response
@@ -232,7 +240,7 @@ async fn join(
                 instance_id: request.instance_id,
                 client_id: request.client_id.unwrap_or_else(|| "pico".to_owned()),
                 client_host: peer.ip().to_string(),
-                membership: Membership::Subscribed(subscribed),
+                role: JoinRole::Subscribed(subscribed),
                 session_timeout_ms: request
                     .session_timeout_ms
                     .map_or(wire::DEFAULT_SESSION_TIMEOUT_MS as i32, saturating_i32),

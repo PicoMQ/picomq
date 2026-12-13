@@ -11,7 +11,7 @@ test('a partition is moved to another node', async ({ page }) => {
   const path = `/admin/topics/${encodeURIComponent(topic)}/partitions/0`
   const before = await request<{ ownerNodeId: number }>('GET', path)
   const target = before.ownerNodeId === 1 ? 2 : 1
-  await open(page, '/transfers')
+  await open(page, '/shards')
 
   await page.getByRole('button', { name: 'Move partition' }).click()
   const dialog = page.getByRole('dialog')

@@ -33,7 +33,7 @@ test('a topic is created, found, changed, trimmed and deleted', async ({ page })
   await first.getByRole('button', { name: 'Trim' }).click()
   await page.getByRole('dialog').getByLabel('Delete records before offset').fill('3')
   await page.getByRole('dialog').getByRole('button', { name: 'Trim' }).click()
-  await expect(first.getByRole('cell').nth(3)).toHaveText('3')
+  await expect(first.getByRole('cell').nth(4)).toHaveText('3')
 
   await page.getByRole('button', { name: 'Delete topic' }).click()
   await page.getByRole('dialog').getByRole('textbox').fill(`/${name}`)

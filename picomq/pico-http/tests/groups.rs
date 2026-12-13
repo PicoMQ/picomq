@@ -6,7 +6,7 @@ use kafka_protocol::messages::consumer_protocol_assignment::TopicPartition;
 use kafka_protocol::messages::{ConsumerProtocolAssignment, TopicName};
 use kafka_protocol::protocol::{Encodable, StrBytes};
 use picomq_server::{
-    CommittedOffset, CreateCommand, JoinInput, JoinProtocol, Membership, OffsetCommit, Partition,
+    CommittedOffset, CreateCommand, JoinInput, JoinProtocol, JoinRole, OffsetCommit, Partition,
     SyncInput,
 };
 use serde_json::{Value, json};
@@ -85,7 +85,7 @@ async fn empty_group(console: &Console, group: &str) {
             group,
             None,
             &[OffsetCommit {
-                partition: Partition::new(picomq_server::TopicId([7; 16]), 0),
+                partition: Partition::new(picomq_core::topic::TopicId([7; 16]), 0),
                 value: CommittedOffset {
                     position: 1,
                     leader_epoch: None,
@@ -278,7 +278,7 @@ async fn kafka_assignments_read_as_topics_and_partitions() {
                 instance_id: None,
                 client_id: "consumer-1".to_owned(),
                 client_host: "10.0.0.7".to_owned(),
-                membership: Membership::Client {
+                role: JoinRole::Client {
                     protocol_type: "consumer".to_owned(),
                     protocols: vec![JoinProtocol {
                         name: "range".to_owned(),
@@ -348,7 +348,7 @@ async fn group_pages_stay_bounded_at_the_scale_target() {
             tasks.join_next().await.unwrap().unwrap();
         }
         let groups = groups.clone();
-        let commits = [commit(picomq_server::TopicId([1; 16]), 0)];
+        let commits = [commit(picomq_core::topic::TopicId([1; 16]), 0)];
         tasks.spawn(async move {
             groups
                 .commit_offsets(None, &format!("scale-{n:06}"), None, &commits)

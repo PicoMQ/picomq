@@ -174,7 +174,25 @@ async fn every_metric_moves_with_the_work_it_measures() {
         after.keys().all(|series| series.starts_with("pico_")),
         "the engine's own metrics are not collected"
     );
-    assert!(value(&after, "pico_logs_owned") >= 1.0);
+    assert!(value(&after, "pico_shards_served") >= 1.0);
+    assert!(value(&after, "pico_open_streams") >= 1.0);
+    for holder in [
+        "log_cache",
+        "block_cache",
+        "index_cache",
+        "wal",
+        "log_memory",
+        "metadata_cache",
+    ] {
+        let limit = format!(r#"pico_memory_limit_bytes{{holder="{holder}"}}"#);
+        assert!(value(&after, &limit) > 0.0, "{holder} has a limit");
+        assert!(after.contains_key(&format!(r#"pico_memory_bytes{{holder="{holder}"}}"#)));
+    }
+    assert!(
+        value(&after, r#"pico_memory_bytes{holder="log_cache"}"#) > 0.0,
+        "the appended records wait in the log cache"
+    );
+    assert!(value(&after, r#"pico_memory_bytes{holder="log_memory"}"#) > 0.0);
     assert!(
         value(&after, r#"pico_connections{listener="stream"}"#) >= 1.0,
         "the client's pooled connection is open"

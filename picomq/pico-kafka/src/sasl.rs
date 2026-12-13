@@ -77,9 +77,13 @@ impl Session {
         matches!(self.state, State::Authenticating { legacy: true })
     }
 
-    pub fn handshake(&mut self, req: &RequestContext, body: &[u8]) -> Result<Answer, HandlerError> {
+    pub fn handshake(
+        &mut self,
+        req: &RequestContext,
+        body: &Bytes,
+    ) -> Result<Answer, HandlerError> {
         supported(req)?;
-        let mut body = Bytes::copy_from_slice(body);
+        let mut body = body.clone();
         let request = SaslHandshakeRequest::decode(&mut body, req.api_version)
             .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 
@@ -104,10 +108,10 @@ impl Session {
     pub async fn authenticate(
         &mut self,
         req: &RequestContext,
-        body: &[u8],
+        body: &Bytes,
     ) -> Result<Answer, HandlerError> {
         supported(req)?;
-        let mut body = Bytes::copy_from_slice(body);
+        let mut body = body.clone();
         let request = SaslAuthenticateRequest::decode(&mut body, req.api_version)
             .map_err(|error| HandlerError::Protocol(error.to_string()))?;
 
@@ -185,7 +189,10 @@ async fn verify(authorizer: &Authorizer, token: &[u8]) -> Result<AuthPrincipal, 
         .authenticate(password, Audience::Kafka, now_ms())
         .await
         .map_err(|err| match err {
-            AuthError::Store(_) => "invalid username or password",
+            AuthError::Store(detail) => {
+                tracing::warn!(%detail, "auth store failure");
+                "authentication is unavailable, retry"
+            }
             _ => auth_failure(Reason::Credential, "invalid username or password"),
         })?;
     if principal.id != username {

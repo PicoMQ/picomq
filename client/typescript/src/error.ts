@@ -6,7 +6,7 @@ export type ErrorKind =
   | 'stale_epoch'
   | 'unauthenticated'
   | 'permission_denied'
-  | 'offset_gone'
+  | 'offset_out_of_range'
   | 'bad_request'
   | 'transport'
   | 'unsupported'

@@ -190,15 +190,28 @@ async fn kill_and_fail_over(dir: &std::path::Path, wal: impl Fn(i32) -> String, 
     let returned = start_node(dir, 2, &wal(2), &liveness);
     await_ready(&client, &returned.admin_url).await;
 
-    let created = client
-        .put(format!("{}/fail/back", first.base_url))
-        .header("Content-Type", "text/plain")
+    let mut taken = false;
+    for index in 0..8 {
+        let stream = format!("fail/back/{index}");
+        let created = client
+            .put(format!("{}/{stream}", first.base_url))
+            .header("Content-Type", "text/plain")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+        taken |= owner_of(&client, &first.admin_url, &stream).await == 2;
+    }
+    assert!(taken, "the returned node is given no new stream");
+
+    let read = client
+        .get(format!("{}/{stream}?seq=0", first.base_url))
         .send()
         .await
         .unwrap();
-    assert_eq!(created.status(), 201);
-    assert_eq!(owner_of(&client, &first.admin_url, "fail/back").await, 2);
-    assert_eq!(owner_of(&client, &first.admin_url, &stream).await, 1);
+    assert_eq!(read.status(), 200);
+    let records: Vec<serde_json::Value> = read.json().await.unwrap();
+    assert_eq!(records.len(), 3);
 }
 
 #[tokio::test]
@@ -230,12 +243,12 @@ async fn sigterm_hands_the_node_off_and_exits_cleanly() {
             .json()
             .await
             .unwrap();
-        let fenced = nodes["items"]
+        let active = nodes["items"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|node| node["nodeId"] == 2 && node["fenced"] == true);
-        if fenced {
+            .any(|node| node["nodeId"] == 2 && node["membership"] != "fenced");
+        if !active {
             break;
         }
 
@@ -258,17 +271,4 @@ async fn a_killed_node_fails_over_to_the_survivor() {
         &[],
     )
     .await;
-}
-
-#[tokio::test]
-#[ignore = "run explicitly: PICO_TEST_PG_URL=postgres://... cargo test -p picomq-cli --test serve_cli -- --ignored"]
-async fn a_killed_node_fails_over_from_a_postgres_wal() {
-    let url = std::env::var("PICO_TEST_PG_URL").expect("PICO_TEST_PG_URL is not set");
-    let dir = tempfile::tempdir().unwrap();
-    let cluster = format!(
-        "failover-{}",
-        std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
-    );
-
-    kill_and_fail_over(dir.path(), |_| url.clone(), &["--cluster-id", &cluster]).await;
 }

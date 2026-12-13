@@ -62,8 +62,8 @@ impl Forward {
         }
 
         let address = {
-            let view = node.views().load();
-            let Some(row) = view.state.nodes().get(&target) else {
+            let local = node.lookup().local();
+            let Some(row) = local.nodes().get(&target) else {
                 return error_response(
                     StatusCode::NOT_FOUND,
                     format!("node {target} is not registered"),
@@ -90,7 +90,7 @@ impl Forward {
                 format!("{}{path}", address.trim_end_matches('/')),
             )
             .timeout(TIMEOUT)
-            .header(FORWARDED_BY, node.config().node_id.to_string())
+            .header(FORWARDED_BY, node.node_id().to_string())
             .body(reqwest::Body::wrap_stream(body.into_data_stream()));
         for name in [header::AUTHORIZATION, header::CONTENT_TYPE, header::ACCEPT] {
             if let Some(value) = parts.headers.get(&name) {
@@ -140,7 +140,7 @@ impl Forward {
 }
 
 pub(crate) fn served_by(node: &PicoNode, mut response: Response) -> Response {
-    if let Ok(value) = HeaderValue::from_str(&node.config().node_id.to_string()) {
+    if let Ok(value) = HeaderValue::from_str(&node.node_id().to_string()) {
         response.headers_mut().insert(NODE_ID, value);
     }
     response

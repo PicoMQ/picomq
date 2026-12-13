@@ -239,7 +239,20 @@ async fn partitions_spread_across_nodes_and_serve_both_bootstraps() {
 async fn http_reads_of_a_partition_reach_its_owner() {
     let h = cluster();
     let topic = unique("owner");
-    h.create_topic(&topic, 2).await;
+    let brokers: [&[i32]; 2] = [&[1], &[2]];
+    let created = h
+        .admin()
+        .create_topics(
+            [&NewTopic::new(
+                &topic,
+                brokers.len() as i32,
+                TopicReplication::Variable(&brokers),
+            )],
+            &AdminOptions::new(),
+        )
+        .await
+        .unwrap();
+    created[0].as_ref().unwrap();
 
     let leaders = leaders(&h, &topic);
     let (partition, _) = leaders
@@ -562,7 +575,7 @@ async fn an_http_producer_retry_is_deduplicated_across_a_transfer() {
         .send()
         .await
         .unwrap();
-    assert_eq!(accepted.status(), 202);
+    assert_eq!(accepted.status(), 200);
     assert_eq!(settled_owner(&h, &name).await, to);
 
     let retried = ProducerRef {
@@ -827,7 +840,7 @@ async fn a_kafka_producer_is_deduplicated_across_a_transfer() {
         .send()
         .await
         .unwrap();
-    assert_eq!(accepted.status(), 202);
+    assert_eq!(accepted.status(), 200);
     eventually("partition 0 to move", Duration::from_secs(60), || {
         leaders(&h, &topic)[&0] == to
     })
@@ -843,32 +856,51 @@ async fn a_kafka_producer_is_deduplicated_across_a_transfer() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore]
-async fn retention_trims_expired_data_in_every_partition() {
+async fn retention_drops_expired_blocks_and_keeps_the_newest_block() {
     let harness = cluster();
     let topic = unique("retained");
     let created = harness
         .admin()
         .create_topics(
-            [&NewTopic::new(&topic, 4, TopicReplication::Fixed(1)).set("retention.ms", "2000")],
+            [&NewTopic::new(&topic, 1, TopicReplication::Fixed(1)).set("retention.ms", "2000")],
             &AdminOptions::new(),
         )
         .await
         .unwrap();
     created[0].as_ref().unwrap();
-    produce_range(&harness, &topic, 0..20).await;
 
+    // Retention works on whole blocks of about 1 MiB and never drops the
+    // newest block of a partition. So the first records are written as more
+    // than two blocks, whether or not their objects are merged later. By
+    // the time the pass runs every record is past the limit, so the start
+    // moves up to the newest block and no further.
+    const OLD: i64 = 6;
+    const NEW: i64 = 5;
+    let producer = harness.producer();
+    let large = "x".repeat(500 * 1024);
+    for _ in 0..OLD {
+        produce(&producer, &topic, None, &large).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    for value in 0..NEW {
+        produce(&producer, &topic, None, &value.to_string()).await;
+    }
+
+    // The pass that applies retention runs at most every five minutes on a
+    // shard that keeps changing.
     let client: BaseConsumer = harness.kafka().create().unwrap();
-    eventually("every partition to expire", Duration::from_secs(60), || {
-        let watermarks: Vec<_> = (0..4)
-            .filter_map(|partition| {
-                client
-                    .fetch_watermarks(&topic, partition, Duration::from_secs(5))
-                    .ok()
-            })
-            .collect();
-        watermarks.len() == 4
-            && watermarks.iter().map(|(_, high)| high).sum::<i64>() == 20
-            && watermarks.iter().all(|(low, high)| low == high)
-    })
-    .await;
+    let mut seen = (0, 0);
+    let expired = Instant::now() + Duration::from_secs(480);
+    while !(0 < seen.0 && seen.0 < seen.1 && seen.1 == OLD + NEW) {
+        assert!(
+            Instant::now() < expired,
+            "the start never moved past the expired blocks: start {}, end {}",
+            seen.0,
+            seen.1
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if let Ok(watermarks) = client.fetch_watermarks(&topic, 0, Duration::from_secs(5)) {
+            seen = watermarks;
+        }
+    }
 }

@@ -1,6 +1,6 @@
 # Kafka protocol
 
-Every node serves the Kafka wire protocol on `--kafka-listen`, next to its HTTP listeners. Standard Kafka clients, the Java client, librdkafka and everything built on it, connect with a bootstrap address. There is no PicoMQ client for Kafka because none is needed.
+Every node serves the Kafka wire protocol on `--kafka-listen`, next to its HTTP listeners. Standard Kafka clients, the Java client, librdkafka and everything built on it, connect with a bootstrap address, so there is no PicoMQ client for Kafka.
 
 ```bash
 pico serve \
@@ -23,11 +23,13 @@ curl http://127.0.0.1:4437/orders
 
 ## Topics
 
-A Kafka topic is a PicoMQ topic, with the same partitions. The HTTP name `/orders/eu` is the Kafka topic `orders.eu`, and a topic whose name has characters Kafka does not allow is reachable only over HTTP, see [Topics and streams](/docs/design/streams#names). A name starting with `_` is refused with `INVALID_TOPIC_EXCEPTION`, so tools that create `_schemas` or `_confluent-*` topics by default need another name.
+A Kafka topic is a PicoMQ topic, with the same partitions.
 
-- **Partitions.** `CreateTopics` takes any partition count, and `CreatePartitions` adds more later. Explicit replica assignments place each partition on the named node.
-- **Replication.** Each partition has one replica, its owning node, and durability comes from object storage. The replication factor must be `1` or `-1`.
-- **Leaders.** Metadata names each partition's owner as its leader. A request sent to another node answers `NOT_LEADER_OR_FOLLOWER`, and the client refreshes its metadata.
+- **Names.** The HTTP name `/orders/eu` is the Kafka topic `orders.eu`, and a topic whose name has characters Kafka does not allow is reachable only over HTTP, see [Topics and streams](/docs/design/streams#names).
+- **Reserved names.** A name starting with `_` is refused with `INVALID_TOPIC_EXCEPTION`, so tools that create `_schemas` or `_confluent-*` topics by default need another name.
+- **Partitions.** `CreateTopics` takes any partition count, and `CreatePartitions` adds more later. Explicit replica assignments put each partition in a [shard](/docs/design/ownership#shards) the named node owns.
+- **Replication.** Each partition has one replica, the node that serves its shard, and durability comes from object storage. The replication factor must be `1` or `-1`.
+- **Leaders.** Metadata names each partition's owner as its leader, and a request sent elsewhere makes the client refresh its metadata, see [Routing](/docs/design/ownership#routing).
 - **Offsets.** Kafka offsets are the partition's record offsets, so `earliest` is the trim watermark and `latest` is the high watermark.
 - **Auto creation.** A metadata request creates a missing topic with one partition when the client asks for it.
 
@@ -44,15 +46,15 @@ Everything below the frontend, durability, ownership, transfers, and failover, b
 | --- | --- | --- |
 | `ApiVersions` | 0 to 4 | |
 | `Metadata` | 0 to 12 | |
-| `Produce` | 3 to 10 | `acks` 0, 1, and all behave alike: an acknowledged record is durable in the WAL |
-| `Fetch` | 4 to 16 | Long polling with `fetch.min.bytes` and `fetch.max.wait.ms` |
+| `Produce` | 3 to 10 | `acks` 0, 1, and all behave alike: an acknowledged record is durable in object storage |
+| `Fetch` | 4 to 16 | Long polling with `fetch.min.bytes` and `fetch.max.wait.ms`. `partition_max_bytes` is honoured, and the first batch is always returned |
 | `ListOffsets` | 1 to 7 | Earliest, latest, by timestamp, and max timestamp |
-| `OffsetForLeaderEpoch` | 2 to 4 | The leader epoch is the partition's stream epoch |
+| `OffsetForLeaderEpoch` | 2 to 4 | The leader epoch is the epoch of the partition's shard. Any epoch up to the current one answers the log end, since acknowledged records are never cut off |
 | `InitProducerId` | 0 to 4 | Idempotent producers with epoch fencing and sequence checks |
 | `CreateTopics` | 2 to 7 | |
 | `DeleteTopics` | 1 to 6 | |
 | `CreatePartitions` | 0 to 3 | Partitions only grow |
-| `DeleteRecords` | 0 to 2 | Trims a partition. Waits for buffered records to reach data objects, up to the request timeout |
+| `DeleteRecords` | 0 to 2 | Trims a partition |
 | `DescribeConfigs` | 1 to 4 | See [Configs](#configs) |
 | `IncrementalAlterConfigs` | 0 to 1 | See [Configs](#configs) |
 | `DescribeCluster` | 0 to 2 | |
@@ -64,9 +66,8 @@ Everything below the frontend, durability, ownership, transfers, and failover, b
 | `OffsetDelete` | 0 | Not for topics the group is subscribed to |
 | `SaslHandshake`, `SaslAuthenticate` | 0 to 1, 0 to 2 | Advertised with `--auth required`, see [Authentication](#authentication) |
 
-Clients negotiate through `ApiVersions` and stay inside the advertised ranges.
-
-Not supported: transactions and control batches, which are rejected, and the KIP-848 consumer protocol.
+- **Negotiation.** Clients negotiate through `ApiVersions` and stay inside the advertised ranges.
+- **Not supported.** Transactions and control batches, which are rejected, and the KIP-848 consumer protocol.
 
 ## Configs
 
@@ -76,13 +77,18 @@ Not supported: transactions and control batches, which are rejected, and the KIP
 | `retention.ms` | The topic's limit, `-1` when unlimited | Yes |
 | `retention.bytes` | The topic's limit, `-1` when unlimited | Yes |
 
-Both retention configs can be set on `CreateTopics` too, and `-1` removes a limit. Retention goes by when PicoMQ wrote the data, not by record timestamps, so it matches Kafka's `LogAppendTime` topics, see [Retention](/docs/design/streams#retention). Changing any other config fails with `INVALID_CONFIG`.
-
-PicoMQ does not compact topics, so `CreateTopics` refuses `cleanup.policy=compact` with `INVALID_CONFIG` instead of creating a topic that would never compact. This rules out Kafka Connect and Kafka Streams state stores, which need compacted topics. Broker resources describe no configs.
+- **On create.** Both retention configs can be set on `CreateTopics` too, and `-1` removes a limit.
+- **Write time.** Retention goes by when PicoMQ wrote the data, not by record timestamps, so it matches Kafka's `LogAppendTime` topics, see [Retention](/docs/design/streams#retention).
+- **Other configs.** Changing any other config fails with `INVALID_CONFIG`, and broker resources describe no configs.
+- **No compaction.** `CreateTopics` refuses `cleanup.policy=compact` with `INVALID_CONFIG` and never creates a topic that would not compact. This rules out Kafka Connect and Kafka Streams state stores, which need compacted topics.
 
 ## Errors
 
-Kafka error codes for each failure are listed in [Protocols](/docs/design/protocols#errors). A node that is stopping, or that cannot reach the metadata store, answers `NOT_LEADER_OR_FOLLOWER`, so clients refresh their metadata and retry on a live node.
+The Kafka error code for each failure is in [Protocols](/docs/design/protocols#errors).
+
+## Connections
+
+Kafka connections share the node's [request memory](/docs/design/memory#requests) and its [connection limit](/docs/design/memory#connections) with HTTP. The idle timeout defaults to `10` minutes, as Kafka's `connections.max.idle.ms` does.
 
 ## Authentication
 
@@ -96,7 +102,7 @@ With `--auth required` the listener authenticates every connection with SASL PLA
 | `sasl.password` | The token in wire form, `BASE64URL(id).BASE64URL(secret)` |
 | `ssl.ca.location` | With `SASL_SSL` and a private CA, the CA's PEM file |
 
-The token needs the `kafka` audience. A token that has `pico` and `kafka` works over both protocols with one scope, and a token with only `kafka` is a Kafka-only credential.
+- **Audience.** The token needs the `kafka` audience. A token that has `pico` and `kafka` works over both protocols with one scope, and a token with only `kafka` is a Kafka-only credential.
 
 ```bash
 kcat -b node1.internal:9092 -t orders -P \
@@ -122,7 +128,9 @@ Until a connection authenticates, the listener holds it to the same limits a Kaf
 
 ### What the scope allows
 
-Each request needs an operation from the token's scope on the topics it names, and a group request also needs one on its group. The operations are defined under [Scopes](/docs/design/auth#scopes). A topic is matched under its HTTP name, so a scope with the prefix `/orders/` covers the Kafka topics `orders.eu` and `orders.us`.
+Each request needs an operation from the token's scope on the topics it names, and a group request also needs one on its group. The operations are defined under [Scopes](/docs/design/auth#scopes).
+
+- **Topic names.** A topic is matched under its HTTP name, so a scope with the prefix `/orders/` covers the Kafka topics `orders.eu` and `orders.us`.
 
 - **A `group.id` means group requests.** librdkafka's consumer needs a `group.id` even to assign partitions itself, and with one set it sends `FindCoordinator` for that group. A consumer that tracks its own offsets therefore still needs `describe_group` on its `group.id`. Without it, records arrive but the client reports `GroupAuthorizationFailed`.
 - **Reading with no group** needs only `read`, through a low-level consumer such as `kcat -C`.
@@ -145,7 +153,10 @@ Each request needs an operation from the token's scope on the topics it names, a
 | `DeleteGroups` | `delete_group` | none |
 | `ListGroups` | Lists only the groups the token may describe | none |
 
-A refused group answers `GROUP_AUTHORIZATION_FAILED` for that group, whatever the request's topics, as on a Kafka broker. A refused topic answers `TOPIC_AUTHORIZATION_FAILED`, and a refused `InitProducerId` answers `CLUSTER_AUTHORIZATION_FAILED`, so clients surface the same errors they would from a Kafka broker with ACLs. A `Metadata` request for all topics lists only the topics the token may describe. A token that stops being valid closes the connection on its next request, see [Revocation](/docs/design/auth#revocation).
+- **A refused group** answers `GROUP_AUTHORIZATION_FAILED` for that group, whatever the request's topics, as on a Kafka broker.
+- **A refused topic** answers `TOPIC_AUTHORIZATION_FAILED`, and a refused `InitProducerId` answers `CLUSTER_AUTHORIZATION_FAILED`, so clients surface the same errors they would from a Kafka broker with ACLs.
+- **All topics.** A `Metadata` request for all topics lists only the topics the token may describe.
+- **Revocation.** A token that stops being valid closes the connection on its next request, see [Revocation](/docs/design/auth#revocation).
 
 ### Differences from Kafka
 

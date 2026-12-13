@@ -1,4 +1,4 @@
-//! Postgres sink e2e. The SqlSink behaviors that matter in the clustered
+//! Postgres sink e2e. The DurableSink behaviors that matter in the clustered
 //! posture, against a real Postgres when `PICO_TEST_PG_URL` is set:
 //!
 //! ```text
@@ -6,40 +6,47 @@
 //!     cargo test -p picomq-sql --test pg_e2e
 //! ```
 //!
-//! Skipped (pass, with a note) when the variable is absent. WIPES the three
+//! Skipped (pass, with a note) when the variable is absent. WIPES the
 //! metadata tables first. Point it at a dedicated test database.
 
 use std::sync::Arc;
 use std::time::Duration;
 
-use picomq_metadata::{CommandSink, MetadataCommand, MetadataResult, Proposer};
-use picomq_sql::{LeaseConfig, LeaseKeeper, MetaStore, PgStore, SqlSink, SqlSinkConfig};
+use picomq_metadata::{
+    CatalogRow, CommandSink, DurableConfig, DurableSink, GroupRow, LeaseConfig, LeaseKeeper,
+    MetadataCommand, MetadataResult, Proposer, ShardAssignment, Store,
+};
+use picomq_sql::SqlStore;
 
-fn config() -> SqlSinkConfig {
-    SqlSinkConfig {
+fn config() -> DurableConfig {
+    DurableConfig {
         poll_interval: Duration::from_millis(5),
-        // Rows, not commands: group commit can pack all 60 creates into one
-        // row per sink. 2 sequential registers + 1 row per sink is the
-        // guaranteed minimum, so 4 is always reached.
-        snapshot_every: 4,
-        snapshot_min_interval: Duration::ZERO,
-        ..SqlSinkConfig::default()
+        ..DurableConfig::default()
     }
 }
 
-fn register(node_id: i32, node_epoch: i64) -> MetadataCommand {
+fn register(node_id: i32, node_epoch: u64) -> MetadataCommand {
     MetadataCommand::RegisterNode {
         wal: String::new(),
-        node_id,
+        node_id: Some(node_id),
         node_epoch,
         http_address: String::new(),
         slots: 1,
         protocol_addresses: Default::default(),
+        joining: false,
     }
 }
 
+fn group(name: &str) -> CatalogRow {
+    CatalogRow::Group(GroupRow {
+        name: name.to_owned(),
+        stream_id: 0,
+        shard_id: 0,
+    })
+}
+
 #[tokio::test]
-async fn postgres_sink_multi_writer_snapshot_and_lease() {
+async fn postgres_sink_multi_writer_and_lease() {
     let Ok(url) = std::env::var("PICO_TEST_PG_URL") else {
         eprintln!("PICO_TEST_PG_URL not set; skipping postgres e2e");
         return;
@@ -48,17 +55,21 @@ async fn postgres_sink_multi_writer_snapshot_and_lease() {
     let admin = sqlx::PgPool::connect(&url)
         .await
         .expect("connect for cleanup");
-    sqlx::query("DROP TABLE IF EXISTS meta_log, meta_snapshot, meta_lease")
-        .execute(&admin)
-        .await
-        .expect("drop tables");
+    sqlx::query(
+        "DROP TABLE IF EXISTS pico_meta, pico_shards, pico_nodes, pico_prepared, pico_objects, \
+         pico_trims, pico_destroyed, pico_topics, pico_groups, pico_tokens, pico_producers, \
+         pico_lease",
+    )
+    .execute(&admin)
+    .await
+    .expect("drop tables");
     admin.close().await;
 
     // Two independent sinks (two "nodes") over the same database.
-    let store_a: Arc<dyn MetaStore> = Arc::new(PgStore::connect(&url).await.unwrap());
-    let store_b: Arc<dyn MetaStore> = Arc::new(PgStore::connect(&url).await.unwrap());
-    let (sink_a, views_a) = SqlSink::open(store_a.clone(), config()).await.unwrap();
-    let (sink_b, views_b) = SqlSink::open(store_b.clone(), config()).await.unwrap();
+    let store_a = Arc::new(SqlStore::postgres(&url).await.unwrap());
+    let store_b = Arc::new(SqlStore::postgres(&url).await.unwrap());
+    let (sink_a, lookup_a) = DurableSink::open(store_a.clone(), config()).await.unwrap();
+    let (sink_b, lookup_b) = DurableSink::open(store_b.clone(), config()).await.unwrap();
     let (sink_a, sink_b) = (Arc::new(sink_a), Arc::new(sink_b));
 
     sink_a.propose(register(1, 10)).await.unwrap();
@@ -73,8 +84,9 @@ async fn postgres_sink_multi_writer_snapshot_and_lease() {
             (sink_b.clone(), 2, 20)
         };
         handles.push(tokio::spawn(async move {
-            sink.propose(MetadataCommand::CreateStream {
+            sink.propose(MetadataCommand::CreateLog {
                 proposer: Proposer::new(node_id, node_epoch),
+                row: group(&format!("group-{i}")),
             })
             .await
             .unwrap()
@@ -84,7 +96,10 @@ async fn postgres_sink_multi_writer_snapshot_and_lease() {
     let mut ids = Vec::new();
     for handle in handles {
         match handle.await.unwrap() {
-            MetadataResult::Id(id) => ids.push(id),
+            MetadataResult::Row(Some(row)) => match *row {
+                CatalogRow::Group(row) => ids.push(row.stream_id >> 20),
+                other => panic!("unexpected row {other:?}"),
+            },
             other => panic!("unexpected result {other:?}"),
         }
     }
@@ -92,24 +107,12 @@ async fn postgres_sink_multi_writer_snapshot_and_lease() {
     assert_eq!(ids, (0..60).collect::<Vec<u64>>());
 
     // Both replicas converge.
-    let target = views_a
-        .load()
-        .applied_index
-        .max(views_b.load().applied_index);
-    let view_a = views_a.wait_applied(target).await;
-    let view_b = views_b.wait_applied(target).await;
-    assert_eq!(view_a.state, view_b.state);
-    assert_eq!(view_a.state.streams().len(), 60);
-
-    // The snapshot cycle ran against Postgres (62 rows >> snapshot_every=16).
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while store_a.load_snapshot().await.unwrap().is_none() {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "snapshot never written"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let target = lookup_a.local().version().max(lookup_b.local().version());
+    let local_a = lookup_a.wait(target).await;
+    let local_b = lookup_b.wait(target).await;
+    assert_eq!(local_a.nodes(), local_b.nodes());
+    assert_eq!(local_a.shards(), local_b.shards());
+    assert_eq!(store_a.load().await.unwrap().counters.next_log, 60);
 
     // Lease election on Postgres: exactly one leader, clean handover.
     let lease_config = LeaseConfig {
@@ -133,21 +136,49 @@ async fn postgres_sink_multi_writer_snapshot_and_lease() {
         .unwrap();
     keeper_b.shutdown().await;
 
-    // Restart recovery from Postgres (snapshot + tail).
     drop(sink_a);
     drop(sink_b);
-    let store: Arc<dyn MetaStore> = Arc::new(PgStore::connect(&url).await.unwrap());
-    let (sink, views) = SqlSink::open(store, config()).await.unwrap();
-    assert_eq!(views.load().state.streams().len(), 60);
+    let store = Arc::new(SqlStore::postgres(&url).await.unwrap());
+    let (sink, _) = DurableSink::open(store.clone(), config()).await.unwrap();
+    assert_eq!(store.load().await.unwrap().counters.next_log, 60);
     let next = sink
-        .propose(MetadataCommand::CreateStream {
+        .propose(MetadataCommand::CreateLog {
             proposer: Proposer::new(1, 10),
+            row: group("after-restart"),
         })
         .await
         .unwrap();
+    let MetadataResult::Row(Some(row)) = next.result else {
+        panic!("a group was created");
+    };
     assert_eq!(
-        next.result,
-        MetadataResult::Id(60),
-        "id counter survived restart"
+        *row,
+        CatalogRow::Group(GroupRow {
+            name: "after-restart".to_owned(),
+            stream_id: 60 << 20,
+            shard_id: 0,
+        }),
+        "the stream counter survived the restart"
     );
+
+    let quiet = DurableConfig {
+        fallback_interval: Duration::from_secs(60),
+        ..config()
+    };
+    let other = Arc::new(SqlStore::postgres(&url).await.unwrap());
+    let (_other, other_lookup) = DurableSink::open(other, quiet).await.unwrap();
+    let written = sink
+        .propose(MetadataCommand::AssignShards {
+            proposer: Proposer::new(1, 10),
+            assignments: vec![ShardAssignment {
+                shard_id: 5,
+                node_id: Some(1),
+                expected_epoch: 0,
+            }],
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), other_lookup.wait(written.version))
+        .await
+        .expect("a commit notifies the other node well before its fallback poll");
 }

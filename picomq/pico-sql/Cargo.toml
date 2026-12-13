@@ -4,23 +4,27 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "PicoMQ SQL metadata sink: the durable command log in SQLite/Postgres"
+description = "PicoMQ SQL metadata backend: the metadata tables and lease row in SQLite/Postgres"
 repository.workspace = true
+
+[features]
+testing = []
 
 [dependencies]
 s3stream = { workspace = true }
 picomq-metadata = { workspace = true }
-picomq-common = { workspace = true }
+picomq-core = { workspace = true }
 
 async-trait = { workspace = true }
 bytes = { workspace = true }
+serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-proptest = { workspace = true }
+picomq-sql = { path = ".", features = ["testing"] }
 tempfile = { workspace = true }
 
 [lints]

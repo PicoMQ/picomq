@@ -99,7 +99,7 @@ Some newer systems address routing by changing the storage layout. Records are k
 
 ## Pico: the stream is the primitive
 
-Pico makes the per-entity log a first class object. Every entity gets its own stream, named like a path and backed by its own log. Idle streams have no cost and a deployment holds millions of them, so unrelated entities never share a log and no compaction is needed to keep an entity's records together.
+Pico makes the per-entity log a first class object. Every entity gets its own stream, named like a path and backed by its own log. An idle stream costs one row and its objects, and a deployment holds millions of them, so unrelated entities never share a log and no compaction is needed to keep an entity's records together.
 
 <div class="pico-diagram">
 <svg viewBox="0 0 680 270" width="680" role="img" aria-label="Producers write to exact streams under a users prefix. One reader tails a single stream, another works the whole prefix.">
@@ -140,7 +140,7 @@ Producers write to a named stream, so there is no partitioner. Reading one entit
 | --- | --- | --- |
 | **Point reads** | Finding one entity's records requires scanning the whole partition | The entity is the stream. It is addressed by name and only its records are read |
 | **Isolation** | Offsets are per partition, so one bad record blocks every entity behind it | Offsets and failures are scoped to one stream |
-| **Rescaling** | Changing partition counts moves data and disrupts all consumers. Hot partitions cannot be split in place | The stream is the unit of placement. A hot stream moves to another node on its own and offsets do not change |
+| **Rescaling** | Changing partition counts moves data and disrupts all consumers. Hot partitions cannot be split in place | Streams are grouped into shards, and shards move between nodes without moving data or changing offsets. A new node takes its share of the shards |
 | **Lifecycle** | Retention applies per topic. One entity's data cannot be trimmed or deleted independently | Retention, trimming, and deletion are per stream operations |
 
-Funneling works on PicoMQ too. A topic can have N partitions, and Kafka producers and consumer groups use them as they would on Kafka, through the [Kafka protocol](/docs/kafka). Reads are 1x sequential. Records are not deleted by age: a topic is trimmed explicitly, or expires as a whole once idle for its TTL.
+Funneling works on PicoMQ too. A topic can have N partitions, and Kafka producers and consumer groups use them as they would on Kafka, through the [Kafka protocol](/docs/kafka). Reads are 1x sequential. A topic can keep records by age or by size, be trimmed explicitly, or expire as a whole once idle for its TTL, see [Topics and streams](/docs/design/streams#retention).

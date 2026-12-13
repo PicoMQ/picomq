@@ -220,7 +220,7 @@ async fn token_lifecycle_issue_list_revoke() {
 }
 
 /// A revoke through the control plane takes effect on the data plane at
-/// once: the conditional delete is applied through the metadata log before
+/// once: the conditional delete is applied through the metadata store before
 /// the admin call returns, and the authorizer cache never serves a record
 /// newer state has removed.
 #[tokio::test]

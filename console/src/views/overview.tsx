@@ -1,5 +1,5 @@
 import { useQuery } from '@tanstack/preact-query'
-import { Activity, Archive, GitCommitHorizontal, HardDrive, Layers, Network, Recycle } from 'lucide-preact'
+import { Boxes, Database, GitCommitHorizontal, HardDrive, Network, Recycle } from 'lucide-preact'
 
 import { cluster } from '../api/cluster'
 import { nodes } from '../api/nodes'
@@ -8,10 +8,10 @@ import { REFRESH_MS, usePages } from '../api/query'
 import { Age } from '../components/age'
 import { Details } from '../components/details'
 import { Heading } from '../components/heading'
+import { MembershipTag } from '../components/membership'
 import { List } from '../components/list'
 import { Pending } from '../components/notice'
 import { Table } from '../components/table'
-import { Tag } from '../components/tag'
 import { View } from '../components/view'
 import * as format from '../format'
 import { topicPage } from '../location'
@@ -33,20 +33,15 @@ export default function Overview() {
           <Heading
             title={state.data.clusterId}
             icon={Network}
-            tags={state.data.fenced ? <Tag kind="danger">fenced</Tag> : <Tag kind="success">running</Tag>}
+            tags={<MembershipTag membership={state.data.membership} />}
           />
           <Details
             items={[
-              { label: 'Streams', icon: Layers, value: format.count(state.data.streamCount) },
+              { label: 'Shards', icon: Boxes, value: format.count(state.data.shardCount) },
               { label: 'Objects', icon: HardDrive, value: format.count(state.data.objectCount) },
-              { label: 'Applied index', icon: GitCommitHorizontal, value: format.count(state.data.appliedIndex) },
-              { label: 'Pending transfers', icon: Activity, value: format.count(state.data.pendingTransferCount) },
+              { label: 'Metadata version', icon: GitCommitHorizontal, value: format.count(state.data.version) },
+              { label: 'Stored', icon: Database, value: format.bytes(state.data.storedBytes) },
               { label: 'GC backlog', icon: Recycle, value: format.count(state.data.gc.backlog) },
-              {
-                label: 'Last snapshot',
-                icon: Archive,
-                value: state.data.snapshot.lastAtMs === 0 ? 'none yet' : <Age atMs={state.data.snapshot.lastAtMs} />,
-              },
             ]}
           />
         </>

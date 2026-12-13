@@ -1,21 +1,25 @@
 # Admin API
 
-Every node runs an admin listener next to its protocol listener, on `9090` by default. It serves the health probes, a JSON API over the whole cluster, Prometheus metrics, and the [console](/docs/operations/console). The console and the [CLI admin commands](/docs/operations/cli#admin-commands) are clients of this API, so anything they show is available to scripts and monitoring directly.
+Every node runs an admin listener next to its protocol listener, on `9090` by default. It serves the health probes, a JSON API over the whole cluster, Prometheus metrics, and the [console](/docs/operations/console).
+
+The console and the [CLI admin commands](/docs/operations/cli#admin-commands) are clients of this API, so anything they show is available to scripts and monitoring directly.
 
 ## Any node answers
 
-Every route works on every node. Most are answered from the node's in-memory metadata view, never from the database, so polling them puts no load on Postgres. The rest need live state that one node holds, and the node that received the request forwards it there with the caller's token.
+Every route works on every node. Some need live state that one node holds, and the node that received the request forwards it there with the caller's token.
 
 | Answered by | Routes |
 | --- | --- |
-| The receiving node, from metadata | cluster, overview, transfers, nodes, topics, tokens, group names |
-| The partition's owner | partition offsets, records, produce, trim |
+| The receiving node, from the node and shard rows it holds in memory | nodes, shards |
+| The receiving node, from the [metadata](/docs/design/metadata#tables) cache or the database | cluster, topics, tokens, group names |
+| The partition's owner | partition offsets and sizes, records, produce, trim, transfers |
+| Every node, added up by the receiving node | overview |
 | The group's coordinator | group detail, members, offsets, resets, deletes, and each group's state in the group list |
 | The named node | `/admin/nodes/{id}/metrics` |
 
 - **Address.** Forwarding uses the admin address each node registers, `--admin-address` (`PICO_ADMIN_ADDRESS`). It defaults to `http://{admin-listen}`, which other nodes reach only when the listener binds a routable address, so set it to the URL the other nodes should use.
 - **TLS.** Nodes whose certificates come from a private CA also need [`PICO_TLS_CA_CERTIFICATE`](/docs/operations/tls#clients) to trust each other.
-- **Internal routes.** Nodes gather group states and live offsets from each other through `POST /admin/nodes/{id}/groups` and `POST /admin/nodes/{id}/offsets`, which check the same permissions as the routes they serve.
+- **Internal routes.** Nodes gather group states, live offsets, sizes, and usage from each other through `POST /admin/nodes/{id}/groups`, `/offsets`, `/size`, and `/usage`, which check the same permissions as the routes they serve.
 
 | Status | Forwarding failed because |
 | --- | --- |
@@ -35,14 +39,14 @@ Every route works on every node. Most are answered from the node's in-memory met
 | Route | Permission | What it does |
 | --- | --- | --- |
 | `GET /health` | open | Liveness, answers whenever the process is up |
-| `GET /ready` | open | `200` when ready, `503` when not, with `ready`, `serving`, `registered`, `fenced`, `appliedIndex`, and `nodeId` |
-| `GET /admin/cluster` | `cluster_read` | Identity and epoch, `registered` and `fenced`, applied index, stream and object counts, the `gc` backlog, KV size, snapshot stats, lease holder, `pendingTransferCount` |
+| `GET /ready` | open | `200` when ready, `503` when not, with `ready`, `serving`, `membership`, `version`, and `nodeId` |
+| `GET /admin/cluster` | `cluster_read` | Identity and epoch, `membership`, the metadata version, `shardCount`, `objectCount`, `storedBytes`, `preparedObjectCount`, topic and token counts, the `gc` backlog, and `leaseHolder` |
 | `GET /admin/overview` | `cluster_read` | The ten largest topics by stored bytes and the ten busiest by write rate, recomputed at most every `60` s when asked, with `computedAtMs`. Rates compare two passes, so `writeRateSinceMs` is `null` until a node's second pass |
-| `GET /admin/transfers` | `cluster_read` | Pending transfers, each `{log, fromNode, toNode}` |
-| `POST /admin/transfers` | `transfer_stream` | Starts a transfer, body `{"topic": name, "partition": n, "toNode": id}`. `202`, completion is asynchronous |
-| `GET /admin/nodes?fenced=` | `node_read` | Registered nodes with `nodeEpoch`, `advertisedAddress`, `slots`, `openingCount` (logs open on the node), `placedCount` (closed logs placed on it), `local`, and `fenced` |
+| `GET /admin/shards` | `cluster_read` | Every shard as `{shard, nodeId, epoch}`, with `nodeId` `null` for a free one |
+| `POST /admin/transfers` | `transfer_stream` | Moves a partition's [shard](/docs/design/transfers#moving-a-partition) to a node, body `{"topic": name, "partition": n, "toNode": id}`. `200` once the move is done, with `{log, shard, fromNode, toNode}` |
+| `GET /admin/nodes?membership=` | `node_read` | Registered nodes with `nodeEpoch`, `advertisedAddress`, `slots`, `shardCount`, `local`, and `membership`, which is `joining`, `active`, or `fenced` |
 | `GET /admin/nodes/{id}` | `node_read` | One node in the same shape |
-| `POST /admin/nodes/{id}` | `update_node_slots` | Sets the node's placement slots, body `{"slots": n}` |
+| `POST /admin/nodes/{id}` | `update_node_slots` | Sets the node's slots, body `{"slots": n}`. The balancer then moves shards to match |
 | `GET /metrics` | `node_read` | This node's [metrics](#metrics) |
 | `GET /admin/nodes/{id}/metrics` | `node_read` | Another node's metrics, through this one |
 
@@ -55,7 +59,7 @@ Every route works on every node. Most are answered from the node's in-memory met
 | `GET /admin/topics/{name}` | `head` | The topic plus `storedBytes` and how many partitions each node owns |
 | `PATCH /admin/topics/{name}` | `create` | Raises `partitions` or changes `retentionMs` and `retentionBytes`, `null` clearing a limit |
 | `DELETE /admin/topics/{name}` | `delete` | Deletes the topic. `204` |
-| `GET /admin/topics/{name}/partitions?node=` | `head` | Partitions with owner, epoch, state, start and next offset, stored bytes, and any pending transfer |
+| `GET /admin/topics/{name}/partitions?node=` | `head` | Partitions with `shard`, owner, epoch, start and next offset, and stored bytes |
 | `GET /admin/topics/{name}/partitions/{index}` | `head` | One partition in the same shape |
 | `POST /admin/topics/{name}/partitions/{index}/trim` | `trim` | Deletes records before an offset, body `{"before": offset}`, answers the new `startOffset` |
 
@@ -115,7 +119,9 @@ Producing takes the same layout without the read-only parts: `{key, value, heade
 | `POST /admin/groups/{group}/offsets/reset` | `consume`, `read` on the topic | Moves offsets, see below |
 | `DELETE /admin/groups/{group}/offsets?topic=` | `delete_group` | Forgets one topic's offsets. `204` |
 
-A reset takes `{"topic": name, "to": target, "partitions": [n]}`, where `partitions` defaults to all of them and `to` is `"earliest"`, `"latest"`, `{"offset": n}`, or `{"timestamp": ms}`. It answers the new positions as `{"partitions": [{"partition": n, "offset": n}]}`. Resets and deletes need the group to have no members, like Kafka, and answer `409` while consumers are connected.
+- **Reset body.** `{"topic": name, "to": target, "partitions": [n]}`, where `partitions` defaults to all of them and `to` is `"earliest"`, `"latest"`, `{"offset": n}`, or `{"timestamp": ms}`.
+- **Reset answer.** The new positions, as `{"partitions": [{"partition": n, "offset": n}]}`.
+- **No members.** Resets and deletes need the group to have no members, like Kafka, and answer `409` while consumers are connected.
 
 ### Tokens
 
@@ -135,17 +141,24 @@ The token routes, `GET` and `POST /admin/tokens` and `DELETE /admin/tokens/{id}`
 | `pico_records_in_total`, `pico_bytes_in_total` | counter | none, records and bytes appended |
 | `pico_records_out_total`, `pico_bytes_out_total` | counter | none, records and bytes read |
 | `pico_group_rebalances_total` | counter | none |
-| `pico_transfers_total` | counter | `status`, `completed` or `failed` |
+| `pico_transfers_total` | counter | `status`, `completed` or `failed`, shard transfers from this node |
 | `pico_auth_failures_total` | counter | `protocol`, `reason` |
 | `pico_connections` | gauge | `listener`, `stream`, `kafka`, or `admin` |
 | `pico_live_readers` | gauge | none, open long polls and live reads |
 | `pico_groups_coordinated` | gauge | none |
-| `pico_logs_owned` | gauge | none, partitions this node owns |
+| `pico_shards_served` | gauge | none, shards this node serves |
+| `pico_open_streams` | gauge | none, stream handles open in the engine |
+| `pico_wal_uploads` | gauge | none, WAL writes in flight |
+| `pico_utilization` | gauge | none, how busy the node is in percent, see [Utilization](/docs/design/memory#utilization) |
+| `pico_memory_bytes`, `pico_memory_limit_bytes` | gauge | `holder`: `log_cache`, `log_memory`, `block_cache`, `index_cache`, `metadata_cache`, `wal`, `requests`, `open_streams`, or `connections`, see [Memory and backpressure](/docs/design/memory#shares) |
+| `pico_process_resident_bytes`, `pico_process_allocated_bytes` | gauge | none, what the process holds and what its allocator has handed out |
 
 ## Interpreting the numbers
 
-- **Applied index.** The cluster's logical clock, the position of the last metadata command this node has applied. It grows with all activity, including background work, so steady growth on an idle-looking cluster is normal. Two nodes briefly showing different values just means one is a moment behind on the log.
-- **Readiness.** A node is ready once it is serving and registered, and never while it is fenced. A fenced node stops on its own, see [Failover](/docs/design/failover), and its row keeps `fenced: true` until the node restarts and registers again. A row that stays fenced means that node is gone, and its streams have already moved.
+- **Metadata version.** The cluster's logical clock, the version of the latest metadata commit this node has installed. It grows with all activity, including background work, so steady growth on an idle-looking cluster is normal. Two nodes briefly showing different values just means one is a moment behind.
+- **Readiness.** A node is ready once it is serving and registered, joining or active, and never while it is fenced. A joining node is ready on purpose: the load balancer that reads this is what lets it join.
+- **Membership.** A fenced node stops on its own, and its row is removed once its shards are recovered, see [Nodes](/docs/design/nodes#membership). A row that stays `fenced` means its shards are still being recovered.
+- **Memory.** A holder whose `pico_memory_bytes` sits at its limit is doing what its row in [Shares](/docs/design/memory#shares) says: waiting, evicting, or refusing.
 - **GC backlog.** The number of objects marked for deletion that the cleaner has not yet processed. It should hover near zero, and sustained growth means cleanup is not keeping up or the lease holder is unhealthy. `leaseHolder` says whether this node currently runs that maintenance.
 
 ## Exposure

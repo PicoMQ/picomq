@@ -57,6 +57,7 @@ pub const SEQ_NOW: &str = "now";
 pub const SEQ_BEGINNING: &str = "0";
 pub const E_NOT_FOUND: &str = "not_found";
 pub const E_BAD_REQUEST: &str = "bad_request";
+pub const E_OFFSET_OUT_OF_RANGE: &str = "offset_out_of_range";
 pub const E_FENCED: &str = "fenced";
 pub const E_SEQUENCE_GAP: &str = "sequence_gap";
 pub const E_MATCH_FAILED: &str = "match_failed";
@@ -123,7 +124,7 @@ pub fn error_kind(status: u16, code: &str, closed: bool) -> ErrorKind {
         404 => ErrorKind::NotFound,
         409 if closed || code == E_CLOSED => ErrorKind::Closed,
         409 | 412 => ErrorKind::Conflict,
-        410 => ErrorKind::OffsetGone,
+        410 => ErrorKind::OffsetOutOfRange,
         _ => ErrorKind::Other,
     }
 }
@@ -194,11 +195,7 @@ pub fn sse_data_event(records: &[SequencedRecord], next_seq: u64) -> Bytes {
     let json = encode_json_read(records);
     let json = String::from_utf8(json.to_vec()).expect("json is utf-8");
     let mut out = format!("event: data\nid: {next_seq}\n");
-    for line in crate::sse::lines(&json) {
-        out.push_str("data:");
-        out.push_str(line);
-        out.push('\n');
-    }
+    crate::sse::push_data(&mut out, &json);
     out.push('\n');
     Bytes::from(out)
 }
@@ -211,7 +208,10 @@ pub fn sse_control_event(next_seq: u64, up_to_date: bool, closed: bool) -> Bytes
         node.insert("closed".into(), json!(true));
     }
     let json = serde_json::to_string(&Value::Object(node)).expect("json encode");
-    Bytes::from(format!("event: control\nid: {next_seq}\ndata:{json}\n\n"))
+    let mut out = format!("event: control\nid: {next_seq}\n");
+    crate::sse::push_data(&mut out, &json);
+    out.push('\n');
+    Bytes::from(out)
 }
 
 #[derive(Debug, Clone)]

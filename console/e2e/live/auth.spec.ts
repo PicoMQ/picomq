@@ -14,7 +14,7 @@ test('a token is asked for, a wrong one is refused, and sign out locks again', a
 
   await page.getByLabel('Token').fill(TOKEN)
   await page.getByRole('button', { name: 'Sign in' }).click()
-  await expect(page.getByText('Applied index')).toBeVisible()
+  await expect(page.getByText('Metadata version')).toBeVisible()
 
   await page.getByRole('button', { name: 'Sign out' }).click()
   await expect(page.getByRole('heading', { name: 'PicoMQ Console' })).toBeVisible()
