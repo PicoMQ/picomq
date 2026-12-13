@@ -100,14 +100,14 @@ Streams are URL paths, so any HTTP client works too:
 
 ```bash
 # create
-curl -X PUT -H 'Content-Type: text/plain' http://localhost:4437/streams/orders
+curl -L -X PUT -H 'Content-Type: text/plain' http://localhost:4437/streams/orders
 
 # append one record
-curl -X POST -H 'Content-Type: text/plain' -d 'order-1' \
+curl -L -X POST -H 'Content-Type: text/plain' -d 'order-1' \
     http://localhost:4437/streams/orders
 
 # read from the start
-curl 'http://localhost:4437/streams/orders?seq=0'
+curl -L 'http://localhost:4437/streams/orders?seq=0'
 ```
 
 Appends return the sequence of their first record in the `Pico-Start-Seq` header, and the next free one in `Pico-Next-Seq`. Reads accept `seq=now` to start at the tail, `live=long-poll` to wait for the next record, and `live=sse` to keep the response open as an event stream.
@@ -118,17 +118,17 @@ The protocol is plain HTTP on the [Durable Streams](/docs/design/protocols) wire
 
 ```bash
 # create
-curl -X PUT -H 'Content-Type: text/plain' http://localhost:4437/streams/orders
+curl -L -X PUT -H 'Content-Type: text/plain' http://localhost:4437/streams/orders
 
 # append one record
-curl -X POST -H 'Content-Type: text/plain' -d 'order-1' \
+curl -L -X POST -H 'Content-Type: text/plain' -d 'order-1' \
     http://localhost:4437/streams/orders
 
 # read from the start
-curl http://localhost:4437/streams/orders
+curl -L http://localhost:4437/streams/orders
 
 # follow from the tail
-curl -N 'http://localhost:4437/streams/orders?offset=now&live=sse'
+curl -L -N 'http://localhost:4437/streams/orders?offset=now&live=sse'
 ```
 
 Position state travels in `Stream-*` response headers, so a reader resumes from its last offset with `?offset=`.
@@ -139,13 +139,13 @@ Standard Kafka clients connect to the `--kafka-listen` address. Producing auto-c
 
 ```bash
 # produce
-printf 'order-1\norder-2\n' | kcat -P -b localhost:9092 -t orders
+printf 'order-1\norder-2\n' | kcat -P -b 127.0.0.1:9092 -t orders
 
 # consume from the start
-kcat -C -b localhost:9092 -t orders -o beginning -e
+kcat -C -b 127.0.0.1:9092 -t orders -o beginning -e
 
 # consume with a group, offsets are committed and survive restarts
-kcat -G orders-group -b localhost:9092 -X auto.offset.reset=earliest orders
+kcat -G orders-group -b 127.0.0.1:9092 -X auto.offset.reset=earliest orders
 ```
 
 Topics map to streams one to one. Detail is in the [Kafka protocol](/docs/kafka) reference.
