@@ -81,7 +81,7 @@ mib() {
 
 wait_for_pico
 
-echo "cold replay: ${readers} readers from seq=0"
+echo "replay: ${readers} readers from seq=0"
 before="$(nestor_counters)"
 served="$(replay "$readers")"
 after="$(nestor_counters)"
@@ -96,8 +96,8 @@ echo "  delivered to readers   $(mib "$served")"
 echo "  fetched from origin    $(mib "$origin_bytes") in ${origin_req} requests"
 echo "  blocks                 miss=${misses} joined=${joined} hit=${hits}"
 
-if (( origin_bytes == 0 )); then
-    echo "no origin traffic, PicoMQ is not reading through Nestor" >&2
+if (( hits + misses + joined == 0 )); then
+    echo "no block reads at Nestor, PicoMQ is not reading through Nestor" >&2
     exit 1
 fi
 if (( origin_bytes * 4 > served )); then
@@ -105,7 +105,6 @@ if (( origin_bytes * 4 > served )); then
     exit 1
 fi
 
-first_origin_bytes=$origin_bytes
 
 echo
 echo "restart PicoMQ, replay once"
@@ -124,14 +123,12 @@ echo "  delivered to reader    $(mib "$served")"
 echo "  fetched from origin    $(mib "$origin_bytes") in ${origin_req} requests"
 echo "  blocks                 miss=${misses} hit=${hits}"
 
-# Remaining misses are the newest records PicoMQ served from its WAL cache
-# before the restart, which Nestor never saw.
 if (( hits == 0 )); then
     echo "expected cache hits after the restart" >&2
     exit 1
 fi
-if (( origin_bytes >= first_origin_bytes )); then
-    echo "origin traffic did not drop after the restart" >&2
+if (( origin_bytes * 4 > served )); then
+    echo "origin fetched more than a quarter of what was served" >&2
     exit 1
 fi
 

@@ -6,7 +6,7 @@ use picomq_client::ClientConfig;
 use picomq_protocol::{check_path, stream_segment};
 use serde_json::Value;
 
-use crate::io::note;
+use crate::io::{note, out};
 use crate::stream::Endpoint;
 
 #[derive(Debug, Args)]
@@ -87,7 +87,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             if args.json {
                 return print_json(&body);
             }
-            println!(
+            out(format!(
                 "cluster={} node={} epoch={} address={} membership={} version={}",
                 body["clusterId"].as_str().unwrap_or("-"),
                 body["nodeId"],
@@ -95,15 +95,15 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                 body["advertisedAddress"].as_str().unwrap_or("-"),
                 body["membership"].as_str().unwrap_or("-"),
                 body["version"],
-            );
-            println!(
+            ));
+            out(format!(
                 "shards={} objects={} storedBytes={} gcBacklog={} leaseHolder={}",
                 body["shardCount"],
                 body["objectCount"],
                 body["storedBytes"],
                 body["gc"]["backlog"],
                 body["leaseHolder"],
-            );
+            ));
         }
         AdminCommand::Nodes => {
             let nodes = api.every("/admin/nodes").await?;
@@ -111,7 +111,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                 return print_json(&Value::Array(nodes));
             }
             for node in &nodes {
-                println!(
+                out(format!(
                     "node={} epoch={} address={} slots={} shards={} membership={}{}",
                     node["nodeId"],
                     node["nodeEpoch"],
@@ -124,7 +124,7 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                     } else {
                         ""
                     },
-                );
+                ));
             }
         }
         AdminCommand::Shards => {
@@ -133,10 +133,10 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
                 return print_json(&Value::Array(shards));
             }
             for shard in &shards {
-                println!(
+                out(format!(
                     "shard={} node={} epoch={}",
                     shard["shard"], shard["nodeId"], shard["epoch"],
-                );
+                ));
             }
         }
         AdminCommand::Stream { stream, partition } => {
@@ -144,14 +144,14 @@ pub async fn run(args: AdminArgs, flags: &Endpoint) -> Result<i32, String> {
             if args.json {
                 return print_json(&body);
             }
-            println!(
+            out(format!(
                 "stream={stream} partition={} id={} shard={} owner={} epoch={}",
                 body["index"], body["streamId"], body["shard"], body["ownerNodeId"], body["epoch"],
-            );
-            println!(
+            ));
+            out(format!(
                 "start={} next={} current={} stored_bytes={}",
                 body["startOffset"], body["nextOffset"], body["current"], body["storedBytes"],
-            );
+            ));
         }
         AdminCommand::Transfer {
             stream,
@@ -271,9 +271,6 @@ fn partition_path(stream: &str, partition: u32) -> String {
 /// The move is done once no transfer is pending and the row points at the
 /// target.
 fn print_json(body: &Value) -> Result<i32, String> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(body).map_err(|e| e.to_string())?
-    );
+    out(serde_json::to_string_pretty(body).map_err(|e| e.to_string())?);
     Ok(0)
 }

@@ -13,7 +13,7 @@ use clap::{Args, Subcommand};
 use picomq_auth::AccessToken;
 use picomq_client::ClientConfig;
 
-use crate::io::note;
+use crate::io::{note, out};
 use crate::stream::Endpoint;
 
 const KEYRING_SERVICE: &str = "picomq";
@@ -193,18 +193,18 @@ pub async fn run(command: AuthCommand, flags: &Endpoint) -> Result<i32, String> 
         }
         AuthCommand::Status => {
             let Some(token) = lookup(&profile)? else {
-                println!("profile={profile} token=none");
+                out(format!("profile={profile} token=none"));
                 return Ok(1);
             };
             let id = AccessToken::parse(&token)
                 .map(|t| t.id)
                 .unwrap_or_else(|_| "(unparseable)".to_owned());
-            print!("profile={profile} token={id}");
+            let line = format!("profile={profile} token={id}");
             let endpoint = crate::config::selected(flags.profile.as_deref())?
                 .endpoint
                 .or_else(|| flags.endpoint.clone());
             let Some(endpoint) = endpoint else {
-                println!(" endpoint=none");
+                out(format!("{line} endpoint=none"));
                 return Ok(0);
             };
             // Any answer but 401 means the server accepted the credential.
@@ -225,7 +225,7 @@ pub async fn run(command: AuthCommand, flags: &Endpoint) -> Result<i32, String> 
                 403 => "authenticated (out of scope for listing)",
                 _ => "authenticated",
             };
-            println!(" endpoint={endpoint} status={verdict}");
+            out(format!("{line} endpoint={endpoint} status={verdict}"));
             if response.status() == 401 {
                 return Ok(1);
             }

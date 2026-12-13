@@ -1,6 +1,6 @@
 # Replay fan-out with Nestor
 
-[Nestor](https://nestor.picomq.com/) is a read-through block cache for S3-compatible object storage. It speaks S3, so PicoMQ uses it as the endpoint for the data bucket. Reads of committed objects are served from Nestor's RAM and disk after the first fetch. Writes pass through to the origin.
+[Nestor](https://nestor.picomq.com/) is a read-through block cache with an S3 API, so PicoMQ uses it as the endpoint for the data bucket. It serves reads from RAM and disk, forwards writes to the origin and caches each `PUT` body up to `populate_max`.
 
 Source: [`examples/storage/nestor-fanout`](https://github.com/PicoMQ/picomq/tree/main/examples/storage/nestor-fanout).
 
@@ -66,7 +66,7 @@ Source: [`examples/storage/nestor-fanout`](https://github.com/PicoMQ/picomq/tree
 
 | Path | Endpoint | Why |
 | --- | --- | --- |
-| `--storage` | Nestor | Committed objects are read many times. Immutable keys, one origin fetch per block. |
+| `--storage` | Nestor | Committed objects are read many times. Immutable keys, at most one origin fetch per block. |
 | `--wal` | Object store | Written once, read on recovery. Nothing to cache. |
 
 PicoMQ's own block cache is per node and per process. Nestor is shared by every node and survives PicoMQ restarts and stream transfers.
@@ -104,37 +104,41 @@ PicoMQ signs with the `[auth]` keys through the usual `AWS_*` variables.
 32 consumers replay one 32 MiB stream. PicoMQ's caches are set to 8 MiB WAL and 1 MiB block so the reads leave the node.
 
 <div class="pico-diagram">
-<svg viewBox="0 0 771 176" width="771" role="img" aria-label="32 consumers replay one stream from seq 0. PicoMQ issues 38 ranged GETs to Nestor. Nestor fetches 38 blocks from RustFS once and serves 1 GiB.">
+<svg viewBox="0 0 771 196" width="771" role="img" aria-label="PicoMQ writes each object to Nestor, which forwards it to RustFS and caches it, and 32 consumers replay through ranged GETs that Nestor serves, fetching a block it does not hold from RustFS at most once.">
   <defs>
     <marker id="nfb" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
       <path d="M0 0.5 L7.5 4 L0 7.5 Z" class="arrow"/>
     </marker>
   </defs>
   <g transform="translate(0 -10)">
-    <rect x="20" y="30" width="130" height="36" class="box"/>
-<text x="85" y="53" text-anchor="middle" class="label">consumer 1</text>
-    <rect x="20" y="80" width="130" height="36" class="box"/>
-<text x="85" y="103" text-anchor="middle" class="label">consumer 2</text>
-    <rect x="20" y="130" width="130" height="36" class="box"/>
-<text x="85" y="153" text-anchor="middle" class="label">consumer 32</text>
-    <rect x="200" y="70" width="128" height="56" class="box"/>
-<text x="264" y="94.0" text-anchor="middle" class="label">pico</text>
-<text x="264" y="112.0" text-anchor="middle" class="sub">/replay, 32 MiB</text>
-    <rect x="424" y="70" width="108" height="56" class="box-accent"/>
-<text x="479" y="94.0" text-anchor="middle" class="label">nestor</text>
-<text x="479" y="112.0" text-anchor="middle" class="sub">1 GiB served</text>
-    <rect x="629" y="70" width="122" height="56" class="box"/>
-<text x="690" y="94.0" text-anchor="middle" class="label">rustfs</text>
-<text x="690" y="112.0" text-anchor="middle" class="sub">25 MiB fetched</text>
-    <path d="M150 48 L174 48" class="edge"/>
-<path d="M150 98 L174 98" class="edge"/>
-<path d="M150 148 L174 148" class="edge"/>
-<path d="M174 48 L174 148" class="edge"/>
-<path d="M174 98 L196 98" class="edge" marker-end="url(#nfb)"/>
-    <path d="M328 98 L420 98" class="edge" marker-end="url(#nfb)"/>
-    <path d="M533 98 L625 98" class="edge" marker-end="url(#nfb)"/>
-    <text x="376" y="90" text-anchor="middle" class="sub">38 GETs</text>
-    <text x="581" y="90" text-anchor="middle" class="sub">38 fetches</text>
+    <rect x="20" y="40" width="130" height="36" class="box"/>
+<text x="85" y="63" text-anchor="middle" class="label">consumer 1</text>
+    <rect x="20" y="90" width="130" height="36" class="box"/>
+<text x="85" y="113" text-anchor="middle" class="label">consumer 2</text>
+    <rect x="20" y="140" width="130" height="36" class="box"/>
+<text x="85" y="163" text-anchor="middle" class="label">consumer 32</text>
+    <rect x="200" y="80" width="128" height="56" class="box"/>
+<text x="264" y="104" text-anchor="middle" class="label">pico</text>
+<text x="264" y="122" text-anchor="middle" class="sub">/replay, 32 MiB</text>
+    <rect x="418" y="80" width="130" height="56" class="box-accent"/>
+<text x="483" y="104" text-anchor="middle" class="label">nestor</text>
+<text x="483" y="122" text-anchor="middle" class="sub">caches PUT bodies</text>
+    <rect x="629" y="80" width="122" height="56" class="box"/>
+<text x="690" y="104" text-anchor="middle" class="label">rustfs</text>
+<text x="690" y="122" text-anchor="middle" class="sub">origin</text>
+    <path d="M150 58 L174 58" class="edge"/>
+<path d="M150 108 L174 108" class="edge"/>
+<path d="M150 158 L174 158" class="edge"/>
+<path d="M174 58 L174 158" class="edge"/>
+<path d="M174 108 L196 108" class="edge" marker-end="url(#nfb)"/>
+    <path d="M328 92 L414 92" class="edge" marker-end="url(#nfb)"/>
+    <path d="M328 124 L414 124" class="edge" marker-end="url(#nfb)"/>
+    <path d="M548 92 L625 92" class="edge" marker-end="url(#nfb)"/>
+    <path d="M548 124 L625 124" class="edge-soft" marker-end="url(#nfb)"/>
+    <text x="374" y="84" text-anchor="middle" class="sub">PUT object</text>
+    <text x="374" y="146" text-anchor="middle" class="sub">ranged GET</text>
+    <text x="587" y="84" text-anchor="middle" class="sub">forwarded</text>
+    <text x="587" y="146" text-anchor="middle" class="sub">miss, once</text>
   </g>
 </svg>
 </div>
@@ -146,21 +150,13 @@ docker compose up -d
 ./verify.sh
 ```
 
-`verify.sh` output from one run:
+`verify.sh` replays twice and checks the reads went through Nestor:
 
-```
-cold replay: 32 readers from seq=0
-  delivered to readers   1024.0 MiB
-  fetched from origin    25.3 MiB in 38 requests
-  blocks                 miss=38 joined=0 hit=2111
-
-restart PicoMQ, replay once
-  delivered to reader    32.0 MiB
-  fetched from origin    6.8 MiB in 10 requests
-  blocks                 miss=10 hit=125
-```
-
-First pass: 32 readers, one origin fetch per block. Second pass: PicoMQ restarted with empty caches, Nestor did not. The 10 misses are the newest records PicoMQ was serving from its WAL cache before the restart, which Nestor had never been asked for.
+| Pass | Reads served by |
+| --- | --- |
+| Right after the writes | Nestor, from the `PUT` bodies it cached |
+| After PicoMQ restarts with empty caches | Nestor, which the restart does not clear |
+| A block Nestor does not hold | RustFS, once, however many readers ask |
 
 | Service | Port | Purpose |
 | --- | --- | --- |

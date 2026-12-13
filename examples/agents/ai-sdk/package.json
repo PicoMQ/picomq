@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@ai-sdk/openai": "^4.0.121",
-    "@picomq/client": "^0.1.2",
+    "@picomq/client": "^0.2.0",
     "ai": "^7.0.177"
   },
   "devDependencies": {

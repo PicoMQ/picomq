@@ -41,7 +41,7 @@ Or call the CLI by full path:
 
 == Durable Streams
 
-`curl`. The protocol is plain HTTP, so nothing to install.
+`curl`, run with `--location-trusted` so it follows a [`307`](/docs/api#conventions) with the credential.
 
 == Kafka
 
@@ -187,7 +187,7 @@ pico --endpoint $ENDPOINT --http2 --token "$PICO_TOKEN" delete /streams/demo
 == Durable Streams
 
 ```bash
-curl -X PUT "$ENDPOINT/streams/demo" \
+curl --location-trusted -X PUT "$ENDPOINT/streams/demo" \
   -H "Authorization: Bearer $PICO_TOKEN" \
   -H 'Content-Type: text/plain'
 ```
@@ -199,7 +199,7 @@ Write and follow in two terminals.
 Terminal 1 (SSE from the tail):
 
 ```bash
-curl -N "$ENDPOINT/streams/demo?offset=now&live=sse" \
+curl --location-trusted -N "$ENDPOINT/streams/demo?offset=now&live=sse" \
   -H "Authorization: Bearer $PICO_TOKEN"
 ```
 
@@ -207,7 +207,7 @@ Terminal 2 (each Enter sends one record):
 
 ```bash
 while IFS= read -r line; do
-  printf '%s\n' "$line" | curl -s -X POST "$ENDPOINT/streams/demo" \
+  printf '%s\n' "$line" | curl --location-trusted -s -X POST "$ENDPOINT/streams/demo" \
     -H "Authorization: Bearer $PICO_TOKEN" \
     -H 'Content-Type: text/plain' --data-binary @-
 done
@@ -216,8 +216,8 @@ done
 Catch up and clean up. A plain `GET` reads from the beginning, and the response headers carry the next offset and cursor for resuming:
 
 ```bash
-curl -i "$ENDPOINT/streams/demo" -H "Authorization: Bearer $PICO_TOKEN"
-curl -X DELETE "$ENDPOINT/streams/demo" -H "Authorization: Bearer $PICO_TOKEN"
+curl --location-trusted -i "$ENDPOINT/streams/demo" -H "Authorization: Bearer $PICO_TOKEN"
+curl --location-trusted -X DELETE "$ENDPOINT/streams/demo" -H "Authorization: Bearer $PICO_TOKEN"
 ```
 
 == Kafka
@@ -279,9 +279,9 @@ pico --endpoint $ENDPOINT --http2 --token "$PICO_TOKEN" head /streams/demo
 == Durable Streams
 
 ```bash
-curl -X PUT "$ENDPOINT/streams/demo" \
+curl --location-trusted -X PUT "$ENDPOINT/streams/demo" \
   -H "Authorization: Bearer $PICO_TOKEN" -H 'Content-Type: text/plain'
-curl -I "$ENDPOINT/streams/demo" -H "Authorization: Bearer $PICO_TOKEN"
+curl --location-trusted -I "$ENDPOINT/streams/demo" -H "Authorization: Bearer $PICO_TOKEN"
 ```
 
 == Kafka
@@ -353,19 +353,19 @@ pico --endpoint $ENDPOINT --http2 --token "$PICO_TOKEN" read /logs/app
 == Durable Streams
 
 ```bash
-curl -X PUT "$ENDPOINT/logs/app" \
+curl --location-trusted -X PUT "$ENDPOINT/logs/app" \
   -H "Authorization: Bearer $PICO_TOKEN" -H 'Content-Type: text/plain'
 
-echo hi | curl -s -X POST "$ENDPOINT/logs/app" \
+echo hi | curl --location-trusted -s -X POST "$ENDPOINT/logs/app" \
   -H "Authorization: Bearer $INGEST" -H 'Content-Type: text/plain' --data-binary @-
 
-curl -s -o /dev/null -w '%{http_code}\n' "$ENDPOINT/logs/app" \
+curl --location-trusted -s -o /dev/null -w '%{http_code}\n' "$ENDPOINT/logs/app" \
   -H "Authorization: Bearer $INGEST"
 
-echo nope | curl -s -o /dev/null -w '%{http_code}\n' -X POST "$ENDPOINT/streams/demo" \
+echo nope | curl --location-trusted -s -o /dev/null -w '%{http_code}\n' -X POST "$ENDPOINT/streams/demo" \
   -H "Authorization: Bearer $INGEST" -H 'Content-Type: text/plain' --data-binary @-
 
-curl "$ENDPOINT/logs/app" -H "Authorization: Bearer $PICO_TOKEN"
+curl --location-trusted "$ENDPOINT/logs/app" -H "Authorization: Bearer $PICO_TOKEN"
 ```
 
 == Kafka
@@ -411,7 +411,7 @@ echo hi | pico --endpoint $ENDPOINT --http2 --token "$INGEST" \
 == Durable Streams
 
 ```bash
-echo hi | curl -s -o /dev/null -w '%{http_code}\n' -X POST "$ENDPOINT/logs/app" \
+echo hi | curl --location-trusted -s -o /dev/null -w '%{http_code}\n' -X POST "$ENDPOINT/logs/app" \
   -H "Authorization: Bearer $INGEST" -H 'Content-Type: text/plain' --data-binary @-
 ```
 
