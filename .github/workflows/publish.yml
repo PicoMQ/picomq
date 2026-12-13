@@ -54,16 +54,17 @@ jobs:
       - run: npm run build
       - run: npm test
 
-      - name: Publish to npm
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Install an npm that can stage a publish
+        run: npm install -g npm@latest && npm --version
+
+      - name: Stage the publish on npm
         run: |
           version="$(node -p "require('./package.json').version")"
           if npm view "@picomq/client@$version" version > /dev/null 2>&1; then
             echo "@picomq/client@$version is already published, skipping"
             exit 0
           fi
-          npm publish --access public --provenance
+          npm stage publish --access public
 
   rust:
     name: rust
